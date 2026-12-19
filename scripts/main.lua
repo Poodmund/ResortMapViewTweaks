@@ -17,11 +17,11 @@ local hooks = { apply=false, back=false, reset=false,
 local hook_attempts = 0
 
 local definitions = {
-    { key="lines", label="Bowl line style", values={"Dashed", "Solid", "Hidden"}, default="Dashed" },
+    { key="lines", label="Bowl line style", values={"Dashed", "Solid", "Hidden"}, default="Hidden" },
     { key="dash_length", label="Dash length", values={}, default="7" },
     { key="gap_length", label="Dash spacing", values={}, default="15" },
     { key="trail_name_text", label="Bowl name label style", values={"Default", "Inverted", "Box"}, default="Default" },
-    { key="trail_name_position", label="Trail name position", values={"Default", "Along trail"}, default="Default" },
+    { key="trail_name_position", label="Trail name position", values={"Default", "Along trail"}, default="Along trail" },
 }
 for n=3,30 do definitions[2].values[#definitions[2].values+1] = tostring(n) end
 for n=4,60 do definitions[3].values[#definitions[3].values+1] = tostring(n) end

@@ -185,8 +185,8 @@ struct EngineLayout {
     std::size_t brushOutlineWidth = 0;  // Brush.OutlineSettings.Width
 };
 EngineLayout g_layout{};
-std::atomic<StrokeStyle> g_strokeStyle{StrokeStyle::Dashed};
-std::atomic<bool> g_namesAlongTrail{false}; // trail_name_position
+std::atomic<StrokeStyle> g_strokeStyle{StrokeStyle::Hidden};
+std::atomic<bool> g_namesAlongTrail{true}; // trail_name_position
 std::atomic<double> g_dashLength{7.0};
 std::atomic<double> g_gapLength{15.0};
 constexpr int kMaximumDashesPerStroke = 256;
@@ -667,7 +667,7 @@ debug = false
 id_label_style = true
 
 ; Bowl centreline strokes: dashed, solid, hidden.
-lines = dashed
+lines = hidden
 
 ; Used when lines = dashed (dash: 3-30, gap: 4-60).
 dash_length = 7
@@ -681,7 +681,7 @@ trail_name_text = default
 
 ; Position of all trail names: default, along trail.
 ; along trail: piste-map style, rotated onto the trail with a gap in the line.
-trail_name_position = default
+trail_name_position = along trail
 
 ; Label colours as sRGB hexadecimal values (#RRGGBB).
 light_color = #EFE7D4
@@ -796,11 +796,11 @@ constexpr double kDashMin = 3.0, kDashMax = 30.0, kGapMin = 4.0, kGapMax = 60.0;
 // Load all settings at startup. The five UI-controlled visual options are
 // subsequently reloaded before Resort Map rebuilds if the INI changes.
 void load_mod_settings() {
-    g_strokeStyle = StrokeStyle::Dashed;
+    g_strokeStyle = StrokeStyle::Hidden;
     g_dashLength = 7.0;
     g_gapLength = 15.0;
     g_textStyle = TextStyle::Default;
-    g_namesAlongTrail = false;
+    g_namesAlongTrail = true;
     g_lightColor = {0.863157f, 0.799103f, 0.658375f, 1.f};
     g_darkColor = {0.019382f, 0.019382f, 0.024158f, 1.f};
     g_lightHex = "#EFE7D4";
@@ -935,7 +935,7 @@ bool read_visual_settings(StrokeStyle& stroke, double& dash, double& gap,
     const auto parsedGap = parse_length(*gapText, kGapMin, kGapMax);
     const auto* position = ini_value(entries, "trail_name_position");
     const auto parsedPosition = position ? parse_name_position(*position)
-                                         : std::optional<bool>(false);
+                                         : std::optional<bool>(true);
     if (!parsedStroke || !parsedText || !parsedDash || !parsedGap || !parsedPosition)
         return false;
     namesAlongTrail = *parsedPosition;

@@ -14,8 +14,8 @@ Screenshot showing various configurations: `Dashed | Inverted`, `Hidden | Defaul
 - Show bowl centrelines as dashed lines, solid lines, or hide their map strokes.
 - Style bowl name labels with dark/light outlines or a bordered rectangular plate.
 - Identify bowl-label widgets using native map geometry indexes and live widget associations, without relying on displayed names. Exact bowl-name matching is available as an alternate mode.
-- By default, leave label placement and visibility decisions to the game's Resort Map renderer. A bowl without a displayed game label will not gain a new label.
-- Optionally draw all trail names along their trails, as on a printed piste map.
+- Leave the choice of which labels to show to the game's Resort Map renderer. A bowl without a displayed game label will not gain a new label.
+- Draw all trail names along their trails, as on a printed piste map, or leave them in the game's positions.
 - Five controls for style appearance under Settings -> Interface, available from the title screen and during a loaded game.
 
 ## Installation
@@ -51,11 +51,11 @@ Open Settings -> Interface and look immediately below Trail Rating Style for the
 
 | Control | Values | Default |
 | --- | --- | --- |
-| Bowl line style | Dashed, Solid, Hidden | Dashed |
+| Bowl line style | Dashed, Solid, Hidden | Hidden |
 | Dash length | 3–30 | 7 |
 | Dash spacing | 4–60 | 15 |
 | Bowl name label style | Default, Inverted, Box | Default |
-| Trail name position | Default, Along trail | Default |
+| Trail name position | Default, Along trail | Along trail |
 
 The dash controls are disabled when the line style is Solid or Hidden. The mod's controls behave like the game's own settings: changing one enables Apply, and pressing Apply saves all five options to the INI, dims the Apply button and shows the game's applied confirmation. Pressing Back with unapplied changes shows the game's "unapplied settings" prompt; Apply & Exit saves the mod's options too, and Discard reverts them. To see new map styling, open or rebuild Resort Map after applying.
 
@@ -95,15 +95,15 @@ The exact output name and build directory can vary with your CMake setup; rename
 
 ## Configuration
 
-Edit 'ResortMapViewTweaks.ini' and restart the game. The shipped defaults are **'lines = dashed'** and **'trail_name_text = default'**.
+Edit 'ResortMapViewTweaks.ini' and restart the game. The shipped defaults are **'lines = hidden'**, **'trail_name_text = default'** and **'trail_name_position = along trail'**.
 
 | Option | Values | Default | Effect |
 | --- | --- | --- | --- |
-| `lines` | `dashed`, `solid`, `hidden` | `dashed` | Bowl-centreline stroke mode. |
+| `lines` | `dashed`, `solid`, `hidden` | `hidden` | Bowl-centreline stroke mode. |
 | `dash_length` | 3–30 | `7` | Ink-segment length in dashed mode. Decimals are allowed here; Settings shows the nearest whole number. |
 | `gap_length` | 4–60 | `15` | Gap length in dashed mode. Decimals are allowed here; Settings shows the nearest whole number. |
 | `trail_name_text` | `default`, `inverted`, `box` | `default` | Bowl name-label style. |
-| `trail_name_position` | `default`, `along trail` | `default` | Position of all trail names. |
+| `trail_name_position` | `default`, `along trail` | `along trail` | Position of all trail names. |
 | `light_color` | `#RRGGBB` | `#EFE7D4` | Light label colour. |
 | `dark_color` | `#RRGGBB` | `#26262B` | Dark label colour. |
 | `id_label_style` | `true`, `false` | `true` | Native index/widget matching when true; exact name matching when false. |
