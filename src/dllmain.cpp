@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: 0BSD
-// Ski-E-O ResortMapViewTweaks v1.4.1
+// Ski-E-O ResortMapViewTweaks v1.5.0
 // Customises bowl centreline strokes and name labels in the Resort Map view.
 
 #include <Windows.h>
@@ -10,6 +10,8 @@
 #include <Unreal/FText.hpp>
 #include <Unreal/FString.hpp>
 #include <Unreal/UObjectGlobals.hpp>
+#include <Unreal/UObjectArray.hpp>
+#include <Unreal/Hooks/Hooks.hpp>
 #include <Unreal/CoreUObject/UObject/Class.hpp>
 #include <Unreal/CoreUObject/UObject/UnrealType.hpp>
 
@@ -20,6 +22,7 @@
 #include <initializer_list>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <limits>
 #include <vector>
 #include <cmath>
@@ -88,7 +91,7 @@ std::atomic<unsigned int> g_mapCalls{0};
 
 // Dashed strokes use the game's native map-line painter.
 // Default: 7 Slate-local units of ink, followed by 15 units of space.
-enum class StrokeStyle { Solid, Dashed, Hidden };
+enum class StrokeStyle { Solid, Dashed, Hidden, SoftShaded, Hatched };
 enum class TextStyle { Default, Inverted, WhitePlate };
 std::atomic<TextStyle> g_textStyle{TextStyle::Default};
 // These FLinearColor values correspond to gamma-corrected sRGB values.
@@ -511,9 +514,10 @@ bool resolve_native_functions(ResolvedNativeFunctions& functions) {
     write_status("All native signatures and layout checks passed. PE timestamp=" +
                  std::to_string(nt->FileHeader.TimeDateStamp) +
                  ", image size=" + std::to_string(imageSize));
-    // Verified build: CL9963 (CL9750 was TimeDateStamp=2392827625, image size=192655360;
+    // Verified build: CL10036 (CL9963 was TimeDateStamp=3845363019, image size=192782336;
+    // CL9750 was TimeDateStamp=2392827625, image size=192655360;
     // CL8239 was TimeDateStamp=2061847679, image size=190664704).
-    if (nt->FileHeader.TimeDateStamp != 3845363019U || imageSize != 192782336U) {
+    if (nt->FileHeader.TimeDateStamp != 687338622U || imageSize != 192802816U) {
         write_status("WARNING: Updated/unverified game build: instruction evidence passed, "
                      "but native layouts, UMG fields and hook ABI are not fully proven.");
     }
@@ -614,6 +618,8 @@ const char* line_style_name(StrokeStyle style) {
     case StrokeStyle::Solid: return "solid";
     case StrokeStyle::Dashed: return "dashed";
     case StrokeStyle::Hidden: return "hidden";
+    case StrokeStyle::SoftShaded: return "soft shaded";
+    case StrokeStyle::Hatched: return "hatched";
     }
     return "unknown";
 }
@@ -666,12 +672,18 @@ debug = false
 ; Match bowl labels to live map widgets using native geometry identifiers.
 id_label_style = true
 
-; Bowl centreline strokes: dashed, solid, hidden.
+; Bowl lines: dashed, solid, hidden, soft shaded, hatched.
+; soft shaded: no line; the bowl's area is tinted, with faded edges.
+; hatched: like soft shaded, but with diagonal stripes.
 lines = hidden
 
 ; Used when lines = dashed (dash: 3-30, gap: 4-60).
 dash_length = 7
 gap_length = 15
+
+; Used when lines = soft shaded or hatched: sand, lemon, violet, pink, teal, white,
+; match difficulty.
+bowl_area_colour = sand
 
 ; Bowl label appearance: default, inverted, box.
 ; default: dark text with a light outline.
@@ -682,6 +694,22 @@ trail_name_text = default
 ; Position of all trail names: default, along trail.
 ; along trail: piste-map style, rotated onto the trail with a gap in the line.
 trail_name_position = along trail
+
+; Colour of all trail names: default, match trail.
+trail_name_colour = default
+
+; Position of lift names: default, along lift.
+lift_name_position = default
+
+; Markers along trails: default, arrows, none.
+; arrows: double chevrons pointing downhill instead of difficulty symbols.
+trail_markers = default
+
+; Trails that are not set to be groomed: default, dotted.
+ungroomed_trails = default
+
+; Trails open for night skiing: default, glow.
+night_skiing = default
 
 ; Label colours as sRGB hexadecimal values (#RRGGBB).
 light_color = #EFE7D4
@@ -761,6 +789,8 @@ std::optional<StrokeStyle> parse_stroke_style(const std::string& value) {
     if (value == "dashed") return StrokeStyle::Dashed;
     if (value == "solid") return StrokeStyle::Solid;
     if (value == "hidden") return StrokeStyle::Hidden;
+    if (value == "soft shaded") return StrokeStyle::SoftShaded;
+    if (value == "hatched") return StrokeStyle::Hatched;
     return std::nullopt;
 }
 
@@ -791,9 +821,70 @@ std::optional<double> parse_length(const std::string& value, double low, double 
     }
 }
 
+// Piste-map options. Each has a fixed list of INI values; the index of the
+// chosen value is stored in `target`. Index 0 is used when an older INI does not
+// have the key; for most options it is the game's own appearance.
+enum : int { kMarkersDefault, kMarkersArrows, kMarkersNone };
+std::atomic<int> g_nameColour{0};       // 1 = match trail
+std::atomic<int> g_liftNamePosition{0}; // 1 = along lift
+std::atomic<int> g_trailMarkers{kMarkersDefault};
+std::atomic<int> g_ungroomedStyle{0};   // 1 = dotted
+std::atomic<int> g_nightStyle{0};       // 1 = glow
+std::atomic<int> g_areaColour{0};       // index into kAreaColours, or one past it: match difficulty
+struct ChoiceSetting {
+    const char* key;
+    std::array<const char*, 7> values; // unused entries are null
+    std::atomic<int>* target;
+};
+const ChoiceSetting kChoiceSettings[] = {
+    {"trail_name_colour", {"default", "match trail"}, &g_nameColour},
+    {"lift_name_position", {"default", "along lift"}, &g_liftNamePosition},
+    {"trail_markers", {"default", "arrows", "none"}, &g_trailMarkers},
+    {"ungroomed_trails", {"default", "dotted"}, &g_ungroomedStyle},
+    {"night_skiing", {"default", "glow"}, &g_nightStyle},
+    {"bowl_area_colour", {"sand", "lemon", "violet", "pink", "teal", "white",
+                          "match difficulty"}, &g_areaColour},
+};
+constexpr std::size_t kChoiceCount = std::size(kChoiceSettings);
+
+std::optional<int> parse_choice(const ChoiceSetting& setting, const std::string& value) {
+    for (std::size_t i = 0; i < setting.values.size(); ++i)
+        if (setting.values[i] && value == setting.values[i]) return static_cast<int>(i);
+    return std::nullopt;
+}
+
+std::string describe_choices() {
+    std::string text;
+    for (const auto& setting : kChoiceSettings)
+        text += std::string(", ") + setting.key + "=" +
+                setting.values[static_cast<std::size_t>(setting.target->load())];
+    return text;
+}
+
+// Colours of soft shaded and hatched bowls, as linear values.
+constexpr std::array<std::array<float, 4>, 6> kAreaColours{{
+    {0.723f, 0.429f, 0.133f, 1.f}, // sand #DCAF66
+    {1.f, 0.815f, 0.045f, 1.f},    // lemon #FFE93C
+    {0.301f, 0.082f, 0.723f, 1.f}, // violet #9552DC
+    {0.871f, 0.054f, 0.371f, 1.f}, // pink #F042A4
+    {0.005f, 0.456f, 0.376f, 1.f}, // teal #10B4A5
+    {1.f, 1.f, 1.f, 1.f},          // white
+}};
+
+bool g_groundShading = false; // shaded styles lie on the terrain: see "Ground shading"
+
+bool shades_bowls(StrokeStyle style) {
+    return style == StrokeStyle::SoftShaded || style == StrokeStyle::Hatched;
+}
+
+// These styles leave out a bowl's line; the shaded ones fill its area instead.
+bool hides_bowl_lines(StrokeStyle style) {
+    return style == StrokeStyle::Hidden || shades_bowls(style);
+}
+
 constexpr double kDashMin = 3.0, kDashMax = 30.0, kGapMin = 4.0, kGapMax = 60.0;
 
-// Load all settings at startup. The five UI-controlled visual options are
+// Load all settings at startup. The UI-controlled visual options are
 // subsequently reloaded before Resort Map rebuilds if the INI changes.
 void load_mod_settings() {
     g_strokeStyle = StrokeStyle::Hidden;
@@ -801,6 +892,7 @@ void load_mod_settings() {
     g_gapLength = 15.0;
     g_textStyle = TextStyle::Default;
     g_namesAlongTrail = true;
+    for (const auto& setting : kChoiceSettings) *setting.target = 0;
     g_lightColor = {0.863157f, 0.799103f, 0.658375f, 1.f};
     g_darkColor = {0.019382f, 0.019382f, 0.024158f, 1.f};
     g_lightHex = "#EFE7D4";
@@ -836,7 +928,7 @@ void load_mod_settings() {
         if (!logPath.empty()) {
             std::lock_guard<std::mutex> guard(g_logMutex);
             std::ofstream reset(logPath, std::ios::trunc);
-            if (reset) reset << "ResortMapViewTweaks 1.4.1\n";
+            if (reset) reset << "ResortMapViewTweaks 1.5.0\n";
         }
         if (iniStatus == DefaultIniStatus::Created)
             write_status("Created default INI: " + path.string());
@@ -851,7 +943,7 @@ void load_mod_settings() {
     }
     if (const auto* v = ini_value(entries, "lines")) {
         if (const auto style = parse_stroke_style(*v)) g_strokeStyle = *style;
-        else warn("lines", *v, "dashed, solid or hidden");
+        else warn("lines", *v, "dashed, solid, hidden, soft shaded or hatched");
     }
     if (const auto* v = ini_value(entries, "trail_name_text")) {
         if (const auto style = parse_text_style(*v)) g_textStyle = *style;
@@ -860,6 +952,12 @@ void load_mod_settings() {
     if (const auto* v = ini_value(entries, "trail_name_position")) {
         if (const auto along = parse_name_position(*v)) g_namesAlongTrail = *along;
         else warn("trail_name_position", *v, "default or along trail");
+    }
+    for (const auto& setting : kChoiceSettings) {
+        const auto* v = ini_value(entries, setting.key);
+        if (!v) continue;
+        if (const auto choice = parse_choice(setting, *v)) *setting.target = *choice;
+        else warn(setting.key, *v, "a listed value; see the README");
     }
     if (const auto* v = ini_value(entries, "dash_length")) {
         if (const auto n = parse_length(*v, kDashMin, kDashMax)) g_dashLength = *n;
@@ -891,12 +989,12 @@ void load_mod_settings() {
                  (g_textStyle == TextStyle::Inverted ? "inverted" :
                   g_textStyle == TextStyle::WhitePlate ? "box" : "default") +
                  ", trail_name_position=" + (g_namesAlongTrail ? "along trail" : "default") +
-                 ", light_color=" + g_lightHex + ", dark_color=" + g_darkHex +
+                 describe_choices() + ", light_color=" + g_lightHex + ", dark_color=" + g_darkHex +
                  ", id_label_style=" + (g_idLabelStyleEnabled ? "true" : "false") +
                  ", debug=" + (g_debugEnabled.load() ? "true" : "false"));
 }
 
-// Only the five Interface-menu appearance controls are live-reloaded.
+// Only the Interface-menu appearance controls are live-reloaded.
 // The native map rebuild/generator entrypoints are the reload boundary;
 // no background filesystem polling or writes occur here.
 std::mutex g_visualReloadMutex;
@@ -917,11 +1015,12 @@ bool current_ini_stamp(std::filesystem::file_time_type& timestamp,
 
 // Read into a local snapshot. Never publish half-written or invalid UI values:
 // all UI options must be present and valid, so a truncated INI cannot
-// partially change the live map. Only trail_name_position may be missing:
-// INI files written before v1.4.0 do not have it. Renaming the INI during an Apply is harmless:
-// a temporarily missing file simply gets retried on the next map rebuild.
+// partially change the live map. Options added since v1.4.0 may be missing,
+// because older INI files do not have them, but must be valid if present.
+// Renaming the INI during an Apply is harmless: a temporarily missing file simply gets retried on the next map rebuild.
 bool read_visual_settings(StrokeStyle& stroke, double& dash, double& gap,
-                          TextStyle& textStyle, bool& namesAlongTrail) {
+                          TextStyle& textStyle, bool& namesAlongTrail,
+                          std::array<int, kChoiceCount>& choices) {
     IniEntries entries;
     if (!read_ini_entries(g_modDirectory / L"ResortMapViewTweaks.ini", entries)) return false;
     const auto* lines = ini_value(entries, "lines");
@@ -938,6 +1037,12 @@ bool read_visual_settings(StrokeStyle& stroke, double& dash, double& gap,
                                          : std::optional<bool>(true);
     if (!parsedStroke || !parsedText || !parsedDash || !parsedGap || !parsedPosition)
         return false;
+    for (std::size_t i = 0; i < kChoiceCount; ++i) {
+        const auto* value = ini_value(entries, kChoiceSettings[i].key);
+        const auto choice = value ? parse_choice(kChoiceSettings[i], *value) : std::optional<int>(0);
+        if (!choice) return false;
+        choices[i] = *choice;
+    }
     namesAlongTrail = *parsedPosition;
     stroke = *parsedStroke;
     textStyle = *parsedText;
@@ -959,7 +1064,8 @@ void reload_visual_settings_if_changed() {
     TextStyle textStyle{};
     double dash = 0.0, gap = 0.0;
     bool namesAlongTrail = false;
-    if (!read_visual_settings(stroke, dash, gap, textStyle, namesAlongTrail)) {
+    std::array<int, kChoiceCount> choices{};
+    if (!read_visual_settings(stroke, dash, gap, textStyle, namesAlongTrail, choices)) {
         write_status("CONFIG_RELOAD: rejected incomplete or invalid INI; keeping active styles.");
         return;
     }
@@ -968,7 +1074,7 @@ void reload_visual_settings_if_changed() {
     std::uintmax_t verifiedBytes = 0;
     if (!current_ini_stamp(verifiedTimestamp, verifiedBytes) ||
         timestamp != verifiedTimestamp || bytes != verifiedBytes) return;
-    const bool changed = (g_strokeStyle.load() != stroke ||
+    bool changed = (g_strokeStyle.load() != stroke ||
         g_textStyle.load() != textStyle ||
         g_namesAlongTrail.load() != namesAlongTrail ||
         g_dashLength.load() != dash || g_gapLength.load() != gap);
@@ -977,6 +1083,8 @@ void reload_visual_settings_if_changed() {
     g_gapLength.store(gap, std::memory_order_release);
     g_textStyle.store(textStyle, std::memory_order_release);
     g_namesAlongTrail.store(namesAlongTrail, std::memory_order_release);
+    for (std::size_t i = 0; i < kChoiceCount; ++i)
+        if (kChoiceSettings[i].target->exchange(choices[i]) != choices[i]) changed = true;
     g_visualIniTimestamp = timestamp;
     g_visualIniBytes = bytes;
     g_visualIniStampValid = true;
@@ -985,7 +1093,7 @@ void reload_visual_settings_if_changed() {
             ", dash=" + std::to_string(dash) + ", gap=" + std::to_string(gap) +
             ", label=" + (textStyle == TextStyle::Default ? "default" :
                             textStyle == TextStyle::Inverted ? "inverted" : "box") +
-            ", names=" + (namesAlongTrail ? "along trail" : "default"));
+            ", names=" + (namesAlongTrail ? "along trail" : "default") + describe_choices());
     }
 }
 
@@ -1140,6 +1248,98 @@ int paint_dashes(const std::vector<Vector2D>& path, const Paint& paint) {
     return emitted;
 }
 
+// What the piste-map options need to know about each source record. Rebuilt
+// with the map, and only used on the game thread.
+struct TrailFacts {
+    bool trail = false;     // a trail or bowl, not a lift
+    bool uphill = false;    // the line is stored bottom to top
+    bool known = false;     // matched to the game's trail register
+    bool groomed = false;
+    bool night = false;
+};
+std::vector<TrailFacts> g_trailFacts; // by source-record index
+
+const TrailFacts* trail_facts(std::int32_t index) {
+    if (index < 0 || static_cast<std::size_t>(index) >= g_trailFacts.size()) return nullptr;
+    return &g_trailFacts[static_cast<std::size_t>(index)];
+}
+
+// The game draws the difficulty symbols along a trail with this function. Its
+// context holds pointers to the geometry, the shape, the element list and a brush.
+using PaintSymbolFn = void(__fastcall*)(std::uintptr_t context, const Vector2D* position,
+                                        float diameter, const float* color, std::int32_t layer);
+PaintSymbolFn g_originalPaintSymbol = nullptr;
+void* g_paintSymbolAddress = nullptr;
+
+double path_length(const std::vector<Vector2D>& path) {
+    double length = 0.0;
+    for (std::size_t i = 1; i < path.size(); ++i)
+        length += std::hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y);
+    return length;
+}
+
+// Call visit(point, unit direction) at `first` and then every `step` along a path.
+template<class Visit>
+void walk_path(const std::vector<Vector2D>& path, double first, double step, const Visit& visit) {
+    double next = first, along = 0.0;
+    for (std::size_t i = 1; i < path.size(); ++i) {
+        const Vector2D a = path[i - 1], b = path[i];
+        const double length = std::hypot(b.x - a.x, b.y - a.y);
+        if (length < 1e-8) continue;
+        const Vector2D direction{(b.x - a.x) / length, (b.y - a.y) / length};
+        for (; next <= along + length; next += step) {
+            const double t = next - along;
+            visit(Vector2D{a.x + direction.x * t, a.y + direction.y * t}, direction);
+        }
+        along += length;
+    }
+}
+
+// Double chevrons pointing down the trail, as on printed piste maps.
+template<class Paint>
+void paint_arrows(const std::vector<Vector2D>& path, bool uphill, float thickness,
+                  const Paint& paint) {
+    constexpr double kSpacing = 170.0, kShortest = 70.0;
+    const double length = path_length(path);
+    if (!std::isfinite(length) || length < kShortest) return;
+    const int count = std::clamp(static_cast<int>(length / kSpacing), 1, 64);
+    const double step = length / count;
+    const double size = std::max(6.0, thickness * 1.5);
+    walk_path(path, step / 2, step, [&](const Vector2D& p, Vector2D d) {
+        if (uphill) d = {-d.x, -d.y};
+        for (const double offset : {0.05 * size, 1.05 * size}) {
+            const Vector2D tip{p.x + d.x * offset, p.y + d.y * offset};
+            const Vector2D back{tip.x - d.x * size, tip.y - d.y * size};
+            paint(std::vector<Vector2D>{{back.x - d.y * size, back.y + d.x * size}, tip,
+                                        {back.x + d.y * size, back.y - d.x * size}});
+        }
+    });
+}
+
+// Round dots with a light rim, drawn with the game's own marker painter.
+void paint_dots(std::uintptr_t elementList, std::uintptr_t layerId, std::uintptr_t geometry,
+                const std::vector<Vector2D>& path, const float* color, float thickness,
+                float opacity) {
+    constexpr double kMaximumDots = 240.0;
+    const double length = path_length(path);
+    if (!std::isfinite(length) || length < 1.0) return;
+    const float diameter = std::max(4.0f, thickness * 1.15f);
+    const double step = std::max(diameter * 2.1, length / kMaximumDots);
+    const std::uint8_t circle = 1; // circles do not use the brush
+    const std::uintptr_t context[4] = {geometry, reinterpret_cast<std::uintptr_t>(&circle),
+                                       elementList, 0};
+    const float rim[4] = {g_lightColor[0], g_lightColor[1], g_lightColor[2], opacity * 0.8f};
+    const float fill[4] = {color[0], color[1], color[2], color[3] * opacity};
+    const auto layer = static_cast<std::int32_t>(layerId);
+    walk_path(path, step / 2, step, [&](const Vector2D& p, const Vector2D&) {
+        const auto paint = reinterpret_cast<std::uintptr_t>(&context[0]);
+        g_originalPaintSymbol(paint, &p, diameter + 3.0f, rim, layer);
+        g_originalPaintSymbol(paint, &p, diameter, fill, layer + 1);
+    });
+}
+
+constexpr float kLampColour[4] = {1.0f, 0.72f, 0.18f, 1.0f}; // night skiing glow
+
 // Every part of a line is drawn through the *original* game painter. Each
 // original call owns only its stack TArray view, as in the game's own code.
 void __fastcall hooked_paint_line(std::uintptr_t elementList,
@@ -1154,37 +1354,42 @@ void __fastcall hooked_paint_line(std::uintptr_t elementList,
         g_originalPaintLine(elementList, layerId, geometry, pointArray,
                             colorPtr, thickness, opacity, highlight);
     };
-    const StrokeStyle style = g_strokeStyle;
-    const bool haveGaps = g_nameGapsShown && !g_nameGaps.empty();
     std::int32_t sourceIndex = -1;
-    if ((style == StrokeStyle::Solid && !haveGaps) ||
-        !try_painted_map_record(colorPtr, sourceIndex)) {
+    if (!try_painted_map_record(colorPtr, sourceIndex)) {
         original();
         return;
     }
+    const StrokeStyle style = g_strokeStyle;
     const bool bowl = index_is_replaced_bowl(sourceIndex);
-    if (bowl && style == StrokeStyle::Hidden) {
+    if (bowl && hides_bowl_lines(style)) {
         // Secondary safety net; the generated bowl stroke point arrays are
         // also blanked before they reach the map painter.
         return;
     }
     const NameGap* gap = nullptr;
-    if (haveGaps) {
+    if (g_nameGapsShown) {
         const auto found = g_nameGaps.find(sourceIndex);
         if (found != g_nameGaps.end()) gap = &found->second;
     }
-    // Closed trails already arrive as the game's own dashes; do not dash them
-    // again. Leave special end-cap elements alone in dashed mode.
-    const bool dashed = bowl && style == StrokeStyle::Dashed &&
-                        !painted_record_is_closed(colorPtr) && thickness < 12.0f;
-    if (!gap && !dashed) {
+    // Closed trails already arrive as the game's own dashes; do not restyle
+    // them. Lines of 12 and over are lifts and the bars across line ends.
+    const bool plain = !painted_record_is_closed(colorPtr) && thickness < 12.0f;
+    const auto* facts = plain ? trail_facts(sourceIndex) : nullptr;
+    if (facts && !facts->trail) facts = nullptr;
+    const bool dashed = plain && bowl && style == StrokeStyle::Dashed;
+    const bool dotted = facts && !bowl && facts->known && !facts->groomed &&
+                        g_ungroomedStyle == 1 && g_originalPaintSymbol;
+    const bool glow = facts && facts->night && g_nightStyle == 1;
+    const bool arrows = facts && g_trailMarkers == kMarkersArrows;
+    if (!gap && !dashed && !dotted && !glow && !arrows) {
         original();
         return;
     }
 
     ArrayHeader points{};
+    std::array<float, 4> color{};
     if (!read_at(pointArray, points) || points.num < 2 || points.num > 4096 ||
-        points.max < points.num || !points.data) {
+        points.max < points.num || !points.data || !read_at(colorPtr, color)) {
         original();
         return;
     }
@@ -1197,21 +1402,35 @@ void __fastcall hooked_paint_line(std::uintptr_t elementList,
         original();
         return;
     }
-    const auto paint = [&](const std::vector<Vector2D>& part) {
+    const auto paint_as = [&](const std::vector<Vector2D>& part, std::uintptr_t layer,
+                              const float* lineColor, float width, float alpha) {
         ArrayHeader view{reinterpret_cast<std::uintptr_t>(part.data()),
                          static_cast<std::int32_t>(part.size()),
                          static_cast<std::int32_t>(part.size())};
-        g_originalPaintLine(elementList, layerId, geometry,
-            reinterpret_cast<std::uintptr_t>(&view), colorPtr,
-            thickness, opacity, highlight);
+        g_originalPaintLine(elementList, layer, geometry,
+            reinterpret_cast<std::uintptr_t>(&view),
+            reinterpret_cast<std::uintptr_t>(lineColor), width, alpha, highlight);
+    };
+    const auto paint = [&](const std::vector<Vector2D>& part) {
+        paint_as(part, layerId, color.data(), thickness, opacity);
     };
     std::vector<std::vector<Vector2D>> pieces;
     if (gap) pieces = path_outside_gap(path, *gap);
     else pieces.push_back(std::move(path));
     int emitted = 0;
     for (const auto& piece : pieces) {
-        if (dashed) emitted += paint_dashes(piece, paint);
+        if (glow) {
+            // Two soft bands under the line, like lamplight on the snow.
+            paint_as(piece, layerId - 1, kLampColour, thickness + 14.0f, opacity * 0.25f);
+            paint_as(piece, layerId - 1, kLampColour, thickness + 8.0f, opacity * 0.45f);
+        }
+        if (dotted) paint_dots(elementList, layerId, geometry, piece, color.data(), thickness, opacity);
+        else if (dashed) emitted += paint_dashes(piece, paint);
         else paint(piece);
+        if (arrows)
+            paint_arrows(piece, facts->uphill, thickness, [&](const std::vector<Vector2D>& chevron) {
+                paint_as(chevron, layerId + 2, color.data(), std::max(2.0f, thickness * 0.5f), opacity);
+            });
     }
     if (!dashed) return;
     const auto count = g_dashedStrokes.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1224,21 +1443,18 @@ void __fastcall hooked_paint_line(std::uintptr_t elementList,
 }
 
 // The difficulty symbols along a trail are drawn separately from its line.
-// Leave out those that would sit under a trail name.
-using PaintSymbolFn = void(__fastcall*)(std::uintptr_t context, const Vector2D* position,
-                                        float radius, const float* color, std::int32_t layer);
-PaintSymbolFn g_originalPaintSymbol = nullptr;
-void* g_paintSymbolAddress = nullptr;
-
+// Leave them out if arrows or plain lines were chosen, and where they would
+// sit under a trail name.
 void __fastcall hooked_paint_symbol(std::uintptr_t context, const Vector2D* position,
-                                    float radius, const float* color, std::int32_t layer) {
+                                    float diameter, const float* color, std::int32_t layer) {
+    if (g_trailMarkers != kMarkersDefault) return;
     if (g_nameGapsShown && position) {
         // A fixed margin, so a symbol's outer and inner discs go together.
         constexpr double kSymbolMargin = 6.0;
         for (const auto& [index, gap] : g_nameGaps)
             if (inside_gap(gap, position->x, position->y, kSymbolMargin)) return;
     }
-    g_originalPaintSymbol(context, position, radius, color, layer);
+    g_originalPaintSymbol(context, position, diameter, color, layer);
 }
 
 // Expected UTextBlock and FSlateFontInfo layout for the supported build:
@@ -1781,11 +1997,13 @@ struct StrokePath {
     std::int32_t index = -1;
     std::vector<Vector2D> points;
     std::vector<std::uint8_t> visible; // 0 where the line is behind terrain
+    std::array<float, 4> color{};
 };
 
 bool read_stroke_path(std::uintptr_t record, StrokePath& path) {
     ArrayHeader points{}, flags{};
     if (!read_at(record, points) || !read_at(record + 0x10, flags) ||
+        !read_at(record + 0x20, path.color) ||
         !read_at(record + 0x38, path.index) || path.index < 0 || !points.data ||
         points.num < 2 || points.num > 4096 || points.max < points.num) return false;
     path.points.resize(static_cast<std::size_t>(points.num));
@@ -1813,8 +2031,12 @@ std::vector<StrokePath> read_stroke_paths(std::uintptr_t layer) {
     return result;
 }
 
-// Bowl lines blanked by Hidden mode. Names along trails still follow them.
+// Bowl lines blanked by the hidden, soft shaded and hatched modes. Names along trails still
+// follow them.
 std::vector<StrokePath> g_hiddenBowlPaths;
+
+void update_shaded_bowls(std::uintptr_t mapWidget, std::uintptr_t layer,
+                         const std::vector<StrokePath>& paths);
 
 // Called by the native map renderer after adding labels to LabelCanvas.
 std::uintptr_t __fastcall hooked_install_map_strokes(std::uintptr_t mapWidget,
@@ -1829,19 +2051,22 @@ std::uintptr_t __fastcall hooked_install_map_strokes(std::uintptr_t mapWidget,
     // Blanking only the installed layer's bowl stroke Num fields prevents
     // its line/circle painter from drawing bowls while preserving the
     // generator output that the label placement algorithm just consumed.
-    if (g_strokeStyle == StrokeStyle::Hidden) {
+    const StrokeStyle style = g_strokeStyle;
+    if (hides_bowl_lines(style)) {
         std::uintptr_t layer = 0;
         int suppressed = -1;
         if (read_at(mapWidget + kMapStrokeLayerOffset, layer) && layer) {
             std::array<std::uint64_t, 8> indices{};
             for (std::size_t i = 0; i < indices.size(); ++i)
                 indices[i] = g_bowlIndexBits[i].load(std::memory_order_acquire);
-            if (g_namesAlongTrail) {
+            if (g_namesAlongTrail || shades_bowls(style)) {
                 g_hiddenBowlPaths = read_stroke_paths(layer);
                 std::erase_if(g_hiddenBowlPaths, [](const StrokePath& path) {
                     return !index_is_replaced_bowl(path.index); });
             }
             suppressed = suppress_hidden_bowl_strokes(layer + 0x328, indices);
+            if (shades_bowls(style))
+                update_shaded_bowls(mapWidget, layer, g_hiddenBowlPaths);
         }
         const auto call = g_hiddenStrokeCalls.fetch_add(1, std::memory_order_relaxed) + 1;
         if (call <= 12) {
@@ -2474,6 +2699,1005 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
     return previous ? take(*previous) : AlongResult::Crowded;
 }
 
+// --- Looking things up in the world ------------------------------------------
+struct ProjectParams {
+    RC::Unreal::UObject* player; Vector3D world; Vector2D screen;
+    bool viewportRelative; bool result;
+};
+struct CameraManagerParams {
+    RC::Unreal::UObject* context; std::int32_t player; std::int32_t pad;
+    RC::Unreal::UObject* result;
+};
+struct WorldSubsystemParams {
+    RC::Unreal::UObject* context; RC::Unreal::UClass* type; RC::Unreal::UObject* result;
+};
+static_assert(sizeof(CameraManagerParams) == 24 && sizeof(WorldSubsystemParams) == 24);
+
+struct WorldApi {
+    RC::Unreal::UFunction* getOwningPlayer = nullptr;
+    RC::Unreal::UFunction* getCameraManager = nullptr;
+    RC::Unreal::UFunction* getCameraLocation = nullptr;
+    RC::Unreal::UFunction* getCameraRotation = nullptr;
+    RC::Unreal::UFunction* project = nullptr;
+    RC::Unreal::UObject* gameplay = nullptr;
+    bool projectionReady = false;
+    // Trail register (UTrailMapSubsystem::RegisteredTrails) and FTrailInfo.
+    RC::Unreal::UFunction* getSubsystem = nullptr;
+    RC::Unreal::UObject* subsystemLibrary = nullptr;
+    RC::Unreal::UClass* trailMapClass = nullptr;
+    std::size_t trails = 0, trailSize = 0, name = 0, curveStart = 0, groomed = 0, night = 0;
+    bool trailsReady = false;
+} g_world;
+
+// The player camera as a simple perspective projection into map units.
+struct MapCamera {
+    Vector3D origin{}, forward{}, right{}, up{};
+    Vector2D centre{}, scale{}; // scale: map units per unit of tangent
+    static double dot(const Vector3D& a, const Vector3D& b) {
+        return a.x * b.x + a.y * b.y + a.z * b.z;
+    }
+    double depth(const Vector3D& p) const {
+        return dot({p.x - origin.x, p.y - origin.y, p.z - origin.z}, forward);
+    }
+    Vector2D project(const Vector3D& p) const {
+        const Vector3D d{p.x - origin.x, p.y - origin.y, p.z - origin.z};
+        const double z = dot(d, forward);
+        return {centre.x + scale.x * dot(d, right) / z, centre.y - scale.y * dot(d, up) / z};
+    }
+};
+
+std::optional<MapCamera> map_camera(std::uintptr_t mapWidget) {
+    if (!g_world.projectionReady || !g_along.ready) return std::nullopt;
+    auto* widget = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
+    RC::Unreal::UObject* player = nullptr;
+    widget->ProcessEvent(g_world.getOwningPlayer, &player);
+    CameraManagerParams manager{widget, 0, 0, nullptr};
+    g_world.gameplay->ProcessEvent(g_world.getCameraManager, &manager);
+    ViewportScaleParams scale{widget, 0.f};
+    g_along.layoutLibrary->ProcessEvent(g_along.getViewportScale, &scale);
+    if (!player || !manager.result || !(scale.result > 0.01f)) return std::nullopt;
+    MapCamera camera;
+    Vector3D rotation{}; // pitch, yaw, roll in degrees
+    manager.result->ProcessEvent(g_world.getCameraLocation, &camera.origin);
+    manager.result->ProcessEvent(g_world.getCameraRotation, &rotation);
+    constexpr double kRadians = 3.14159265358979323846 / 180.0;
+    const double sp = std::sin(rotation.x * kRadians), cp = std::cos(rotation.x * kRadians);
+    const double sy = std::sin(rotation.y * kRadians), cy = std::cos(rotation.y * kRadians);
+    const double sr = std::sin(rotation.z * kRadians), cr = std::cos(rotation.z * kRadians);
+    camera.forward = {cp * cy, cp * sy, sp};
+    camera.right = {sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp};
+    camera.up = {-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp};
+    // Let the engine project three directions; that covers the field of view,
+    // aspect ratio and screen scaling without assuming any of them.
+    constexpr double kDistance = 10000.0, kTangent = 0.2;
+    const auto screen = [&](double x, double y) -> std::optional<Vector2D> {
+        ProjectParams params{player, {
+            camera.origin.x + kDistance * (camera.forward.x + camera.right.x * x + camera.up.x * y),
+            camera.origin.y + kDistance * (camera.forward.y + camera.right.y * x + camera.up.y * y),
+            camera.origin.z + kDistance * (camera.forward.z + camera.right.z * x + camera.up.z * y)},
+            {}, false, false};
+        g_world.gameplay->ProcessEvent(g_world.project, &params);
+        if (!params.result) return std::nullopt;
+        return Vector2D{params.screen.x / scale.result, params.screen.y / scale.result};
+    };
+    const auto middle = screen(0.0, 0.0), side = screen(kTangent, 0.0), top = screen(0.0, kTangent);
+    if (!middle || !side || !top) return std::nullopt;
+    camera.centre = *middle;
+    camera.scale = {(side->x - middle->x) / kTangent, (middle->y - top->y) / kTangent};
+    if (!(camera.scale.x > 1.0 && camera.scale.y > 1.0)) return std::nullopt; // also rejects NaN
+    return camera;
+}
+
+// --- Shaded bowls -------------------------------------------------------------
+// The shaded styles leave out a bowl's line and fill its area instead. The game
+// never projects the outline itself, because the bowl's record holds the
+// centreline by then, so it is projected here with the player's camera, like
+// the game's own lines.
+//
+// The game's own area painter (used for terrain parks) is called with a small
+// placeholder, and its triangles are exchanged for the bowls' mesh on their way
+// to the engine. That allows a different strength at every corner, which fades
+// the edges out.
+struct BowlRing {
+    std::int32_t index = -1;
+    std::vector<Vector3D> points;
+};
+std::vector<BowlRing> g_bowlRings; // outlines of the replaced bowls
+
+// The game's filled-area record.
+struct MapArea {
+    std::uintptr_t points = 0;
+    std::int32_t num = 0, max = 0;
+    std::array<float, 4> color{};
+    std::int32_t index = -1;
+    std::int32_t pad = 0;
+};
+static_assert(sizeof(MapArea) == 40);
+// Triangles for a shaded area, with a strength from 0 to 1 at each corner.
+struct AreaMesh {
+    std::vector<Vector2D> points;
+    std::vector<float> strength;
+    std::vector<std::int32_t> owner; // source index of the bowl at each corner
+    std::vector<std::uint32_t> indices;
+    std::uint32_t add(const Vector2D& p, float s, std::int32_t bowl = -1) {
+        points.push_back(p);
+        strength.push_back(s);
+        owner.push_back(bowl);
+        return static_cast<std::uint32_t>(points.size() - 1);
+    }
+    void triangle(std::uint32_t a, std::uint32_t b, std::uint32_t c) {
+        indices.insert(indices.end(), {a, b, c});
+    }
+};
+
+// Hatching: stripes rising to the right, in map units across the stripes.
+constexpr double kStripeWidth = 10.4, kStripePeriod = 27.0, kHalfRoot = 0.70710678118654752440;
+double across_stripes(const Vector2D& p) { return (p.x + p.y) * kHalfRoot; }
+
+// A bowl's outline on the map. `group` is the number of the mesh it goes into.
+struct SoftRing {
+    std::vector<Vector2D> points;
+    std::int32_t index = -1;
+    std::size_t group = 0;
+};
+
+// One mesh per group for all outlines inside `area`, fading out across their
+// edges. Where outlines overlap the stronger one counts, so nothing is tinted twice.
+// With `stripes` (the position of any one stripe) only stripes are filled. The
+// grid then runs along them, so that they have straight, smooth sides.
+std::vector<AreaMesh> fill_soft(std::vector<SoftRing> rings, std::size_t groups, LabelBox area,
+                                std::optional<double> stripes) {
+    std::vector<AreaMesh> meshes(groups);
+    if (stripes) {
+        // Turn everything by 45 degrees; corners are turned back at the end.
+        for (auto& ring : rings)
+            for (auto& p : ring.points) p = {(p.x - p.y) * kHalfRoot, across_stripes(p)};
+        area = {(area.left - area.bottom) * kHalfRoot, (area.left + area.top) * kHalfRoot,
+                (area.right - area.top) * kHalfRoot, (area.right + area.bottom) * kHalfRoot};
+    }
+    const double width = area.right - area.left, height = area.bottom - area.top;
+    if (!(width > 1.0 && height > 1.0 && width < 1e5 && height < 1e5)) return meshes;
+    const double cell = std::max(stripes ? 6.0 : 5.0, std::sqrt(width * height / 150000.0));
+    const double left = area.left - cell;
+    const int nx = static_cast<int>(width / cell) + 4;
+    // Grid rows: evenly spaced, or a few per stripe with nothing in between.
+    struct Row { double y; float strength; bool gapBelow; };
+    std::vector<Row> rows;
+    if (stripes) {
+        constexpr double kSmooth = 1.5; // blends the stripe's sides into the map
+        double y = *stripes + std::floor((area.top - *stripes) / kStripePeriod) * kStripePeriod;
+        for (; y < area.bottom && rows.size() < 4000; y += kStripePeriod) {
+            rows.push_back({y, 0.f, false});
+            rows.push_back({y + kSmooth, 1.f, false});
+            rows.push_back({y + kStripeWidth / 2, 1.f, false});
+            rows.push_back({y + kStripeWidth - kSmooth, 1.f, false});
+            rows.push_back({y + kStripeWidth, 0.f, true});
+        }
+    } else {
+        for (double y = area.top - cell; y < area.bottom + 2 * cell; y += cell)
+            rows.push_back({y, 1.f, false});
+    }
+    const int ny = static_cast<int>(rows.size());
+    const auto at = [nx](int x, int y) {
+        return static_cast<std::size_t>(y) * static_cast<std::size_t>(nx) + static_cast<std::size_t>(x);
+    };
+    const auto column = [&](double x) { return std::clamp((x - left) / cell, 0.0, nx - 1.0); };
+    // The rows from `low` to `high`, as first and one past the last.
+    const auto row_range = [&](double low, double high) {
+        const auto before = [](const Row& r, double y) { return r.y < y; };
+        const auto first = std::lower_bound(rows.begin(), rows.end(), low, before);
+        const auto last = std::lower_bound(first, rows.end(), high, before);
+        return std::pair{static_cast<int>(first - rows.begin()), static_cast<int>(last - rows.begin())};
+    };
+    const std::size_t total = static_cast<std::size_t>(nx) * static_cast<std::size_t>(ny);
+    std::vector<float> field(total, 0.f), nearest(total, 0.f);
+    std::vector<std::int32_t> strongest(total, -1); // ring that set each field value
+    std::vector<std::pair<double, int>> crossings;
+    for (std::size_t r = 0; r < rings.size(); ++r) {
+        const auto& ring = rings[r].points;
+        const std::size_t n = ring.size();
+        double twiceArea = 0.0;
+        LabelBox box{1e18, 1e18, -1e18, -1e18};
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& a = ring[i];
+            const auto& b = ring[(i + 1) % n];
+            twiceArea += a.x * b.y - b.x * a.y;
+            box = {std::min(box.left, a.x), std::min(box.top, a.y),
+                   std::max(box.right, a.x), std::max(box.bottom, a.y)};
+        }
+        // Larger areas fade over a wider band.
+        const double fade = std::clamp(0.12 * std::sqrt(std::abs(twiceArea) / 2), 14.0, 26.0);
+        const int x0 = static_cast<int>(column(box.left - fade)), x1 = static_cast<int>(std::ceil(column(box.right + fade)));
+        const auto [y0, y1] = row_range(box.top - fade, box.bottom + fade);
+        const float reach = static_cast<float>(fade * fade);
+        for (int y = y0; y < y1; ++y)
+            std::fill(nearest.begin() + static_cast<std::ptrdiff_t>(at(x0, y)),
+                      nearest.begin() + static_cast<std::ptrdiff_t>(at(x1, y)) + 1, reach);
+        // Squared distance to the outline, only for grid points close to it.
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& a = ring[i];
+            const auto& b = ring[(i + 1) % n];
+            const double dx = b.x - a.x, dy = b.y - a.y, squared = dx * dx + dy * dy;
+            const auto [r0, r1] = row_range(std::min(a.y, b.y) - fade, std::max(a.y, b.y) + fade);
+            for (int y = r0; y < r1; ++y) {
+                const double py = rows[static_cast<std::size_t>(y)].y;
+                double t0 = 0.0, t1 = 1.0; // the part of this side within reach of the row
+                if (std::abs(dy) > 1e-9) {
+                    t0 = std::clamp((py - fade - a.y) / dy, 0.0, 1.0);
+                    t1 = std::clamp((py + fade - a.y) / dy, 0.0, 1.0);
+                }
+                const double xa = a.x + dx * t0, xb = a.x + dx * t1;
+                const int c0 = static_cast<int>(column(std::min(xa, xb) - fade));
+                const int c1 = static_cast<int>(std::ceil(column(std::max(xa, xb) + fade)));
+                for (int x = c0; x <= c1; ++x) {
+                    const double px = left + x * cell;
+                    const double t = squared > 1e-12
+                        ? std::clamp(((px - a.x) * dx + (py - a.y) * dy) / squared, 0.0, 1.0) : 0.0;
+                    const double ex = px - (a.x + dx * t), ey = py - (a.y + dy * t);
+                    auto& value = nearest[at(x, y)];
+                    value = std::min(value, static_cast<float>(ex * ex + ey * ey));
+                }
+            }
+        }
+        for (int y = y0; y < y1; ++y) {
+            const double py = rows[static_cast<std::size_t>(y)].y;
+            crossings.clear();
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& a = ring[i];
+                const auto& b = ring[(i + 1) % n];
+                if ((a.y <= py) != (b.y <= py))
+                    crossings.emplace_back(a.x + (b.x - a.x) * (py - a.y) / (b.y - a.y), b.y > a.y ? 1 : -1);
+            }
+            std::sort(crossings.begin(), crossings.end());
+            std::size_t next = 0;
+            int winding = 0;
+            for (int x = x0; x <= x1; ++x) {
+                const double px = left + x * cell;
+                for (; next < crossings.size() && crossings[next].first <= px; ++next)
+                    winding += crossings[next].second;
+                const double distance = std::sqrt(nearest[at(x, y)]) * (winding ? 1.0 : -1.0);
+                const double t = std::clamp(distance / fade + 0.35, 0.0, 1.0);
+                const float strength = static_cast<float>(t * t * (3.0 - 2.0 * t));
+                if (strength <= field[at(x, y)]) continue;
+                field[at(x, y)] = strength;
+                strongest[at(x, y)] = static_cast<std::int32_t>(r);
+            }
+        }
+    }
+    constexpr std::uint32_t kUnused = 0xFFFFFFFF;
+    struct Corner { std::uint32_t index; std::size_t group; };
+    std::vector<Corner> corners(total, Corner{kUnused, 0});
+    const auto vertex = [&](int x, int y, std::size_t group) {
+        auto& [index, usedBy] = corners[at(x, y)];
+        if (index == kUnused || usedBy != group) {
+            usedBy = group;
+            const auto ring = strongest[at(x, y)];
+            const auto& line = rows[static_cast<std::size_t>(y)];
+            const double px = left + x * cell;
+            index = meshes[group].add(stripes ? Vector2D{(line.y + px) * kHalfRoot, (line.y - px) * kHalfRoot}
+                                     : Vector2D{px, line.y}, field[at(x, y)] * line.strength,
+                                     ring < 0 ? -1 : rings[static_cast<std::size_t>(ring)].index);
+        }
+        return index;
+    };
+    const auto all = [&](int x, int y, const auto& test) {
+        return test(field[at(x, y)]) && test(field[at(x + 1, y)]) &&
+               test(field[at(x, y + 1)]) && test(field[at(x + 1, y + 1)]);
+    };
+    const auto empty = [](float v) { return v <= 0.f; };
+    const auto full = [](float v) { return v >= 1.f; };
+    for (int y = 0; y + 1 < ny; ++y) {
+        if (rows[static_cast<std::size_t>(y)].gapBelow) continue;
+        for (int x = 0; x + 1 < nx; ++x) {
+            if (all(x, y, empty)) continue;
+            // The bowl that is strongest here decides which mesh this piece is in.
+            std::size_t best = at(x, y);
+            for (const auto other : {at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)})
+                if (field[other] > field[best]) best = other;
+            const auto ring = strongest[best];
+            const auto group = rings[static_cast<std::size_t>(ring)].group;
+            const auto even = [&](int column) {
+                return all(column, y, full) && strongest[at(column, y)] == ring &&
+                       strongest[at(column + 1, y)] == ring && strongest[at(column, y + 1)] == ring &&
+                       strongest[at(column + 1, y + 1)] == ring;
+            };
+            int end = x + 1;
+            if (even(x)) // one long piece across an evenly tinted row
+                while (end + 1 < nx && even(end)) ++end;
+            auto& mesh = meshes[group];
+            const auto a = vertex(x, y, group), b = vertex(end, y, group);
+            const auto c = vertex(end, y + 1, group), d = vertex(x, y + 1, group);
+            // Split along the side that changes least, for an even fade.
+            if (std::abs(mesh.strength[a] - mesh.strength[c]) <= std::abs(mesh.strength[b] - mesh.strength[d])) {
+                mesh.triangle(a, b, c);
+                mesh.triangle(a, c, d);
+            } else {
+                mesh.triangle(a, b, d);
+                mesh.triangle(b, c, d);
+            }
+            x = end - 1;
+        }
+    }
+    return meshes;
+}
+
+struct ShadedArea {
+    std::array<float, 4> color{};
+    AreaMesh mesh;
+};
+constexpr float kSoftFill = 0.5f, kStripeFill = 0.4f; // opacity per style
+std::vector<ShadedArea> g_shadedAreas; // one for each colour
+std::vector<std::array<float, 4>> g_bowlColours; // difficulty colours seen on bowls, for the legend
+std::uintptr_t g_shadedLayer = 0; // stroke layer they belong to
+std::unordered_map<std::int32_t, std::array<float, 4>> g_groundColours; // line colour by bowl
+struct GroundView { // what the ground stripes are cut for
+    MapCamera camera;
+    LabelBox box{};
+    double stripes = 0.0;
+    std::uint64_t version = 0;
+    std::unordered_set<std::int32_t> bowls; // on screen
+} g_groundView;
+
+using PaintAreaFn = void(__fastcall*)(std::uintptr_t elementList, std::int32_t layerId,
+                                      std::uintptr_t geometry, const MapArea* area, float opacity);
+PaintAreaFn g_paintArea = nullptr;
+using PaintStrokeLayerFn = std::int32_t(__fastcall*)(std::uintptr_t layer, std::uintptr_t args,
+    std::uintptr_t geometry, std::uintptr_t culling, std::uintptr_t elementList,
+    std::int32_t layerId, std::uintptr_t style, bool parentEnabled);
+PaintStrokeLayerFn g_originalPaintStrokeLayer = nullptr;
+void* g_paintStrokeLayerAddress = nullptr;
+
+// FSlateDrawElement::MakeCustomVerts, which copies the arrays it is given.
+using MakeTrianglesFn = std::uintptr_t(__fastcall*)(std::uintptr_t elementList, std::uintptr_t layerId,
+    std::uintptr_t resource, std::uintptr_t vertices, std::uintptr_t indices, std::uintptr_t a6,
+    std::uintptr_t a7, std::uintptr_t a8, std::uintptr_t a9, std::uintptr_t a10);
+MakeTrianglesFn g_originalMakeTriangles = nullptr;
+void* g_makeTrianglesAddress = nullptr;
+
+// The mesh that replaces the triangles of the area being painted right now.
+struct PendingMesh {
+    const MapArea* area;
+    const AreaMesh* mesh;
+    std::uintptr_t geometry;
+    float strength;
+    const std::unordered_set<std::int32_t>* lit; // highlighted trails, if any are
+};
+thread_local const PendingMesh* t_pendingMesh = nullptr;
+std::atomic<unsigned int> g_meshLogs{0};
+
+std::uintptr_t __fastcall hooked_make_triangles(std::uintptr_t elementList, std::uintptr_t layerId,
+        std::uintptr_t resource, std::uintptr_t vertices, std::uintptr_t indices, std::uintptr_t a6,
+        std::uintptr_t a7, std::uintptr_t a8, std::uintptr_t a9, std::uintptr_t a10) {
+    const auto* pending = std::exchange(t_pendingMesh, nullptr);
+    const auto original = [&](std::uintptr_t v, std::uintptr_t i) {
+        return g_originalMakeTriangles(elementList, layerId, resource, v, i, a6, a7, a8, a9, a10);
+    };
+    if (!pending) return original(vertices, indices);
+    // FSlateVertex: 44 bytes with the position at 0x18 and the colour at 0x20
+    // (alpha last). Check that against the vertices the game just made.
+    constexpr std::size_t kVertexBytes = 44, kPosition = 0x18, kAlpha = 0x23;
+    ArrayHeader made{};
+    std::array<std::byte, kVertexBytes> vertex{};
+    std::array<float, 6> m{}; // render transform: 2x2 matrix, then translation
+    Vector2D first{};
+    std::array<float, 2> position{};
+    const auto transformed = [&](const Vector2D& p) {
+        const float x = static_cast<float>(p.x), y = static_cast<float>(p.y);
+        return std::array<float, 2>{x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]};
+    };
+    bool valid = read_at(vertices, made) && made.num == pending->area->num &&
+        read_at(made.data, vertex) && read_at(pending->geometry + 0x1C, m) &&
+        read_at(pending->area->points, first);
+    if (valid) {
+        std::memcpy(position.data(), vertex.data() + kPosition, sizeof(position));
+        const auto expected = transformed(first);
+        valid = std::abs(expected[0] - position[0]) < 0.5f && std::abs(expected[1] - position[1]) < 0.5f;
+    }
+    const auto& mesh = *pending->mesh;
+    if (g_meshLogs.fetch_add(1) < 3)
+        write_status("SHADE mesh: layout=" + std::string(valid ? "ok" : "unexpected") +
+                     " corners=" + std::to_string(mesh.points.size()) +
+                     " triangles=" + std::to_string(mesh.indices.size() / 3));
+    if (!valid) return original(vertices, indices);
+    if (mesh.indices.empty()) return 0;
+    std::vector<std::byte> corners(mesh.points.size() * kVertexBytes);
+    constexpr float kFaded = 0.25f; // as the game fades lines that are not highlighted
+    for (std::size_t i = 0; i < mesh.points.size(); ++i) {
+        const auto at = transformed(mesh.points[i]);
+        const float strength = pending->strength *
+            (pending->lit && !pending->lit->contains(mesh.owner[i]) ? kFaded : 1.f);
+        std::memcpy(vertex.data() + kPosition, at.data(), sizeof(at));
+        vertex[kAlpha] = static_cast<std::byte>(static_cast<int>(
+            std::clamp(mesh.strength[i] * strength, 0.f, 1.f) * 255.f + 0.5f));
+        std::memcpy(corners.data() + i * kVertexBytes, vertex.data(), kVertexBytes);
+    }
+    const ArrayHeader cornerView{reinterpret_cast<std::uintptr_t>(corners.data()),
+                                 static_cast<std::int32_t>(mesh.points.size()),
+                                 static_cast<std::int32_t>(mesh.points.size())};
+    const ArrayHeader indexView{reinterpret_cast<std::uintptr_t>(mesh.indices.data()),
+                                static_cast<std::int32_t>(mesh.indices.size()),
+                                static_cast<std::int32_t>(mesh.indices.size())};
+    return original(reinterpret_cast<std::uintptr_t>(&cornerView),
+                    reinterpret_cast<std::uintptr_t>(&indexView));
+}
+
+// Draw a mesh through the game's area painter, with a placeholder for it to fill.
+void paint_mesh(std::uintptr_t elementList, std::int32_t layerId, std::uintptr_t geometry,
+                const AreaMesh& mesh, const std::array<float, 4>& color, float strength,
+                const std::unordered_set<std::int32_t>* lit = nullptr) {
+    if (mesh.indices.empty()) return;
+    const Vector2D p = mesh.points.front();
+    const std::array<Vector2D, 3> placeholder{{p, {p.x + 4.0, p.y}, {p.x, p.y + 4.0}}};
+    MapArea area;
+    area.points = reinterpret_cast<std::uintptr_t>(placeholder.data());
+    area.num = area.max = static_cast<std::int32_t>(placeholder.size());
+    area.color = color;
+    const PendingMesh pending{&area, &mesh, geometry, strength, lit};
+    t_pendingMesh = &pending;
+    g_paintArea(elementList, layerId, geometry, &area, 0.f); // no dashed edge
+    t_pendingMesh = nullptr;
+}
+
+// Project one outline, cutting off anything behind the camera.
+std::vector<Vector2D> project_ring(const std::vector<Vector3D>& ring, const MapCamera& camera) {
+    constexpr double kNear = 100.0;
+    std::vector<Vector2D> result;
+    for (std::size_t i = 0; i < ring.size(); ++i) {
+        const auto& a = ring[i];
+        const auto& b = ring[(i + 1) % ring.size()];
+        const double da = camera.depth(a) - kNear, db = camera.depth(b) - kNear;
+        if (da >= 0.0) result.push_back(camera.project(a));
+        if ((da >= 0.0) != (db >= 0.0)) {
+            const double t = da / (da - db);
+            result.push_back(camera.project({a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
+                                             a.z + (b.z - a.z) * t}));
+        }
+    }
+    return result;
+}
+
+std::atomic<unsigned int> g_shadePasses{0};
+
+// Where one stripe of the hatching is. Stripes keep their width at any zoom,
+// so they cannot be tied to the terrain exactly. Instead they are moved along
+// with the bowls, mostly those near the middle of the view.
+double g_stripePosition = 0.0;
+std::unordered_map<std::int32_t, double> g_ringPositions; // across the stripes
+
+void follow_with_stripes(const std::vector<std::pair<std::int32_t, Vector2D>>& centres,
+                         const LabelBox& view) {
+    const Vector2D middle{(view.left + view.right) / 2, (view.top + view.bottom) / 2};
+    double moved = 0.0, weights = 0.0;
+    std::unordered_map<std::int32_t, double> positions;
+    for (const auto& [index, centre] : centres) {
+        const double position = positions[index] = across_stripes(centre);
+        const auto before = g_ringPositions.find(index);
+        if (before == g_ringPositions.end()) continue;
+        const double distance = std::hypot(centre.x - middle.x, centre.y - middle.y) / 300.0;
+        const double weight = 1.0 / (1.0 + distance * distance);
+        moved += weight * (position - before->second);
+        weights += weight;
+    }
+    if (weights > 0.0 && std::isfinite(moved))
+        g_stripePosition = std::fmod(g_stripePosition + moved / weights, kStripePeriod);
+    g_ringPositions = std::move(positions);
+}
+
+// Work out the areas to fill. `paths` are the bowls' own lines, which say
+// where each bowl is on the map and how much of it is hidden by terrain.
+void update_shaded_bowls(std::uintptr_t mapWidget, std::uintptr_t layer,
+                         const std::vector<StrokePath>& paths) {
+    g_shadedAreas.clear();
+    g_shadedLayer = layer;
+    const bool hatched = g_strokeStyle == StrokeStyle::Hatched;
+    const auto fixedColour = static_cast<std::size_t>(g_areaColour.load());
+    const bool byDifficulty = fixedColour >= kAreaColours.size();
+    std::vector<SoftRing> softRings;
+    std::vector<std::pair<std::int32_t, Vector2D>> centres;
+    if (!g_originalPaintStrokeLayer || !g_paintArea || g_bowlRings.empty()) return;
+    const auto camera = map_camera(mapWidget);
+    const bool log = g_shadePasses.fetch_add(1) < 6;
+    if (!camera) {
+        if (log) write_status("SHADE: camera unavailable");
+        return;
+    }
+    std::unordered_map<std::int32_t, const StrokePath*> pathByIndex;
+    for (const auto& path : paths) {
+        auto& best = pathByIndex[path.index];
+        if (!best || path.points.size() > best->points.size()) best = &path;
+    }
+    const auto viewport = map_viewport(mapWidget);
+    int behind = 0, outside = 0, missing = 0, misplaced = 0;
+    for (const auto& ring : g_bowlRings) {
+        const auto found = pathByIndex.find(ring.index);
+        if (found == pathByIndex.end()) { ++missing; continue; }
+        const auto& path = *found->second;
+        std::size_t group = 0;
+        if (byDifficulty) {
+            const std::array<float, 4> colour{path.color[0], path.color[1], path.color[2], 1.f};
+            const auto known = std::find(g_bowlColours.begin(), g_bowlColours.end(), colour);
+            group = static_cast<std::size_t>(known - g_bowlColours.begin());
+            if (known == g_bowlColours.end()) {
+                if (group < 16) g_bowlColours.push_back(colour);
+                else group = 0;
+            }
+            if (g_groundShading) g_groundColours[ring.index] = colour;
+        }
+        const auto seen = std::count_if(path.visible.begin(), path.visible.end(),
+                                        [](std::uint8_t v) { return v != 0; });
+        if (!g_groundShading && seen * 3 < static_cast<std::ptrdiff_t>(path.visible.size())) { ++behind; continue; }
+        auto outline = project_ring(ring.points, *camera);
+        if (outline.size() < 3) { ++outside; continue; }
+        LabelBox box{1e18, 1e18, -1e18, -1e18};
+        for (const auto& p : outline) {
+            box = {std::min(box.left, p.x), std::min(box.top, p.y),
+                   std::max(box.right, p.x), std::max(box.bottom, p.y)};
+        }
+        if (!(box.right - box.left < 1e5 && box.bottom - box.top < 1e5) ||
+            (viewport && (box.right < viewport->left || box.left > viewport->right ||
+                          box.bottom < viewport->top || box.top > viewport->bottom))) {
+            ++outside;
+            continue;
+        }
+        // The game's own line has to pass through the area projected here. If
+        // it does not, the two projections disagree: do not draw nonsense.
+        const auto& check = path.points[path.points.size() / 2];
+        constexpr double kTolerance = 12.0;
+        if (check.x < box.left - kTolerance || check.x > box.right + kTolerance ||
+            check.y < box.top - kTolerance || check.y > box.bottom + kTolerance) {
+            ++misplaced;
+            continue;
+        }
+        centres.emplace_back(ring.index, Vector2D{(box.left + box.right) / 2, (box.top + box.bottom) / 2});
+        softRings.push_back({std::move(outline), ring.index, group});
+    }
+    if (g_groundShading) { // laid on the terrain instead
+        const LabelBox view = viewport.value_or(LabelBox{0.0, 0.0, 2560.0, 1440.0});
+        if (hatched) follow_with_stripes(centres, view);
+        auto& held = g_groundView;
+        if (!held.version || held.stripes != g_stripePosition ||
+            std::memcmp(&held.camera, &*camera, sizeof(MapCamera)) != 0 ||
+            std::memcmp(&held.box, &view, sizeof(view)) != 0) ++held.version;
+        held.camera = *camera;
+        held.box = view;
+        held.stripes = g_stripePosition;
+        held.bowls.clear();
+        for (const auto& [index, centre] : centres) held.bowls.insert(index);
+        return;
+    }
+    const std::size_t shown = softRings.size();
+    if (!softRings.empty()) {
+        const LabelBox view = viewport.value_or(LabelBox{0.0, 0.0, 2560.0, 1440.0});
+        if (hatched) follow_with_stripes(centres, view);
+        auto meshes = fill_soft(std::move(softRings), byDifficulty ? g_bowlColours.size() : 1, view,
+                                hatched ? std::optional<double>(g_stripePosition) : std::nullopt);
+        for (std::size_t i = 0; i < meshes.size(); ++i)
+            g_shadedAreas.push_back({byDifficulty ? g_bowlColours[i] : kAreaColours[fixedColour],
+                                     std::move(meshes[i])});
+    }
+    if (log)
+        write_status("SHADE: outlines=" + std::to_string(g_bowlRings.size()) +
+                     " shown=" + std::to_string(shown) +
+                     " behind_terrain=" + std::to_string(behind) +
+                     " off_screen=" + std::to_string(outside) +
+                     " no_line=" + std::to_string(missing) +
+                     " misplaced=" + std::to_string(misplaced) +
+                     " centre=" + std::to_string(static_cast<int>(camera->centre.x)) + "," +
+                     std::to_string(static_cast<int>(camera->centre.y)) +
+                     " scale=" + std::to_string(static_cast<int>(camera->scale.x)) + "," +
+                     std::to_string(static_cast<int>(camera->scale.y)));
+}
+
+// --- Legend -------------------------------------------------------------------
+// Rows for this mod's own map symbols, made with the game's own row functions so
+// that they look like the rest. Each sample is an empty stroke layer widget,
+// which hooked_paint_stroke_layer then draws on.
+enum class LegendSample { Ungroomed, Night, Bowl };
+std::unordered_map<std::uintptr_t, LegendSample> g_legendSamples; // by sample widget
+std::atomic<unsigned int> g_legendPasses{0};
+
+using BuildLegendFn = void(__fastcall*)(std::uintptr_t mapWidget);
+BuildLegendFn g_originalBuildLegend = nullptr;
+void* g_buildLegendAddress = nullptr;
+using AddLegendRowFn = void(__fastcall*)(std::uintptr_t mapWidget, std::uintptr_t sample,
+                                         const RC::Unreal::FText* label, std::uint8_t kind,
+                                         std::uint8_t difficulty);
+AddLegendRowFn g_addLegendRow = nullptr;
+using MakeLegendSampleFn = std::uintptr_t(__fastcall*)(std::uintptr_t mapWidget, void* stroke,
+                                                       void* areas);
+MakeLegendSampleFn g_makeLegendSample = nullptr;
+constexpr std::size_t kLegendRowCountOffset = 0x508, kHoveredLegendRowOffset = 0x510;
+constexpr std::size_t kLegendSourceOffset = 0x578; // weak pointer to the trail records
+constexpr std::uint8_t kTerrainParkRow = 3;
+std::unordered_map<std::int32_t, LegendSample> g_legendRows; // by position in the game's list
+
+using HighlightLegendFn = void(__fastcall*)(std::uintptr_t mapWidget);
+HighlightLegendFn g_originalHighlightLegend = nullptr;
+void* g_highlightLegendAddress = nullptr;
+using ResolveWeakObjectFn = std::uintptr_t(__fastcall*)(std::uintptr_t weakPointer);
+ResolveWeakObjectFn g_resolveWeakObject = nullptr; // the game's own; null if the object is gone
+constexpr double kSampleWidth = 36.0, kSampleHeight = 14.0; // set by the game's row function
+
+void __fastcall hooked_build_legend(std::uintptr_t mapWidget) {
+    reload_visual_settings_if_changed();
+    g_legendSamples.clear();
+    g_legendRows.clear();
+    g_bowlColours.clear();
+    g_originalBuildLegend(mapWidget);
+    std::vector<std::pair<LegendSample, const wchar_t*>> rows;
+    if (g_ungroomedStyle == 1 && g_originalPaintSymbol)
+        rows.emplace_back(LegendSample::Ungroomed, STR("Ungroomed"));
+    if (g_nightStyle == 1) rows.emplace_back(LegendSample::Night, STR("Night skiing"));
+    if (shades_bowls(g_strokeStyle)) rows.emplace_back(LegendSample::Bowl, STR("Bowl"));
+    std::int32_t before = 0;
+    // The game leaves the list empty if there is no legend to fill.
+    if (!read_at(mapWidget + kLegendRowCountOffset, before) || before <= 0 || before > 64) return;
+    int added = 0;
+    for (const auto& [kind, name] : rows) {
+        std::array<std::byte, 72> stroke{}; // no points: the game adds no line
+        ArrayHeader areas{};
+        const auto sample = g_makeLegendSample(mapWidget, stroke.data(), &areas);
+        if (!sample) break;
+        const RC::Unreal::FText label(name);
+        g_addLegendRow(mapWidget, sample, &label, kTerrainParkRow, 0);
+        g_legendSamples[sample] = kind;
+        std::int32_t now = 0;
+        if (!read_at(mapWidget + kLegendRowCountOffset, now) || now != before + added + 1) break;
+        if (g_originalHighlightLegend) {
+            g_legendRows[before + added++] = kind;
+            continue;
+        }
+        // Without the highlight hook the mouse would pick out terrain parks here,
+        // so take the row off the game's list, which is only used for that.
+        safe_copy(reinterpret_cast<void*>(mapWidget + kLegendRowCountOffset), &before, sizeof(before));
+    }
+    if (g_legendPasses.fetch_add(1) < 4)
+        write_status("LEGEND: game_rows=" + std::to_string(before) +
+                     " added=" + std::to_string(added) + "/" + std::to_string(rows.size()));
+}
+
+bool legend_row_covers(LegendSample kind, std::int32_t index) {
+    if (kind == LegendSample::Bowl) return index_is_replaced_bowl(index);
+    const auto* facts = trail_facts(index);
+    if (!facts || !facts->trail || !facts->known) return false;
+    return kind == LegendSample::Night ? facts->night
+                                       : !facts->groomed && !index_is_replaced_bowl(index);
+}
+
+// The game picks the trails to highlight for the legend row under the mouse. For
+// a terrain park row it takes every record with a non-zero number at +0x80. This
+// mod's rows are of that kind, and while the game looks through the records
+// those numbers say which trails the row stands for. They are put back at once.
+void __fastcall hooked_highlight_legend(std::uintptr_t mapWidget) {
+    constexpr std::size_t kParkNumber = 0x80;
+    std::int32_t hovered = -1;
+    const auto row = read_at(mapWidget + kHoveredLegendRowOffset, hovered)
+        ? g_legendRows.find(hovered) : g_legendRows.end();
+    if (row == g_legendRows.end()) {
+        g_originalHighlightLegend(mapWidget);
+        return;
+    }
+    ArrayHeader records{};
+    const auto source = g_resolveWeakObject(mapWidget + kLegendSourceOffset);
+    std::vector<std::int32_t> saved;
+    if (source && read_at(source + 0x70, records) && records.data && records.num > 0 &&
+        records.num <= kMaxSourceRecords) {
+        for (std::int32_t i = 0; i < records.num; ++i) {
+            const auto number = records.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes + kParkNumber;
+            const std::int32_t covered = legend_row_covers(row->second, i) ? 1 : 0;
+            std::int32_t before = 0;
+            if (!read_at(number, before) ||
+                !safe_copy(reinterpret_cast<void*>(number), &covered, sizeof(covered))) break;
+            saved.push_back(before);
+        }
+    }
+    g_originalHighlightLegend(mapWidget);
+    for (std::size_t i = 0; i < saved.size(); ++i)
+        safe_copy(reinterpret_cast<void*>(records.data + i * kSourceRecordBytes + kParkNumber),
+                  &saved[i], sizeof(saved[i]));
+}
+
+// A small piece of shaded bowl: one soft patch, or a few stripes. With several
+// `parts`, only the stripes or the section for number `part`.
+AreaMesh sample_bowl_mesh(bool hatched, int part, int parts) {
+    constexpr double kFade = 3.0, kStripe = 5.0, kSpacing = 12.0;
+    const double from = kSampleWidth * part / parts, to = kSampleWidth * (part + 1) / parts;
+    AreaMesh mesh;
+    const auto corner = [&](double x, double y) {
+        const double edge = std::min({x, kSampleWidth - x, y, kSampleHeight - y});
+        return mesh.add({x, y}, static_cast<float>(std::clamp(edge / kFade, 0.0, 1.0)));
+    };
+    // One-pixel rows, with corners where the fade starts and ends.
+    const auto band = [&](double y, double top0, double top1, double low0, double low1) {
+        const auto inside = [](double x) { return std::clamp(x, 0.0, kSampleWidth); };
+        const auto a = corner(inside(top0), y), b = corner(inside(top1), y);
+        const auto c = corner(inside(low0), y + 1.0), d = corner(inside(low1), y + 1.0);
+        mesh.triangle(a, b, c);
+        mesh.triangle(b, d, c);
+    };
+    for (double y = 0.0; y < kSampleHeight; y += 1.0) {
+        if (hatched) {
+            for (int i = part; i < 4; i += parts) {
+                const double x = 5.0 + i * kSpacing - y;
+                for (const double left : {x, x + kStripe / 2})
+                    band(y, left, left + kStripe / 2, left - 1.0, left + kStripe / 2 - 1.0);
+            }
+        } else {
+            const double edges[] = {from, std::clamp(kFade, from, to),
+                                    std::clamp(kSampleWidth - kFade, from, to), to};
+            for (int i = 0; i < 3; ++i) band(y, edges[i], edges[i + 1], edges[i], edges[i + 1]);
+        }
+    }
+    return mesh;
+}
+
+void paint_legend_sample(LegendSample kind, std::uintptr_t geometry, std::uintptr_t elementList,
+                         std::int32_t layerId, float opacity) {
+    const std::vector<Vector2D> line{{3.0, kSampleHeight / 2}, {kSampleWidth - 3.0, kSampleHeight / 2}};
+    constexpr float kThickness = 4.0f;
+    if (kind == LegendSample::Ungroomed) {
+        if (g_originalPaintSymbol)
+            paint_dots(elementList, static_cast<std::uintptr_t>(layerId + 2), geometry, line,
+                       g_darkColor.data(), kThickness, opacity);
+        return;
+    }
+    if (kind == LegendSample::Night) {
+        const ArrayHeader view{reinterpret_cast<std::uintptr_t>(line.data()), 2, 2};
+        const auto paint = [&](int layer, const float* color, float width, float alpha) {
+            g_originalPaintLine(elementList, static_cast<std::uintptr_t>(layerId + layer), geometry,
+                reinterpret_cast<std::uintptr_t>(&view), reinterpret_cast<std::uintptr_t>(color),
+                width, alpha, 0);
+        };
+        // Stronger than on the map, because the legend is nearly as light as the glow.
+        paint(1, kLampColour, kThickness + 8.0f, opacity * 0.5f);
+        paint(1, kLampColour, kThickness + 4.0f, opacity * 0.8f);
+        paint(2, g_darkColor.data(), kThickness, opacity);
+        return;
+    }
+    const StrokeStyle style = g_strokeStyle;
+    if (!shades_bowls(style) || !g_paintArea) return;
+    // On a patch of snow, as light colours would not show on the legend itself.
+    static constexpr std::array<float, 4> kSnow{0.565f, 0.638f, 0.745f, 1.f}; // #C6D1E0
+    AreaMesh patch;
+    const auto a = patch.add({0.0, 0.0}, 1.f), b = patch.add({kSampleWidth, 0.0}, 1.f);
+    const auto c = patch.add({kSampleWidth, kSampleHeight}, 1.f), d = patch.add({0.0, kSampleHeight}, 1.f);
+    patch.triangle(a, b, c);
+    patch.triangle(a, c, d);
+    paint_mesh(elementList, layerId, geometry, patch, kSnow, opacity);
+    std::vector<std::array<float, 4>> colours;
+    const auto fixedColour = static_cast<std::size_t>(g_areaColour.load());
+    if (fixedColour < kAreaColours.size()) colours.push_back(kAreaColours[fixedColour]);
+    else colours.assign(g_bowlColours.begin(),
+                        g_bowlColours.begin() + std::min<std::ptrdiff_t>(4, std::ssize(g_bowlColours)));
+    const bool hatched = style == StrokeStyle::Hatched;
+    // Stronger than on the map: pale stripes this small would not show.
+    constexpr float kSampleStripe = 0.85f;
+    const int parts = static_cast<int>(colours.size());
+    for (int i = 0; i < parts; ++i)
+        paint_mesh(elementList, layerId + 1, geometry, sample_bowl_mesh(hatched, i, parts),
+                   colours[static_cast<std::size_t>(i)], opacity * (hatched ? kSampleStripe : kSoftFill));
+}
+
+// The trails the game highlights while the mouse is on a legend row or a name,
+// or nothing if all trails are shown normally. The set is an array of 12-byte
+// entries, each starting with a source index.
+bool g_highlightReadable = false;
+std::optional<std::unordered_set<std::int32_t>> highlighted_trails(std::uintptr_t layer) {
+    std::uint8_t active = 0;
+    ArrayHeader entries{};
+    if (!g_highlightReadable || !read_at(layer + 0x3A8, active) || active != 1 ||
+        !read_at(layer + 0x358, entries) || !entries.data || entries.num <= 0 ||
+        entries.num > kMaxSourceRecords) return std::nullopt;
+    std::unordered_set<std::int32_t> trails;
+    for (std::int32_t i = 0; i < entries.num; ++i) {
+        std::int32_t index = -1;
+        if (!read_at(entries.data + static_cast<std::uintptr_t>(i) * 12, index)) return std::nullopt;
+        trails.insert(index);
+    }
+    return trails;
+}
+
+std::int32_t __fastcall hooked_paint_stroke_layer(std::uintptr_t layer, std::uintptr_t args,
+        std::uintptr_t geometry, std::uintptr_t culling, std::uintptr_t elementList,
+        std::int32_t layerId, std::uintptr_t style, bool parentEnabled) {
+    float opacity = 1.f; // the widget alpha the game applies to its own lines
+    if (layer && layer == g_shadedLayer && shades_bowls(g_strokeStyle) && !g_groundShading &&
+        !g_shadedAreas.empty() && read_at(style + 0xC, opacity)) {
+        const float fill = g_strokeStyle == StrokeStyle::Hatched ? kStripeFill : kSoftFill;
+        const auto lit = highlighted_trails(layer);
+        for (const auto& shaded : g_shadedAreas)
+            paint_mesh(elementList, layerId, geometry, shaded.mesh, shaded.color, opacity * fill,
+                       lit ? &*lit : nullptr);
+    } else if (const auto sample = g_legendSamples.find(layer);
+               sample != g_legendSamples.end() && read_at(style + 0xC, opacity)) {
+        paint_legend_sample(sample->second, geometry, elementList, layerId, opacity);
+    }
+    return g_originalPaintStrokeLayer(layer, args, geometry, culling, elementList, layerId,
+                                      style, parentEnabled);
+}
+
+// --- Trail register -----------------------------------------------------------
+// The map's records do not say how a trail is run. Match each one to the game's
+// trail register by name and, for repeated names, by where the trail starts.
+struct RegisteredTrail { Vector3D start{}; bool groomed = false; bool night = false; };
+
+std::unordered_map<std::wstring, std::vector<RegisteredTrail>> read_trail_register(
+        std::uintptr_t mapWidget) {
+    std::unordered_map<std::wstring, std::vector<RegisteredTrail>> result;
+    if (!g_world.trailsReady) return result;
+    WorldSubsystemParams params{reinterpret_cast<RC::Unreal::UObject*>(mapWidget),
+                                g_world.trailMapClass, nullptr};
+    g_world.subsystemLibrary->ProcessEvent(g_world.getSubsystem, &params);
+    if (!params.result) return result;
+    // TMap<int32, FTrailInfo>: sparse array data, then the allocation bits
+    // (four inline words, or a heap pointer once there are more).
+    const auto map = reinterpret_cast<std::uintptr_t>(params.result) + g_world.trails;
+    ArrayHeader slots{};
+    std::array<std::uint32_t, 4> inlineBits{};
+    std::uintptr_t heapBits = 0;
+    std::int32_t bitCount = 0;
+    if (!read_at(map, slots) || !read_at(map + 0x10, inlineBits) || !read_at(map + 0x20, heapBits) ||
+        !read_at(map + 0x28, bitCount) || slots.num < 1 || slots.num > 8192 ||
+        slots.max < slots.num || bitCount < slots.num || !slots.data) return result;
+    const std::size_t stride = 8 + g_world.trailSize + 8; // key, value, hash links
+    for (std::int32_t i = 0; i < slots.num; ++i) {
+        std::uint32_t word = 0;
+        if (heapBits) {
+            if (!read_at(heapBits + static_cast<std::uintptr_t>(i / 32) * 4, word)) return {};
+        } else if (i < 128) {
+            word = inlineBits[static_cast<std::size_t>(i) / 32];
+        } else {
+            return {};
+        }
+        if (!(word & (1u << (i % 32)))) continue;
+        const auto slot = slots.data + static_cast<std::uintptr_t>(i) * stride;
+        const auto info = slot + 8;
+        std::int32_t key = -1, id = -2;
+        RegisteredTrail trail;
+        std::uint8_t groomed = 0, night = 0;
+        // FTrailInfo starts with its own ID; a mismatch means a changed layout.
+        if (!read_at(slot, key) || !read_at(info, id) || key != id ||
+            !read_at(info + g_world.curveStart, trail.start) ||
+            !read_at(info + g_world.groomed, groomed) || !read_at(info + g_world.night, night) ||
+            groomed > 1 || night > 1) return {};
+        trail.groomed = groomed != 0;
+        trail.night = night != 0;
+        const auto name = ftext_to_label_name(
+            reinterpret_cast<const RC::Unreal::FText*>(info + g_world.name));
+        if (!name.empty()) result[name].push_back(trail);
+    }
+    return result;
+}
+
+std::atomic<unsigned int> g_factPasses{0};
+
+void refresh_trail_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
+    g_trailFacts.clear();
+    ArrayHeader source{};
+    if (!mapWidget || !sourceContext || !read_at(sourceContext + 0x70, source) || !source.data ||
+        source.num < 1 || source.num > kMaxSourceRecords || source.max < source.num) return;
+    const auto registered = read_trail_register(mapWidget);
+    int trails = 0, matched = 0, ungroomed = 0, night = 0, uphill = 0;
+    std::vector<TrailFacts> facts(static_cast<std::size_t>(source.num));
+    for (int i = 0; i < source.num; ++i) {
+        const auto record = source.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes;
+        auto& fact = facts[static_cast<std::size_t>(i)];
+        std::uint8_t shape = 0xFF, closed = 0;
+        ArrayHeader points{};
+        Vector3D first{}, last{};
+        if (!read_at(record, shape) || shape != 0 || !read_at(record + 24, points) ||
+            !read_at(record + 40, closed) || points.num < 2 || points.num > 16384 ||
+            points.max < points.num || !read_at(points.data, first) ||
+            !read_at(points.data + static_cast<std::uintptr_t>(points.num - 1) * sizeof(Vector3D),
+                     last)) continue;
+        ++trails;
+        fact.trail = true;
+        fact.uphill = !closed && last.z > first.z; // a bowl's centreline runs downhill
+        if (fact.uphill) ++uphill;
+        const auto name = ftext_to_label_name(
+            reinterpret_cast<const RC::Unreal::FText*>(record + kSourceRecordNameOffset));
+        const auto found = registered.find(name);
+        if (found == registered.end()) continue;
+        const RegisteredTrail* best = nullptr;
+        double bestDistance = std::numeric_limits<double>::infinity();
+        for (const auto& candidate : found->second) {
+            const double distance = std::hypot(candidate.start.x - first.x, candidate.start.y - first.y);
+            if (!best || distance < bestDistance) { best = &candidate; bestDistance = distance; }
+        }
+        fact.known = true;
+        fact.groomed = best->groomed;
+        fact.night = best->night;
+        ++matched;
+        if (!fact.groomed) ++ungroomed;
+        if (fact.night) ++night;
+    }
+    g_trailFacts = std::move(facts);
+    if (g_factPasses.fetch_add(1) < 6)
+        write_status("TRAILS: registered_names=" + std::to_string(registered.size()) +
+                     " on_map=" + std::to_string(trails) + " matched=" + std::to_string(matched) +
+                     " ungroomed=" + std::to_string(ungroomed) + " night=" + std::to_string(night) +
+                     " stored_uphill=" + std::to_string(uphill));
+}
+
+// Placement records hold weak handles. Match their object index to the label
+// canvas's own children instead of resolving the handle.
+std::unordered_map<std::uint32_t, RC::Unreal::UObject*> canvas_children(RC::Unreal::UObject* canvas) {
+    std::unordered_map<std::uint32_t, RC::Unreal::UObject*> result;
+    std::int32_t count = 0;
+    canvas->ProcessEvent(g_getChildrenCountFn, &count);
+    for (int i = 0; i < count && i < 2048; ++i) {
+        GetPanelChildParams child{i, 0, nullptr};
+        canvas->ProcessEvent(g_getChildAtFn, &child);
+        std::int32_t objectIndex = -1;
+        if (child.result &&
+            read_at(reinterpret_cast<std::uintptr_t>(child.result) + 0xC, objectIndex))
+            result[static_cast<std::uint32_t>(objectIndex)] = child.result;
+    }
+    return result;
+}
+
+// --- Trail names in their trail's colour --------------------------------------
+void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& color, bool outline,
+                  int& changed, int depth = 0) {
+    if (!widget || depth > 6) return;
+    if (widget->IsA(g_textBlockClass)) {
+        std::vector<std::byte> font;
+        if (!copy_text_font(widget, font)) return;
+        if (outline)
+            std::memcpy(font.data() + g_layout.fontOutlineColor, color.data(), sizeof(float) * 4);
+        set_text_style(widget, font, outline ? g_lightColor : color);
+        ++changed;
+        return;
+    }
+    if (!widget->IsA(g_panelWidgetClass)) return;
+    std::int32_t count = 0;
+    widget->ProcessEvent(g_getChildrenCountFn, &count);
+    for (int i = 0; i < count && i < 16; ++i) {
+        GetPanelChildParams child{i, 0, nullptr};
+        widget->ProcessEvent(g_getChildAtFn, &child);
+        if (child.result) colour_texts(child.result, color, outline, changed, depth + 1);
+    }
+}
+
+std::atomic<unsigned int> g_colourPasses{0};
+
+void colour_trail_names(std::uintptr_t mapWidget) {
+    if (g_nameColour != 1 || !g_layout.ready || !mapWidget) return;
+    std::uintptr_t layer = 0, canvasAddress = 0;
+    ArrayHeader strokes{};
+    std::vector<PlacedLabel> placed;
+    if (!read_at(mapWidget + kMapStrokeLayerOffset, layer) || !layer ||
+        !read_at(mapWidget + kMapLabelCanvasOffset, canvasAddress) || !canvasAddress ||
+        !read_at(layer + 0x328, strokes) || !strokes.data || strokes.num < 1 ||
+        strokes.num > 16384 || strokes.max < strokes.num ||
+        !read_placed_labels(mapWidget, placed)) return;
+    auto* canvas = reinterpret_cast<RC::Unreal::UObject*>(canvasAddress);
+    if (!canvas->IsA(g_panelWidgetClass)) return;
+    std::unordered_map<std::int32_t, std::array<float, 4>> colours;
+    for (int i = 0; i < strokes.num; ++i) {
+        const auto record = strokes.data + static_cast<std::uintptr_t>(i) * 72;
+        std::int32_t index = -1;
+        std::array<float, 4> color{};
+        if (read_at(record + 0x38, index) && read_at(record + 0x20, color)) colours[index] = color;
+    }
+    const auto children = canvas_children(canvas);
+    int names = 0, changed = 0;
+    for (const auto& item : placed) {
+        const auto* facts = trail_facts(item.index);
+        const auto colour = colours.find(item.index);
+        const auto child = children.find(static_cast<std::uint32_t>(item.handle));
+        if (item.category != 1 || !facts || !facts->trail || colour == colours.end() ||
+            child == children.end()) continue;
+        // Inverted bowl names keep light letters and take a coloured outline.
+        const bool outline = g_textStyle == TextStyle::Inverted && index_is_replaced_bowl(item.index);
+        ++names;
+        colour_texts(child->second, colour->second, outline, changed);
+    }
+    if (g_colourPasses.fetch_add(1) < 4)
+        write_status("COLOUR: trail_names=" + std::to_string(names) +
+                     " texts=" + std::to_string(changed));
+}
+
 // Move every trail name onto its freshly projected line. Runs after a full map
 // rebuild (settled) and after each camera movement; in both cases the game has
 // just put its labels at their normal positions.
@@ -2632,12 +3856,14 @@ void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult)
     }
 }
 
-// Collect the trail labels of a newly rebuilt map and place them.
+// Collect the trail and lift labels of a newly rebuilt map and place them. A
+// lift keeps its plate and icon; the whole label turns onto its line.
 void rebuild_along_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
     g_alongLabels.clear();
     g_nameGaps.clear();
     g_strokesInstalled = false;
-    if (!g_along.ready || !g_namesAlongTrail || !mapWidget || !sourceContext) return;
+    const bool liftsAlong = g_liftNamePosition == 1;
+    if (!g_along.ready || !(g_namesAlongTrail || liftsAlong) || !mapWidget || !sourceContext) return;
     if (mapWidget != g_alongMapWidget) g_alongFractions.clear();
     g_alongMapWidget = mapWidget;
 
@@ -2652,24 +3878,13 @@ void rebuild_along_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext
     if (!canvas->IsA(g_panelWidgetClass)) return;
     g_nameGapsShown = true;
 
-    // Placement records hold weak handles. Match their object index to the
-    // label canvas's own children instead of resolving the handle.
-    std::unordered_map<std::uint32_t, RC::Unreal::UObject*> childByIndex;
-    std::int32_t count = 0;
-    canvas->ProcessEvent(g_getChildrenCountFn, &count);
-    for (int i = 0; i < count && i < 2048; ++i) {
-        GetPanelChildParams child{i, 0, nullptr};
-        canvas->ProcessEvent(g_getChildAtFn, &child);
-        std::int32_t objectIndex = -1;
-        if (child.result &&
-            read_at(reinterpret_cast<std::uintptr_t>(child.result) + 0xC, objectIndex))
-            childByIndex[static_cast<std::uint32_t>(objectIndex)] = child.result;
-    }
+    const auto childByIndex = canvas_children(canvas);
     for (const auto& item : placed) {
         std::uint8_t shape = 0xFF; // 0 = trail or bowl, 1 = lift
         if (item.category != 1 || item.index < 0 || item.index >= geometry.num ||
             !read_at(geometry.data + static_cast<std::uintptr_t>(item.index) * kSourceRecordBytes,
-                     shape) || shape != 0) continue;
+                     shape) ||
+            !(shape == 0 ? g_namesAlongTrail.load() : shape == 1 && liftsAlong)) continue;
         const auto found = childByIndex.find(static_cast<std::uint32_t>(item.handle));
         if (found == childByIndex.end()) continue;
         AlongLabel label;
@@ -2679,7 +3894,7 @@ void rebuild_along_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext
         if (!contains_text(label.root) ||
             !read_at(reinterpret_cast<std::uintptr_t>(label.root) + g_layout.widgetSlot, label.slot) ||
             !label.slot || !label.slot->IsA(g_canvasSlotClass)) continue;
-        if (label.root->IsA(g_panelWidgetClass)) {
+        if (shape == 0 && label.root->IsA(g_panelWidgetClass)) {
             std::int32_t parts = 0;
             label.root->ProcessEvent(g_getChildrenCountFn, &parts);
             for (int i = 0; i < parts && i < 8; ++i) {
@@ -2694,7 +3909,7 @@ void rebuild_along_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext
         // Measure the same way the game measures its labels: first with the
         // dot (if it stays), then the name alone.
         Vector2D dotSize{};
-        if (g_strokeStyle == StrokeStyle::Hidden && index_is_replaced_bowl(item.index) &&
+        if (hides_bowl_lines(g_strokeStyle) && index_is_replaced_bowl(item.index) &&
             label.dots.size() == 1) {
             label.root->ProcessEvent(g_along.prepass, nullptr);
             label.root->ProcessEvent(g_along.getDesiredSize, &label.rootSize);
@@ -2738,9 +3953,12 @@ using UpdateMapCameraFn = void(__fastcall*)(std::uintptr_t mapWidget, float delt
 UpdateMapCameraFn g_originalUpdateMapCamera = nullptr;
 void* g_updateMapCameraAddress = nullptr;
 
+void update_ground_shading(std::uintptr_t mapWidget);
+
 void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSeconds) {
     g_strokesInstalled = false;
     g_originalUpdateMapCamera(mapWidget, deltaSeconds);
+    update_ground_shading(mapWidget);
     if (g_alongLabels.empty() || mapWidget != g_alongMapWidget) return;
     std::uintptr_t canvas = 0;
     std::uint8_t visibility = kCollapsed;
@@ -2762,6 +3980,7 @@ double __fastcall hooked_full_map_rebuild(std::uintptr_t mapWidget,
         g_mapAttachmentByObjectIndex.clear();
     }
     g_captureMapAttachments.store(g_idLabelStyleEnabled, std::memory_order_release);
+    refresh_trail_facts(mapWidget, a2);
     const double result = g_originalFullMapRebuild(mapWidget, a2, a3);
     g_captureMapAttachments.store(false, std::memory_order_release);
     if (g_idLabelStyleEnabled) {
@@ -2772,6 +3991,7 @@ double __fastcall hooked_full_map_rebuild(std::uintptr_t mapWidget,
     } else {
         apply_map_label_style_pass(mapWidget, "rebuild-end");
     }
+    colour_trail_names(mapWidget);
     rebuild_along_labels(mapWidget, a2);
     return result;
 }
@@ -2954,6 +4174,7 @@ unsigned char __fastcall hooked_generator(std::uintptr_t mapWidget,
     std::vector<std::vector<Vector3D>> paths(static_cast<std::size_t>(originals.num));
     int bowlCount = 0, replaced = 0;
     std::array<std::uint64_t, 8> replacedIndices{};
+    g_bowlRings.clear();
     for (int i = 0; i < originals.num; ++i) {
         auto* record = records.data() + static_cast<std::size_t>(i) * kSourceRecordBytes;
         std::uint8_t shape = 0, closed = 0;
@@ -2975,6 +4196,13 @@ unsigned char __fastcall hooked_generator(std::uintptr_t mapWidget,
         path = slice_centerline(ring);
         if (path.size() < 2 || path.size() > 512) continue;
 
+        if (shades_bowls(g_strokeStyle)) {
+            constexpr std::size_t kMostPoints = 64; // plenty for a tinted area
+            BowlRing outline{i, {}};
+            const std::size_t step = (ring.size() + kMostPoints - 1) / kMostPoints;
+            for (std::size_t k = 0; k < ring.size(); k += step) outline.points.push_back(ring[k]);
+            g_bowlRings.push_back(std::move(outline));
+        }
         const std::uintptr_t newData = reinterpret_cast<std::uintptr_t>(path.data());
         const auto newCount = static_cast<std::int32_t>(path.size());
         const std::uint8_t open = 0;
@@ -3054,6 +4282,79 @@ void resolve_legend_functions() {
     }
     g_along.legendOffset = static_cast<std::size_t>(legend->GetOffset_Internal());
     g_along.geometryBytes = bytes;
+}
+
+// Look up what shaded bowls and the trail register need. Each part is
+// optional: without it the matching option has no effect.
+void resolve_world_functions() {
+    using RC::Unreal::UObjectGlobals::StaticFindObject;
+    const auto find = [](const wchar_t* path) {
+        return StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, path);
+    };
+    const auto sized = [](RC::Unreal::UFunction* fn, std::size_t bytes) {
+        return fn && parameter_bytes(fn) == bytes;
+    };
+    g_world.getOwningPlayer = find(L"/Script/UMG.Widget:GetOwningPlayer");
+    g_world.getCameraManager = find(L"/Script/Engine.GameplayStatics:GetPlayerCameraManager");
+    g_world.getCameraLocation = find(L"/Script/Engine.PlayerCameraManager:GetCameraLocation");
+    g_world.getCameraRotation = find(L"/Script/Engine.PlayerCameraManager:GetCameraRotation");
+    g_world.project = find(L"/Script/Engine.GameplayStatics:ProjectWorldToScreen");
+    g_world.gameplay = StaticFindObject<RC::Unreal::UObject*>(
+        nullptr, nullptr, STR("/Script/Engine.Default__GameplayStatics"));
+    g_world.projectionReady = g_world.gameplay && sized(g_world.getOwningPlayer, 8) &&
+        sized(g_world.getCameraManager, sizeof(CameraManagerParams)) &&
+        sized(g_world.getCameraLocation, sizeof(Vector3D)) &&
+        sized(g_world.getCameraRotation, sizeof(Vector3D)) &&
+        sized(g_world.project, offsetof(ProjectParams, result) + 1);
+    if (!g_world.projectionReady) {
+        const auto bytes = [](RC::Unreal::UFunction* fn) {
+            return fn ? std::to_string(parameter_bytes(fn)) : std::string("missing");
+        };
+        write_status("Projection lookups (parameter bytes): player=" + bytes(g_world.getOwningPlayer) +
+                     " manager=" + bytes(g_world.getCameraManager) +
+                     " location=" + bytes(g_world.getCameraLocation) +
+                     " rotation=" + bytes(g_world.getCameraRotation) +
+                     " project=" + bytes(g_world.project) +
+                     " library=" + std::to_string(g_world.gameplay != nullptr));
+    }
+
+    g_world.getSubsystem = find(L"/Script/Engine.SubsystemBlueprintLibrary:GetWorldSubsystem");
+    g_world.subsystemLibrary = StaticFindObject<RC::Unreal::UObject*>(
+        nullptr, nullptr, STR("/Script/Engine.Default__SubsystemBlueprintLibrary"));
+    g_world.trailMapClass = StaticFindObject<RC::Unreal::UClass*>(
+        nullptr, nullptr, STR("/Script/SkiResortSimulator.TrailMapSubsystem"));
+    auto* info = StaticFindObject<RC::Unreal::UStruct*>(
+        nullptr, nullptr, STR("/Script/SkiResortSimulator.TrailInfo"));
+    auto* curve = StaticFindObject<RC::Unreal::UStruct*>(
+        nullptr, nullptr, STR("/Script/SkiResortSimulator.TrailCurve"));
+    // size 0 = do not check
+    const auto field = [](RC::Unreal::UStruct* owner, const wchar_t* name, std::size_t size,
+                          std::size_t& offset) {
+        auto* property = owner ? owner->GetPropertyByNameInChain(name) : nullptr;
+        if (!property || (size && static_cast<std::size_t>(property->GetSize()) != size)) return false;
+        offset = static_cast<std::size_t>(property->GetOffset_Internal());
+        return true;
+    };
+    std::size_t id = 1, start = 0;
+    g_world.trailsReady = g_world.subsystemLibrary &&
+        sized(g_world.getSubsystem, sizeof(WorldSubsystemParams)) &&
+        field(g_world.trailMapClass, STR("RegisteredTrails"), 0x50, g_world.trails) &&
+        field(info, STR("TrailId"), 4, id) && id == 0 &&
+        field(info, STR("DisplayName"), 0, g_world.name) &&
+        field(info, STR("Curve"), 0, g_world.curveStart) &&
+        field(curve, STR("StartPoint"), sizeof(Vector3D), start) &&
+        field(info, STR("bIsGroomed"), 1, g_world.groomed) &&
+        field(info, STR("bNightSkiing"), 1, g_world.night);
+    if (g_world.trailsReady) {
+        g_world.curveStart += start;
+        g_world.trailSize = static_cast<std::size_t>(info->GetStructureSize());
+        g_world.trailsReady = g_world.trailSize > g_world.night && g_world.trailSize % 8 == 0 &&
+                              g_world.trailSize <= 0x1000;
+    }
+    write_status(std::string("Piste-map lookups: projection=") +
+                 (g_world.projectionReady ? "ready" : "unavailable") + ", trail register=" +
+                 (g_world.trailsReady ? "ready" : "unavailable") +
+                 ", trail record=" + std::to_string(g_world.trailSize) + " bytes");
 }
 
 // Look up what names along trails need beyond the bowl-label styling. Returns
@@ -3226,13 +4527,570 @@ bool resolve_engine_layout() {
     return true;
 }
 
+// --- Ground shading --------------------------------------------------------------
+// Lays each bowl's stripes or tint on the terrain as a real surface while the map
+// is open, so that trees, lifts and buildings cover it. Without it, the shaded
+// styles are painted over the finished picture instead.
+struct GroundTransform {
+    double rotation[4]{0, 0, 0, 1};
+    double translation[4]{};
+    double scale[4]{1, 1, 1, 0};
+};
+struct SpawnParams {
+    RC::Unreal::UObject* context = nullptr; RC::Unreal::UClass* type = nullptr;
+    GroundTransform transform{};
+    std::uint8_t collision = 1; // always spawn
+    std::uint8_t pad0[7]{};
+    RC::Unreal::UObject* owner = nullptr;
+    std::uint8_t scaleMethod = 1;
+    std::uint8_t pad1[7]{};
+    RC::Unreal::UObject* result = nullptr;
+};
+static_assert(sizeof(SpawnParams) == 0x90);
+struct FinishSpawnParams {
+    RC::Unreal::UObject* actor = nullptr; std::uint64_t pad = 0;
+    GroundTransform transform{};
+    std::uint8_t scaleMethod = 1;
+    std::uint8_t pad1[7]{};
+    RC::Unreal::UObject* result = nullptr;
+};
+static_assert(sizeof(FinishSpawnParams) == 0x80);
+struct MeshSectionParams {
+    std::int32_t section = 0, pad = 0;
+    ArrayHeader vertices{}, triangles{}, normals{}, uv0{}, uv1{}, uv2{}, uv3{}, colors{}, tangents{};
+    bool collision = false, srgb = false;
+};
+static_assert(offsetof(MeshSectionParams, collision) == 0x98);
+struct DynamicMaterialParams {
+    std::int32_t element = 0, pad = 0;
+    RC::Unreal::UObject* source = nullptr;
+    RC::Unreal::FName name{};
+    RC::Unreal::UObject* result = nullptr;
+};
+static_assert(sizeof(DynamicMaterialParams) == 0x20);
+struct ColorParams { RC::Unreal::FName name{}; std::array<float, 4> value{}; };
+struct TerrainHeightParams { RC::Unreal::UObject* context; Vector2D location; float result; };
+
+// The game's trail ribbon. Its opacity follows each corner, but it normally
+// ignores what is in front of it; that is switched off while the map is open.
+constexpr const wchar_t* kGroundRibbon = L"/Game/Materials/Decal/M_TrailRibbon.M_TrailRibbon";
+constexpr float kGroundBrightness = 1.4f; // the scene's exposure darkens unlit colours
+constexpr double kGroundBudget = 5.0;   // milliseconds of work per frame
+
+struct GroundMesh {
+    std::vector<Vector3D> points;
+    std::vector<float> strength; // 0 at the outline to 1 inside
+    std::vector<std::int32_t> triangles;
+};
+struct GroundObject { // an engine object, recognisable after it may have been deleted
+    RC::Unreal::UObject* object = nullptr;
+    std::int32_t index = 0;
+    RC::Unreal::FName name{};
+};
+struct GroundBowl {
+    std::int32_t index = 0;
+    GroundObject actor;
+    RC::Unreal::UObject* surface = nullptr; // belongs to the actor
+    RC::Unreal::UObject* material = nullptr;
+    GroundMesh mesh;        // the whole area
+    std::uint64_t view = 0; // the view its stripes were last cut for
+    std::array<float, 4> color{};
+    float lit = 1.f;
+    bool done = false;
+};
+struct GroundShading {
+    bool ready = false;
+    RC::Unreal::UFunction *spawn = nullptr, *finish = nullptr, *section = nullptr, *material = nullptr,
+        *color = nullptr, *height = nullptr, *destroy = nullptr;
+    RC::Unreal::UObject *statics = nullptr, *terrain = nullptr;
+    RC::Unreal::UClass* actorClass = nullptr;
+    std::size_t meshOffset = 0;
+    std::vector<GroundBowl> bowls;
+    std::uint64_t shape = 0; // fingerprint of the outlines that are laid out
+    bool active = false;
+    int idleTicks = 0, frames = 0;
+    double milliseconds = 0.0, longest = 0.0;
+    std::size_t next = 0; // whose turn it is when there is more work than time
+    int cuts = 0;
+    GroundObject changedMaterial; // its depth test is switched on while the map is open
+} g_ground;
+
+GroundObject ground_object(RC::Unreal::UObject* object) {
+    return {object, object->GetInternalIndex(), object->GetNamePrivate()};
+}
+
+// The same object is still in the same slot of the engine's object table. Guards
+// against levels being unloaded while this plugin holds a pointer.
+bool ground_object_alive(const GroundObject& held) {
+    if (!held.object) return false;
+    auto* item = RC::Unreal::UObjectArray::IndexToObject(held.index);
+    return item && item->GetUObject() == held.object && !item->IsUnreachable() &&
+           held.object->GetNamePrivate() == held.name;
+}
+
+RC::Unreal::FBoolProperty* ground_flag(RC::Unreal::UObject* material, const wchar_t* name) {
+    return RC::Unreal::CastField<RC::Unreal::FBoolProperty>(material->GetPropertyByNameInChain(name));
+}
+
+void remove_ground_shading(const char* reason) {
+    if (!g_ground.active) return;
+    int built = 0, removed = 0;
+    for (const auto& bowl : g_ground.bowls) {
+        if (!bowl.actor.object) continue;
+        ++built;
+        if (!ground_object_alive(bowl.actor)) continue;
+        bowl.actor.object->ProcessEvent(g_ground.destroy, nullptr);
+        ++removed;
+    }
+    // Give the game its own material back the way it was.
+    bool restored = false;
+    if (ground_object_alive(g_ground.changedMaterial))
+        if (auto* flag = ground_flag(g_ground.changedMaterial.object, STR("bDisableDepthTest"))) {
+            flag->SetPropertyValueInContainer(g_ground.changedMaterial.object, true);
+            restored = flag->GetPropertyValueInContainer(g_ground.changedMaterial.object);
+        }
+    write_status("GROUND removed " + std::to_string(removed) + " of " + std::to_string(built) +
+                 " surfaces: " + reason +
+                 (g_ground.changedMaterial.object ? restored ? "; material restored"
+                                                             : "; MATERIAL NOT RESTORED" : ""));
+    g_ground.changedMaterial = {};
+    g_ground.bowls.clear();
+    g_ground.active = false;
+}
+
+double ground_height(RC::Unreal::UObject* context, double x, double y) {
+    TerrainHeightParams params{context, {x, y}, 0.f};
+    g_ground.terrain->ProcessEvent(g_ground.height, &params);
+    return params.result;
+}
+
+// A bowl's area as a sheet of squares that follows the terrain and stays above
+// it. All lengths are centimetres.
+GroundMesh ground_mesh(const std::vector<Vector3D>& ring,
+                       const std::function<double(double, double)>& height) {
+    constexpr double kFade = 2000.0, kLift = 400.0, kMostBridge = 500.0;
+    GroundMesh mesh;
+    const std::size_t count = ring.size();
+    double left = std::numeric_limits<double>::max(), right = std::numeric_limits<double>::lowest();
+    double low = left, high = right;
+    for (const auto& p : ring) {
+        left = std::min(left, p.x); right = std::max(right, p.x);
+        low = std::min(low, p.y); high = std::max(high, p.y);
+    }
+    const double cell = std::max(1000.0, std::sqrt((right - left) * (high - low) / 60000.0));
+    if (count < 3 || !std::isfinite(cell)) return mesh;
+    // The grid starts on a multiple of the cell, so neighbouring bowls line up.
+    const double x0 = std::floor(left / cell) * cell, y0 = std::floor(low / cell) * cell;
+    const int nx = static_cast<int>(std::ceil((right - x0) / cell)) + 1;
+    const int ny = static_cast<int>(std::ceil((high - y0) / cell)) + 1;
+    const auto corner = [nx](int i, int j) { return static_cast<std::size_t>(j * nx + i); };
+
+    // Distance to the outline; zero outside it.
+    std::vector<double> depths(static_cast<std::size_t>(nx * ny));
+    for (int j = 0; j < ny; ++j)
+        for (int i = 0; i < nx; ++i) {
+            const double x = x0 + i * cell, y = y0 + j * cell;
+            double best = std::numeric_limits<double>::max();
+            bool inside = false;
+            for (std::size_t k = 0; k < count; ++k) {
+                const auto &a = ring[k], &b = ring[(k + 1) % count];
+                const double dx = b.x - a.x, dy = b.y - a.y, length = dx * dx + dy * dy;
+                if ((a.y > y) != (b.y > y) && x < a.x + dx * (y - a.y) / dy) inside = !inside;
+                const double t = length > 0.0
+                    ? std::clamp(((x - a.x) * dx + (y - a.y) * dy) / length, 0.0, 1.0) : 0.0;
+                best = std::min(best, std::hypot(x - a.x - t * dx, y - a.y - t * dy));
+            }
+            depths[corner(i, j)] = inside ? best : 0.0;
+        }
+    const auto used = [&](int i, int j) { // a square with at least one visible corner
+        return depths[corner(i, j)] > 0.0 || depths[corner(i + 1, j)] > 0.0 ||
+               depths[corner(i, j + 1)] > 0.0 || depths[corner(i + 1, j + 1)] > 0.0;
+    };
+
+    // Terrain heights at half the cell size, looked up when first needed.
+    const int hx = nx * 2 - 1, hy = ny * 2 - 1;
+    std::vector<double> heights(static_cast<std::size_t>(hx * hy),
+                                std::numeric_limits<double>::quiet_NaN());
+    const auto ground = [&](int i, int j) {
+        auto& value = heights[static_cast<std::size_t>(j * hx + i)];
+        if (std::isnan(value)) value = height(x0 + i * cell / 2, y0 + j * cell / 2);
+        return value;
+    };
+
+    // Distant terrain is drawn coarsely and bridges hollows: stay above that
+    // bridge, in both directions, but do not float high over deep gullies.
+    std::vector<double> sheet(depths.size(), 0.0);
+    std::vector<std::uint8_t> needed(depths.size(), 0);
+    for (int j = 0; j + 1 < ny; ++j)
+        for (int i = 0; i + 1 < nx; ++i)
+            if (used(i, j))
+                for (const auto v : {corner(i, j), corner(i + 1, j), corner(i, j + 1), corner(i + 1, j + 1)})
+                    needed[v] = 1;
+    for (int j = 0; j < ny; ++j)
+        for (int i = 0; i < nx; ++i) {
+            if (!needed[corner(i, j)]) continue;
+            double z = ground(i * 2, j * 2);
+            for (const int reach : {1, 2, 4}) {
+                if (i >= reach && i + reach < nx)
+                    z = std::max(z, (ground((i - reach) * 2, j * 2) + ground((i + reach) * 2, j * 2)) / 2);
+                if (j >= reach && j + reach < ny)
+                    z = std::max(z, (ground(i * 2, (j - reach) * 2) + ground(i * 2, (j + reach) * 2)) / 2);
+            }
+            sheet[corner(i, j)] = std::min(z, ground(i * 2, j * 2) + kMostBridge);
+        }
+    // A ridge between two corners would poke through the flat square between
+    // them: lift the ends of every edge and diagonal until its middle is clear.
+    const auto clear = [&](std::size_t a, std::size_t b, double middle) {
+        const double missing = middle - (sheet[a] + sheet[b]) / 2;
+        if (missing > 0.0) { sheet[a] += missing; sheet[b] += missing; }
+    };
+    for (int j = 0; j + 1 < ny; ++j)
+        for (int i = 0; i + 1 < nx; ++i) {
+            if (!used(i, j)) continue;
+            const auto a = corner(i, j), b = corner(i, j + 1), d = corner(i + 1, j), e = corner(i + 1, j + 1);
+            clear(a, d, ground(i * 2 + 1, j * 2));
+            clear(a, b, ground(i * 2, j * 2 + 1));
+            clear(b, e, ground(i * 2 + 1, j * 2 + 2));
+            clear(d, e, ground(i * 2 + 2, j * 2 + 1));
+            clear(b, d, ground(i * 2 + 1, j * 2 + 1)); // the diagonal of the two triangles
+        }
+
+    // Fade over 20 m, or less in a bowl too narrow to reach full strength then.
+    const double deepest = *std::max_element(depths.begin(), depths.end());
+    const double fade = std::max(100.0, std::min(kFade, deepest * 0.7));
+    std::vector<std::int32_t> placed(depths.size(), -1);
+    const auto place = [&](int i, int j) {
+        auto& number = placed[corner(i, j)];
+        if (number < 0) {
+            number = static_cast<std::int32_t>(mesh.points.size());
+            mesh.points.push_back({x0 + i * cell, y0 + j * cell, sheet[corner(i, j)] + kLift});
+            const double f = std::clamp(depths[corner(i, j)] / fade, 0.0, 1.0);
+            mesh.strength.push_back(static_cast<float>(f * f * (3.0 - 2.0 * f)));
+        }
+        return number;
+    };
+    for (int j = 0; j + 1 < ny; ++j)
+        for (int i = 0; i + 1 < nx; ++i) {
+            if (!used(i, j)) continue;
+            const auto a = place(i, j), b = place(i, j + 1), d = place(i + 1, j), e = place(i + 1, j + 1);
+            // Unreal's front faces: the reverse of the mathematical order.
+            for (const std::int32_t v : {a, b, d, b, e, d}) mesh.triangles.push_back(v);
+        }
+    return mesh;
+}
+
+// Cuts stripes out of a sheet that look straight from the player's camera,
+// however the terrain bends: every edge lies in a plane through the camera.
+GroundMesh cut_straight_stripes(const GroundMesh& mesh, const GroundView& view) {
+    constexpr double kMargin = 150.0, kNear = 500.0; // map units, centimetres
+    const auto& camera = view.camera;
+    struct Corner { double across, depth, x, y; };
+    std::vector<Corner> corners;
+    corners.reserve(mesh.points.size());
+    for (const auto& p : mesh.points) {
+        const Vector3D d{p.x - camera.origin.x, p.y - camera.origin.y, p.z - camera.origin.z};
+        // Map position multiplied by depth, which is linear in space.
+        const double depth = MapCamera::dot(d, camera.forward);
+        const double x = camera.centre.x * depth + camera.scale.x * MapCamera::dot(d, camera.right);
+        const double y = camera.centre.y * depth - camera.scale.y * MapCamera::dot(d, camera.up);
+        const double divisor = std::max(depth, 1.0);
+        corners.push_back({across_stripes({x, y}), depth, x / divisor, y / divisor});
+    }
+    struct Point { Vector3D at; double strength, across, depth; };
+    const auto clip = [](const std::array<Point, 8>& from, int count, std::array<Point, 8>& to,
+                         double edge, double sign) {
+        int kept = 0;
+        for (int i = 0; i < count; ++i) {
+            const auto &a = from[static_cast<std::size_t>(i)];
+            const auto &b = from[static_cast<std::size_t>((i + 1) % count)];
+            const double da = sign * (a.across - edge * a.depth), db = sign * (b.across - edge * b.depth);
+            if (da >= 0.0) to[static_cast<std::size_t>(kept++)] = a;
+            if ((da >= 0.0) != (db >= 0.0)) {
+                const double t = da / (da - db);
+                const auto mix = [t](double p, double q) { return p + (q - p) * t; };
+                to[static_cast<std::size_t>(kept++)] = {
+                    {mix(a.at.x, b.at.x), mix(a.at.y, b.at.y), mix(a.at.z, b.at.z)},
+                    mix(a.strength, b.strength), mix(a.across, b.across), mix(a.depth, b.depth)};
+            }
+        }
+        return kept;
+    };
+    GroundMesh cut;
+    cut.points.reserve(mesh.points.size() * 2);
+    for (std::size_t i = 0; i + 2 < mesh.triangles.size(); i += 3) {
+        std::array<Point, 8> triangle{}, half{}, piece{};
+        double low = 1e18, high = -1e18, left = 1e18, right = -1e18, top = 1e18, bottom = -1e18;
+        double strength = 0.0, nearest = 1e18;
+        for (std::size_t k = 0; k < 3; ++k) {
+            const auto v = static_cast<std::size_t>(mesh.triangles[i + k]);
+            const auto& c = corners[v];
+            triangle[k] = {mesh.points[v], mesh.strength[v], c.across, c.depth};
+            nearest = std::min(nearest, c.depth);
+            strength = std::max(strength, triangle[k].strength);
+            const double s = c.across / std::max(c.depth, 1.0);
+            low = std::min(low, s); high = std::max(high, s);
+            left = std::min(left, c.x); right = std::max(right, c.x);
+            top = std::min(top, c.y); bottom = std::max(bottom, c.y);
+        }
+        if (strength <= 0.0 || nearest < kNear || right < view.box.left - kMargin ||
+            left > view.box.right + kMargin || bottom < view.box.top - kMargin ||
+            top > view.box.bottom + kMargin) continue;
+        double edge = view.stripes + std::floor((low - view.stripes) / kStripePeriod) * kStripePeriod;
+        for (int bands = 0; edge < high && bands < 400; edge += kStripePeriod, ++bands) {
+            int count = clip(triangle, 3, half, edge, 1.0);
+            if (count < 3) continue;
+            count = clip(half, count, piece, edge + kStripeWidth, -1.0);
+            if (count < 3) continue;
+            const auto first = static_cast<std::int32_t>(cut.points.size());
+            for (int k = 0; k < count; ++k) {
+                cut.points.push_back(piece[static_cast<std::size_t>(k)].at);
+                cut.strength.push_back(static_cast<float>(piece[static_cast<std::size_t>(k)].strength));
+            }
+            for (std::int32_t k = 1; k + 1 < count; ++k)
+                for (const std::int32_t v : {first, first + k, first + k + 1}) cut.triangles.push_back(v);
+        }
+        if (cut.points.size() > 150000) break;
+    }
+    return cut;
+}
+
+template <typename T>
+ArrayHeader array_header(const std::vector<T>& values) {
+    ArrayHeader header{};
+    header.data = reinterpret_cast<std::uintptr_t>(values.data());
+    header.num = header.max = static_cast<std::int32_t>(values.size());
+    return header;
+}
+
+void set_ground_section(RC::Unreal::UObject* surface, int index, const GroundMesh& mesh, float opacity) {
+    const std::vector<Vector3D> normals(mesh.points.size(), Vector3D{0.0, 0.0, 1.0});
+    const std::vector<Vector2D> uvs(mesh.points.size(), Vector2D{0.5, 0.5});
+    std::vector<std::array<float, 4>> colors;
+    colors.reserve(mesh.points.size());
+    for (const float strength : mesh.strength) colors.push_back({1.f, 1.f, 1.f, strength * opacity});
+    MeshSectionParams section; // the engine copies these arrays
+    section.section = index;
+    section.vertices = array_header(mesh.points);
+    section.triangles = array_header(mesh.triangles);
+    section.normals = array_header(normals);
+    section.uv0 = array_header(uvs);
+    section.colors = array_header(colors);
+    surface->ProcessEvent(g_ground.section, &section);
+}
+
+// The scene mixes linear light, which looks weaker than the interface's mixing.
+// These look like kStripeFill and kSoftFill do there.
+float ground_opacity() { return g_strokeStyle == StrokeStyle::Hatched ? 0.55f : 0.65f; }
+
+void tint_ground_bowl(const GroundBowl& bowl) {
+    if (!bowl.material) return;
+    ColorParams color{RC::Unreal::FName(L"Color"),
+        {bowl.color[0] * kGroundBrightness, bowl.color[1] * kGroundBrightness,
+         bowl.color[2] * kGroundBrightness, 1.f}};
+    bowl.material->ProcessEvent(g_ground.color, &color);
+}
+
+// Gives the surface its current stripes or sheet. False if nothing is in view.
+bool draw_ground_bowl(GroundBowl& bowl) {
+    const bool hatched = g_strokeStyle == StrokeStyle::Hatched;
+    bowl.view = g_groundView.version;
+    if (!hatched) {
+        set_ground_section(bowl.surface, 0, bowl.mesh, ground_opacity() * bowl.lit);
+        return true;
+    }
+    const auto stripes = cut_straight_stripes(bowl.mesh, g_groundView);
+    if (stripes.triangles.empty()) return false;
+    set_ground_section(bowl.surface, 0, stripes, ground_opacity() * bowl.lit);
+    return true;
+}
+
+void build_ground_bowl(RC::Unreal::UObject* widget, GroundBowl& bowl,
+                       const std::vector<Vector3D>& ring) {
+    bowl.done = true;
+    bowl.mesh = ground_mesh(ring, [widget](double x, double y) { return ground_height(widget, x, y); });
+    if (bowl.mesh.triangles.empty()) return;
+    SpawnParams spawn;
+    spawn.context = widget;
+    spawn.type = g_ground.actorClass;
+    g_ground.statics->ProcessEvent(g_ground.spawn, &spawn);
+    if (!spawn.result) return;
+    FinishSpawnParams finish;
+    finish.actor = spawn.result;
+    g_ground.statics->ProcessEvent(g_ground.finish, &finish);
+    bowl.actor = ground_object(spawn.result);
+    if (!read_at(reinterpret_cast<std::uintptr_t>(spawn.result) + g_ground.meshOffset, bowl.surface))
+        bowl.surface = nullptr;
+}
+
+// Called for every frame in which the Resort Map is open.
+void update_ground_shading(std::uintptr_t mapWidget) {
+    using RC::Unreal::UObjectGlobals::StaticFindObject;
+    if (!g_ground.ready) return;
+    g_ground.idleTicks = 0;
+    if (!shades_bowls(g_strokeStyle) || g_bowlRings.empty()) {
+        remove_ground_shading("nothing to shade");
+        return;
+    }
+    std::uint64_t shape = 14695981039346656037ULL;
+    const auto mix = [&](std::int64_t value) {
+        shape = (shape ^ static_cast<std::uint64_t>(value)) * 1099511628211ULL;
+    };
+    mix(static_cast<std::int64_t>(g_strokeStyle.load()));
+    for (const auto& ring : g_bowlRings) {
+        mix(ring.index);
+        for (const auto& p : ring.points) {
+            mix(static_cast<std::int64_t>(p.x));
+            mix(static_cast<std::int64_t>(p.y));
+        }
+    }
+    if (!g_ground.active || shape != g_ground.shape) {
+        remove_ground_shading("outlines or style changed");
+        g_ground.shape = shape;
+        g_ground.active = true;
+        g_ground.frames = g_ground.cuts = 0;
+        g_ground.milliseconds = g_ground.longest = 0.0;
+        g_ground.next = 0;
+        for (const auto& ring : g_bowlRings) {
+            g_ground.bowls.emplace_back();
+            g_ground.bowls.back().index = ring.index;
+        }
+    }
+    auto* source = StaticFindObject<RC::Unreal::UObject*>(nullptr, nullptr, kGroundRibbon);
+    if (!source) {
+        write_status("WARNING: Ground material is not loaded; shading is painted instead.");
+        remove_ground_shading("no material");
+        g_ground.ready = g_groundShading = false;
+        return;
+    }
+    if (!g_ground.changedMaterial.object) {
+        auto* flag = ground_flag(source, STR("bDisableDepthTest"));
+        if (flag && flag->GetPropertyValueInContainer(source)) {
+            g_ground.changedMaterial = ground_object(source);
+            flag->SetPropertyValueInContainer(source, false);
+        }
+    }
+
+    std::uintptr_t layer = 0;
+    const auto highlighted = read_at(mapWidget + kMapStrokeLayerOffset, layer) && layer
+        ? highlighted_trails(layer) : std::nullopt;
+    const auto fixed = static_cast<std::size_t>(g_areaColour.load());
+    const bool hatched = g_strokeStyle == StrokeStyle::Hatched;
+    const auto started = std::chrono::steady_clock::now();
+    const auto elapsed = [&] {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    };
+    int cuts = 0;
+    std::optional<std::size_t> postponed; // first bowl that has to wait for the next frame
+    for (std::size_t turn = 0; turn < g_ground.bowls.size(); ++turn) {
+        const std::size_t i = (g_ground.next + turn) % g_ground.bowls.size();
+        auto& bowl = g_ground.bowls[i];
+        auto color = bowl.color;
+        if (fixed < kAreaColours.size()) {
+            color = kAreaColours[fixed];
+        } else if (const auto known = g_groundColours.find(bowl.index); known != g_groundColours.end()) {
+            color = known->second;
+        } else if (!bowl.material) {
+            continue; // the game has not drawn this bowl's line yet
+        }
+        const float lit = highlighted && !highlighted->contains(bowl.index) ? 0.25f : 1.f;
+        const bool onScreen = g_groundView.bowls.contains(bowl.index);
+        // Between updates the stripes stay where they are on the ground.
+        const bool redraw = !bowl.material || lit != bowl.lit ||
+                            (hatched && bowl.view != g_groundView.version);
+        if (redraw && (onScreen || (!hatched && !bowl.done)) && (!bowl.done || bowl.surface)) {
+            if (cuts && elapsed() > kGroundBudget) {
+                if (!postponed) postponed = i;
+                continue;
+            }
+            if (!bowl.done)
+                build_ground_bowl(reinterpret_cast<RC::Unreal::UObject*>(mapWidget), bowl,
+                                  g_bowlRings[i].points);
+            ++cuts;
+            if (!bowl.surface || !ground_object_alive(bowl.actor)) continue;
+            bowl.lit = lit;
+            if (draw_ground_bowl(bowl) && !bowl.material) {
+                DynamicMaterialParams dynamic;
+                dynamic.source = source;
+                bowl.surface->ProcessEvent(g_ground.material, &dynamic);
+                bowl.material = dynamic.result;
+                bowl.color = color;
+                tint_ground_bowl(bowl);
+            }
+        }
+        if (bowl.material && color != bowl.color && ground_object_alive(bowl.actor)) {
+            bowl.color = color;
+            tint_ground_bowl(bowl);
+        }
+    }
+    if (postponed) g_ground.next = *postponed;
+    if (cuts) {
+        const double spent = elapsed();
+        ++g_ground.frames;
+        g_ground.cuts += cuts;
+        g_ground.milliseconds += spent;
+        g_ground.longest = std::max(g_ground.longest, spent);
+        if (g_ground.frames == 20 || g_ground.frames % 300 == 0) {
+            std::ostringstream line;
+            line << "GROUND frames=" << g_ground.frames << " bowls_drawn=" << g_ground.cuts
+                 << " on_screen=" << g_groundView.bowls.size() << " average_ms=" << std::fixed
+                 << std::setprecision(1) << g_ground.milliseconds / g_ground.frames
+                 << " longest_ms=" << g_ground.longest << " waiting=" << postponed.has_value();
+            write_status(line.str());
+        }
+    }
+}
+
+// Called for every engine frame; the map stops updating when it is closed.
+void ground_engine_tick() {
+    if (g_ground.idleTicks < 1000) ++g_ground.idleTicks;
+    if (g_ground.idleTicks == 11) remove_ground_shading("map closed");
+}
+
+void resolve_ground_functions() {
+    using RC::Unreal::UObjectGlobals::StaticFindObject;
+    const auto find = [](const wchar_t* path, std::size_t bytes) -> RC::Unreal::UFunction* {
+        auto* fn = StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, path);
+        const std::size_t found = fn ? parameter_bytes(fn) : 0;
+        if (fn && found == bytes) return fn;
+        write_status("GROUND lookup failed, parameter bytes=" + std::to_string(found) +
+                     " expected=" + std::to_string(bytes));
+        return nullptr;
+    };
+    g_ground.spawn = find(L"/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass", 0x90);
+    g_ground.finish = find(L"/Script/Engine.GameplayStatics:FinishSpawningActor", 0x80);
+    g_ground.section = find(L"/Script/ProceduralMeshComponent.ProceduralMeshComponent:CreateMeshSection_LinearColor", 0x9A);
+    g_ground.material = find(L"/Script/Engine.PrimitiveComponent:CreateDynamicMaterialInstance", 0x20);
+    g_ground.color = find(L"/Script/Engine.MaterialInstanceDynamic:SetVectorParameterValue", 0x18);
+    g_ground.height = find(L"/Script/SkiResortSimulator.TerrainUtils:GetHeightAtLocation", 0x1C);
+    g_ground.destroy = find(L"/Script/Engine.Actor:K2_DestroyActor", 0);
+    g_ground.statics = StaticFindObject<RC::Unreal::UObject*>(
+        nullptr, nullptr, STR("/Script/Engine.Default__GameplayStatics"));
+    g_ground.terrain = StaticFindObject<RC::Unreal::UObject*>(
+        nullptr, nullptr, STR("/Script/SkiResortSimulator.Default__TerrainUtils"));
+    g_ground.actorClass = StaticFindObject<RC::Unreal::UClass*>(
+        nullptr, nullptr, STR("/Script/SkiResortSimulator.TrailHighlightBandActor"));
+    auto* mesh = g_ground.actorClass
+        ? g_ground.actorClass->GetPropertyByNameInChain(STR("MeshComponent")) : nullptr;
+    if (mesh && mesh->GetSize() == 8)
+        g_ground.meshOffset = static_cast<std::size_t>(mesh->GetOffset_Internal());
+    g_ground.ready = g_ground.spawn && g_ground.finish && g_ground.section && g_ground.material &&
+        g_ground.color && g_ground.height && g_ground.destroy && g_ground.statics &&
+        g_ground.terrain && g_ground.meshOffset;
+    if (g_ground.ready) {
+        RC::Unreal::Hook::RegisterEngineTickPostCallback(
+            [](auto&, RC::Unreal::UEngine*, float, bool) { ground_engine_tick(); },
+            {false, true, STR("ResortMapViewTweaks"), STR("GroundShading")});
+    }
+    write_status(std::string("Ground shading: ") + (g_ground.ready ? "ready" : "unavailable"));
+}
+
 } // namespace
 
 class ResortMapViewTweaks final : public RC::CppUserModBase {
 public:
     ResortMapViewTweaks() : RC::CppUserModBase() {
         ModName = STR("ResortMapViewTweaks");
-        ModVersion = STR("1.4.1");
+        ModVersion = STR("1.5.0");
         ModDescription = STR("Configurable bowl centrelines, bowl labels and trail-name placement");
         ModAuthors = STR("Resort Map View Tweaks project");
         // Do not touch logs here: INI settings are loaded in on_unreal_init().
@@ -3455,6 +5313,11 @@ public:
         }
         g_along.ready = true;
         write_status("Trail names along the line are available.");
+        resolve_world_functions();
+        resolve_ground_functions();
+        g_groundShading = g_ground.ready; // otherwise keep the painted shading
+        install_shading_hook();
+        install_legend_hook();
         // Optional: without it, difficulty symbols may show under a name.
         if (!resolve_unique_signature("map_symbol_painter",
                 "48 8B C4 48 89 58 10 48 89 78 18 55 48 8D A8 B8 FE FF FF 48 81 EC 40 02 00 00 "
@@ -3467,6 +5330,159 @@ public:
             reinterpret_cast<void**>(&g_originalPaintSymbol)) == MH_OK;
         m_symbolHooked = m_symbolHookCreated && MH_EnableHook(g_paintSymbolAddress) == MH_OK;
         write_status(std::string("Difficulty-symbol hook ") + (m_symbolHooked ? "enabled." : "failed."));
+    }
+
+    // Shaded bowls: the game's area painter, called from a hook on the stroke
+    // layer's paint function so that areas go underneath all lines. Optional.
+    void install_shading_hook() {
+        std::uintptr_t area = 0, paint = 0;
+        if (!g_world.projectionReady ||
+            !resolve_unique_signature("map_area_painter",
+                "4C 8B DC 55 56 41 54 41 55 41 56 49 8D 6B A8 48 81 EC 30 01 00 00 "
+                "48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 F8 41 83 79 08 03 4D 8B F1",
+                g_codeSpans, g_moduleBase, area) ||
+            !resolve_unique_signature("map_layer_painter",
+                "48 8B C4 4C 89 48 20 4C 89 40 18 48 89 50 10 48 89 48 08 55 53 56 57 41 55 "
+                "41 56 41 57 48 8D A8 68 FE FF FF 48 81 EC 60 02 00 00 48 8B 99 38 03 00 00",
+                g_codeSpans, g_moduleBase, paint)) {
+            write_status("WARNING: Shaded bowls are unavailable.");
+            return;
+        }
+        // The area painter's only call with these arguments passes its triangles
+        // to the engine. Follow it and check the start of the function it calls.
+        constexpr std::array<std::uint8_t, 17> kCall{0x41, 0x8B, 0xD5, 0x48, 0x89, 0x5C, 0x24, 0x28,
+            0x49, 0x8B, 0xCC, 0x48, 0x89, 0x44, 0x24, 0x20, 0xE8};
+        constexpr std::array<std::uint8_t, 20> kStart{0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
+            0x41, 0x56, 0x48, 0x8D, 0x6C, 0x24, 0xF9, 0x48, 0x81, 0xEC, 0xB8, 0x00};
+        std::array<std::uint8_t, 0x400> code{};
+        std::array<std::uint8_t, kStart.size()> start{};
+        std::uintptr_t triangles = 0;
+        if (read_at(area, code)) {
+            const auto call = std::search(code.begin(), code.end() - 4, kCall.begin(), kCall.end());
+            if (call != code.end() - 4) {
+                const auto next = static_cast<std::size_t>(call - code.begin()) + kCall.size() + 4;
+                std::int32_t distance = 0;
+                std::memcpy(&distance, code.data() + next - 4, sizeof(distance));
+                triangles = area + next + static_cast<std::intptr_t>(distance);
+            }
+        }
+        if (!triangles || !is_executable_address(reinterpret_cast<void*>(triangles)) ||
+            !read_at(triangles, start) || start != kStart) {
+            write_status("WARNING: Triangle function not recognised; shaded bowls are unavailable.");
+            return;
+        }
+        g_makeTrianglesAddress = reinterpret_cast<void*>(triangles);
+        m_trianglesHookCreated = MH_CreateHook(g_makeTrianglesAddress,
+            reinterpret_cast<void*>(&hooked_make_triangles),
+            reinterpret_cast<void**>(&g_originalMakeTriangles)) == MH_OK;
+        m_trianglesHooked = m_trianglesHookCreated && MH_EnableHook(g_makeTrianglesAddress) == MH_OK;
+        if (!m_trianglesHooked) {
+            write_status("WARNING: Triangle hook failed; shaded bowls are unavailable.");
+            return;
+        }
+        g_paintArea = reinterpret_cast<PaintAreaFn>(area);
+        g_paintStrokeLayerAddress = reinterpret_cast<void*>(paint);
+        m_layerHookCreated = MH_CreateHook(g_paintStrokeLayerAddress,
+            reinterpret_cast<void*>(&hooked_paint_stroke_layer),
+            reinterpret_cast<void**>(&g_originalPaintStrokeLayer)) == MH_OK;
+        m_layerHooked = m_layerHookCreated && MH_EnableHook(g_paintStrokeLayerAddress) == MH_OK;
+        // The painter's own checks of the highlighted trails: flag, entries and stride.
+        std::array<std::uint8_t, 0x400> painter{};
+        const auto uses = [&](std::initializer_list<std::uint8_t> bytes) {
+            return std::search(painter.begin(), painter.end(), bytes.begin(), bytes.end()) != painter.end();
+        };
+        g_highlightReadable = read_at(paint, painter) &&
+            uses({0x4D, 0x8D, 0x9D, 0xA8, 0x03, 0x00, 0x00}) &&
+            uses({0x49, 0x8B, 0x8D, 0x58, 0x03, 0x00, 0x00}) &&
+            uses({0x48, 0x8D, 0x04, 0x40, 0x44, 0x39, 0x04, 0x81});
+        if (!g_highlightReadable)
+            write_status("WARNING: Bowl areas will not fade while other trails are highlighted.");
+        write_status(std::string("Shaded-bowl hook ") + (m_layerHooked ? "enabled." : "failed."));
+    }
+
+    // Legend rows for this mod's symbols. Optional, and only possible if the
+    // samples can be drawn.
+    void install_legend_hook() {
+        std::uintptr_t build = 0, row = 0, sample = 0;
+        if (!m_layerHooked ||
+            !resolve_unique_signature("legend_builder",
+                "4C 8B DC 55 56 49 8D AB B8 FE FF FF 48 81 EC 38 02 00 00 48 8B 05 ?? ?? ?? ?? "
+                "48 33 C4 48 89 85 D0 00 00 00 48 8B F1 48 8B 89 E8 04 00 00",
+                g_codeSpans, g_moduleBase, build) ||
+            !resolve_unique_signature("legend_row_maker",
+                "48 89 5C 24 10 48 89 6C 24 18 56 57 41 54 41 56 41 57 48 83 EC 70 "
+                "48 8B 99 C0 02 00 00 48 8B F1 45 33 E4 33 C9 4C 89 A4 24 A0 00 00 00 "
+                "45 0F B6 F9 4D 8B F0 48 8B EA E8",
+                g_codeSpans, g_moduleBase, row) ||
+            !resolve_unique_signature("legend_sample_maker",
+                "48 89 5C 24 18 55 56 57 48 83 EC 30 48 8B 99 C0 02 00 00 33 ED 33 C9 "
+                "48 89 6C 24 50 49 8B F0 48 8B FA E8",
+                g_codeSpans, g_moduleBase, sample)) {
+            write_status("WARNING: Legend rows are unavailable.");
+            return;
+        }
+        // The row maker must count its rows where this plugin expects them.
+        constexpr std::array<std::uint8_t, 6> kReadCount{0x8B, 0x86, 0x08, 0x05, 0x00, 0x00};
+        constexpr std::array<std::uint8_t, 6> kWriteCount{0x89, 0x8E, 0x08, 0x05, 0x00, 0x00};
+        std::array<std::uint8_t, 0x2D8> code{};
+        const auto contains = [&](const auto& bytes) {
+            return std::search(code.begin(), code.end(), bytes.begin(), bytes.end()) != code.end();
+        };
+        if (!read_at(row, code) || !contains(kReadCount) || !contains(kWriteCount)) {
+            write_status("WARNING: Legend row list not recognised; legend rows are unavailable.");
+            return;
+        }
+        // Pointing at a row. Optional: without it the rows do not react.
+        std::uintptr_t highlight = 0;
+        if (resolve_unique_signature("legend_highlighter",
+                "4C 8B DC 55 49 8D 6B A1 48 81 EC 00 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 "
+                "48 89 45 E7 49 89 5B 10 49 89 73 18 48 8B F1 49 89 7B 20 48 81 C1 78 05 00 00",
+                g_codeSpans, g_moduleBase, highlight)) {
+            std::array<std::uint8_t, 0x400> body{};
+            const auto has = [&](std::initializer_list<std::uint8_t> bytes) {
+                return std::search(body.begin(), body.end(), bytes.begin(), bytes.end()) != body.end();
+            };
+            // The hovered row, the record table and the number tested for parks.
+            if (read_at(highlight, body) && has({0x48, 0x63, 0x86, 0x10, 0x05, 0x00, 0x00}) &&
+                has({0x48, 0x03, 0x57, 0x70}) && has({0x83, 0xBA, 0x80, 0x00, 0x00, 0x00, 0x00})) {
+                // Its first call resolves the weak pointer to the records. The
+                // result is kept in rdi and tested.
+                constexpr std::array<std::uint8_t, 6> kAfterCall{0x48, 0x8B, 0xF8, 0x48, 0x85, 0xC0};
+                constexpr std::array<std::uint8_t, 7> kResolver{0x44, 0x8B, 0x49, 0x04, 0x45, 0x85, 0xC9};
+                const auto after = std::search(body.begin() + 5, body.end(),
+                                               kAfterCall.begin(), kAfterCall.end());
+                std::array<std::uint8_t, 7> start{};
+                if (after != body.end() && *(after - 5) == 0xE8) {
+                    const auto next = static_cast<std::size_t>(after - body.begin());
+                    std::int32_t distance = 0;
+                    std::memcpy(&distance, body.data() + next - 4, sizeof(distance));
+                    const auto resolver = highlight + next + static_cast<std::intptr_t>(distance);
+                    if (is_executable_address(reinterpret_cast<void*>(resolver)) &&
+                        read_at(resolver, start) && start == kResolver)
+                        g_resolveWeakObject = reinterpret_cast<ResolveWeakObjectFn>(resolver);
+                }
+            }
+            if (g_resolveWeakObject) {
+                g_highlightLegendAddress = reinterpret_cast<void*>(highlight);
+                m_highlightHookCreated = MH_CreateHook(g_highlightLegendAddress,
+                    reinterpret_cast<void*>(&hooked_highlight_legend),
+                    reinterpret_cast<void**>(&g_originalHighlightLegend)) == MH_OK;
+                m_highlightHooked = m_highlightHookCreated &&
+                                    MH_EnableHook(g_highlightLegendAddress) == MH_OK;
+            }
+        }
+        if (!m_highlightHooked) {
+            g_originalHighlightLegend = nullptr;
+            write_status("WARNING: This mod's legend rows will not highlight trails.");
+        }
+        g_addLegendRow = reinterpret_cast<AddLegendRowFn>(row);
+        g_makeLegendSample = reinterpret_cast<MakeLegendSampleFn>(sample);
+        g_buildLegendAddress = reinterpret_cast<void*>(build);
+        m_legendHookCreated = MH_CreateHook(g_buildLegendAddress,
+            reinterpret_cast<void*>(&hooked_build_legend),
+            reinterpret_cast<void**>(&g_originalBuildLegend)) == MH_OK;
+        m_legendHooked = m_legendHookCreated && MH_EnableHook(g_buildLegendAddress) == MH_OK;
+        write_status(std::string("Legend hook ") + (m_legendHooked ? "enabled." : "failed."));
     }
 
     // Called after this mod's own Lua script (Scripts/main.lua) has started.
@@ -3483,6 +5499,14 @@ public:
     }
 
     ~ResortMapViewTweaks() override {
+        if (m_highlightHooked) MH_DisableHook(g_highlightLegendAddress);
+        if (m_highlightHookCreated) MH_RemoveHook(g_highlightLegendAddress);
+        if (m_legendHooked) MH_DisableHook(g_buildLegendAddress);
+        if (m_legendHookCreated) MH_RemoveHook(g_buildLegendAddress);
+        if (m_layerHooked) MH_DisableHook(g_paintStrokeLayerAddress);
+        if (m_layerHookCreated) MH_RemoveHook(g_paintStrokeLayerAddress);
+        if (m_trianglesHooked) MH_DisableHook(g_makeTrianglesAddress);
+        if (m_trianglesHookCreated) MH_RemoveHook(g_makeTrianglesAddress);
         if (m_symbolHooked) MH_DisableHook(g_paintSymbolAddress);
         if (m_symbolHookCreated) MH_RemoveHook(g_paintSymbolAddress);
         if (m_cameraHooked) MH_DisableHook(g_updateMapCameraAddress);
@@ -3501,6 +5525,14 @@ public:
     }
 
 private:
+    bool m_highlightHookCreated = false;
+    bool m_highlightHooked = false;
+    bool m_legendHookCreated = false;
+    bool m_legendHooked = false;
+    bool m_trianglesHookCreated = false;
+    bool m_trianglesHooked = false;
+    bool m_layerHookCreated = false;
+    bool m_layerHooked = false;
     bool m_symbolHookCreated = false;
     bool m_symbolHooked = false;
     bool m_cameraHookCreated = false;
