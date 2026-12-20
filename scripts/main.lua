@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: 0BSD
--- ResortMapViewTweaks v1.4.1: in-game Interface settings.
--- The five visual options are committed only through the game's Apply action.
+-- ResortMapViewTweaks v1.5.0: in-game Interface settings.
+-- The visual options are committed only through the game's Apply action.
 -- The native component reloads the committed INI before rebuilding Resort Map.
 
 local PREFIX = "[ResortMapViewTweaks.UI] "
@@ -17,11 +17,17 @@ local hooks = { apply=false, back=false, reset=false,
 local hook_attempts = 0
 
 local definitions = {
-    { key="lines", label="Bowl line style", values={"Dashed", "Solid", "Hidden"}, default="Dashed" },
+    { key="lines", label="Bowl style", values={"Dashed", "Solid", "Hidden", "Soft shaded", "Hatched"}, default="Hatched" },
     { key="dash_length", label="Dash length", values={}, default="7" },
     { key="gap_length", label="Dash spacing", values={}, default="15" },
+    { key="bowl_area_colour", label="Bowl area colour", values={"Lemon", "Sand", "Violet", "Pink", "Teal", "White", "Match difficulty"}, default="Lemon" },
     { key="trail_name_text", label="Bowl name label style", values={"Default", "Inverted", "Box"}, default="Default" },
-    { key="trail_name_position", label="Trail name position", values={"Default", "Along trail"}, default="Default" },
+    { key="trail_name_position", label="Trail name position", values={"Default", "Along trail"}, default="Along trail" },
+    { key="trail_name_colour", label="Trail name colour", values={"Default", "Match trail"}, default="Match trail" },
+    { key="lift_name_position", label="Lift name position", values={"Default", "Along lift"}, default="Along lift" },
+    { key="trail_markers", label="Trail markers", values={"Default", "Arrows", "None"}, default="Arrows" },
+    { key="ungroomed_trails", label="Ungroomed trails", values={"Default", "Dotted"}, default="Default" },
+    { key="night_skiing", label="Night skiing trails", values={"Default", "Glow"}, default="Glow" },
 }
 for n=3,30 do definitions[2].values[#definitions[2].values+1] = tostring(n) end
 for n=4,60 do definitions[3].values[#definitions[3].values+1] = tostring(n) end
@@ -130,7 +136,8 @@ local function resolve_ini_path()
     return mod_dir.."/ResortMapViewTweaks.ini", normalized
 end
 CONFIG_PATH, CONFIG_SOURCE=resolve_ini_path()
-local INI_KEYS={"lines","dash_length","gap_length","trail_name_text","trail_name_position"}
+local INI_KEYS={}
+for _,def in ipairs(definitions) do INI_KEYS[#INI_KEYS+1]=def.key end
 local function trimmed(value)
     return tostring(value):match("^%s*(.-)%s*$")
 end
@@ -196,7 +203,7 @@ local function parse_ini_values(body)
     end
     return result
 end
--- Update only the five UI-controlled values. Preserve unrelated options,
+-- Update only the UI-controlled values. Preserve unrelated options,
 -- existing comments, and any future configuration keys.
 local function update_ini_text(body,values)
     local newline=body:find("\r\n",1,true) and "\r\n" or "\n"
@@ -570,6 +577,20 @@ local function new_row(tree, native_class, fallback_class, reference, def, init)
     end
     return part
 end
+-- Some options only matter for certain bowl styles; disable them otherwise.
+local LINE_STYLE_OPTIONS={
+    dash_length={Dashed=true},
+    gap_length={Dashed=true},
+    bowl_area_colour={["Soft shaded"]=true,Hatched=true},
+}
+local function update_line_style_options(rec,lines)
+    for id,styles in pairs(LINE_STYLE_OPTIONS) do
+        local part=rec.parts[id]
+        if part and valid(part.choice) then
+            safe(function() part.choice:SetIsEnabled(styles[lines]==true) end)
+        end
+    end
+end
 local function sync_widgets(rec,values)
     if not rec then return end
     for _,def in ipairs(definitions) do
@@ -582,13 +603,7 @@ local function sync_widgets(rec,values)
             end
         end
     end
-    local dashed=values.lines=="Dashed"
-    for _,id in ipairs({"dash_length","gap_length"}) do
-        local part=rec.parts[id]
-        if part and valid(part.choice) then
-            safe(function() part.choice:SetIsEnabled(dashed) end)
-        end
-    end
+    update_line_style_options(rec,values.lines)
 end
 local function dirty(session)
     return session and not session.closed and not equal_values(session.draft,committed)
@@ -648,13 +663,7 @@ local function capture(rec,source)
         end
     end
     if changed then
-        local dashed=session.draft.lines=="Dashed"
-        for _,id in ipairs({"dash_length","gap_length"}) do
-            local part=rec.parts[id]
-            if part and valid(part.choice) then
-                safe(function() part.choice:SetIsEnabled(dashed) end)
-            end
-        end
+        update_line_style_options(rec,session.draft.lines)
         report("PENDING: dirty="..tostring(dirty(session)).." "..describe(session.draft))
         -- Also runs from the Apply pre-hook, so a change made just before
         -- clicking Apply is still seen by the native Apply that follows.
@@ -1046,8 +1055,8 @@ local function start_monitor()
     report("MONITOR: backend="..backend.." interval_ms="..monitor_interval_ms)
 end
 -- UI is installed automatically. No development hotkeys are registered.
-print(PREFIX .. "v1.4.1 Settings UI loading\n")
-report("v1.4.1 loaded: Interface settings and Apply-only INI persistence")
+print(PREFIX .. "v1.5.0 Settings UI loading\n")
+report("v1.5.0 loaded: Interface settings and Apply-only INI persistence")
 install_hooks("startup")
 watch_panels()
 start_monitor()

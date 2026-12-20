@@ -1,6 +1,6 @@
 # Resort Map View Tweaks
 
-**Version 1.4.1 - Ski-E-O Resort Map View Tweaks mod**
+**Version 1.5.0 - Ski-E-O Resort Map View Tweaks mod**
 
 Resort Map View Tweaks (called Resort Map Bowl Tweaks before v1.4.0) changes how bowls and trail names are shown in the game's Resort Map view. It replaces bowls' outline-based map strokes with calculated downhill centrelines and provides options for line and name-label presentation, including drawing trail names along their trails. It does not modify the resort's world geometry, save data, or trail definitions.
 
@@ -14,9 +14,9 @@ Screenshot showing various configurations: `Dashed | Inverted`, `Hidden | Defaul
 - Show bowl centrelines as dashed lines, solid lines, or hide their map strokes.
 - Style bowl name labels with dark/light outlines or a bordered rectangular plate.
 - Identify bowl-label widgets using native map geometry indexes and live widget associations, without relying on displayed names. Exact bowl-name matching is available as an alternate mode.
-- By default, leave label placement and visibility decisions to the game's Resort Map renderer. A bowl without a displayed game label will not gain a new label.
-- Optionally draw all trail names along their trails, as on a printed piste map.
-- Five controls for style appearance under Settings -> Interface, available from the title screen and during a loaded game.
+- Leave the choice of which labels to show to the game's Resort Map renderer. A bowl without a displayed game label will not gain a new label.
+- Draw all trail names along their trails, as on a printed piste map, or leave them in the game's positions.
+- Controls for style appearance under Settings -> Interface, available from the title screen and during a loaded game.
 
 ## Installation
 
@@ -51,19 +51,40 @@ Open Settings -> Interface and look immediately below Trail Rating Style for the
 
 | Control | Values | Default |
 | --- | --- | --- |
-| Bowl line style | Dashed, Solid, Hidden | Dashed |
+| Bowl style | Dashed, Solid, Hidden, Soft shaded, Hatched | Hatched |
 | Dash length | 3–30 | 7 |
 | Dash spacing | 4–60 | 15 |
+| Bowl area colour | Lemon, Sand, Violet, Pink, Teal, White, Match difficulty | Lemon |
 | Bowl name label style | Default, Inverted, Box | Default |
-| Trail name position | Default, Along trail | Default |
+| Trail name position | Default, Along trail | Along trail |
+| Trail name colour | Default, Match trail | Match trail |
+| Lift name position | Default, Along lift | Along lift |
+| Trail markers | Default, Arrows, None | Arrows |
+| Ungroomed trails | Default, Dotted | Default |
+| Night skiing trails | Default, Glow | Glow |
 
-The dash controls are disabled when the line style is Solid or Hidden. The mod's controls behave like the game's own settings: changing one enables Apply, and pressing Apply saves all five options to the INI, dims the Apply button and shows the game's applied confirmation. Pressing Back with unapplied changes shows the game's "unapplied settings" prompt; Apply & Exit saves the mod's options too, and Discard reverts them. To see new map styling, open or rebuild Resort Map after applying.
+The dash controls are disabled unless the bowl style is Dashed, and the bowl area colour unless it is Soft shaded or Hatched. The mod's controls behave like the game's own settings: changing one enables Apply, and pressing Apply saves all of the options to the INI, dims the Apply button and shows the game's applied confirmation. Pressing Back with unapplied changes shows the game's "unapplied settings" prompt; Apply & Exit saves the mod's options too, and Discard reverts them. To see new map styling, open or rebuild Resort Map after applying.
 
-The game draws closed trails as dashed lines, including trails closed for the season or outside opening hours. Closed bowls follow this: with Solid or Dashed selected they use the game's closed-trail dashes, and your chosen line style returns when the bowl opens. Hidden still hides them.
+The game draws closed trails as dashed lines, including trails closed for the season or outside opening hours. Closed bowls follow this: with Solid or Dashed selected they use the game's closed-trail dashes, and your chosen style returns when the bowl opens. Hidden, Soft shaded and Hatched still hide the line.
 
-The game's Reset button does not currently reset the five mod settings; change them using the controls and press Apply.
+The game's Reset button does not currently reset the mod's settings; change them using the controls and press Apply.
 
-Trail name position applies to every trail, not only bowls. Along trail rotates each name onto a straight part of its trail and leaves a gap in the line for it. With Hidden bowl lines, bowl names still follow the hidden centreline and keep their coloured difficulty dot. Names that do not fit on their trail keep the game's normal label, and lift and place names are not changed.
+Trail name position applies to every trail, not only bowls. Along trail rotates each name onto a straight part of its trail and leaves a gap in the line for it. When the bowl style hides the line, bowl names still follow the hidden centreline and keep their coloured difficulty dot. Names that do not fit on their trail keep the game's normal label, and place names are not changed.
+
+While they are switched on, dotted ungroomed trails, the night-skiing glow and shaded or hatched bowls each have their own row at the bottom of the map's legend. Like the game's rows, pointing at one highlights the trails it stands for.
+
+The other piste-map options are:
+
+- **Bowl style: Soft shaded** leaves out the bowl's line and tints its area with edges that fade out, as on many printed piste maps. Choose the colour with Bowl area colour: one colour for all bowls, or Match difficulty for each bowl's own difficulty colour.
+- **Bowl style: Hatched** is like Soft shaded, but fills the bowls with diagonal stripes in the same choice of colours.
+- Both lie on the snow, so trees, lifts and buildings show in front of them. The stripes stay straight from wherever you look, so they shift a little over the ground while the camera moves.
+- **Trail name colour: Match trail** prints every trail name in its trail's difficulty colour.
+- **Lift name position: Along lift** turns each lift's name plate onto the lift's line.
+- **Trail markers: Arrows** replaces the difficulty symbols along trails with double chevrons pointing downhill. None leaves them out.
+- **Ungroomed trails: Dotted** draws trails that are not set to be groomed as dots. Bowls keep their own style.
+- **Night skiing trails: Glow** puts a warm glow under trails that are open for night skiing.
+
+Closed trails always keep the game's dashes, without dots, arrows or glow.
 
 ## Requirements and compatibility
 
@@ -72,9 +93,9 @@ Trail name position applies to every trail, not only bowls. Along trail rotates 
 - A compatible **RE-UE4SS** native C++ mod environment, including **MinHook**, for compiling this source.
 - A configured CMake project exposing the 'BowlMapDiagnostic' target (or an equivalent project configured to build this source).
 
-The mod searches the running executable's code sections for five unique native-function signatures and checks twelve machine-instruction layout invariants before installing hooks. It also checks selected native record data at runtime. These precautions reduce dependence on fixed function addresses, but they do not guarantee compatibility with a future game update. The mod can deliberately decline to install hooks if code signatures or layout evidence differ. The Unreal Engine widget layouts used for label styling are read from the game's reflection data at startup, and label styling turns itself off (leaving the map lines working) if they do not match what it expects. The game's own native map structures still require a compatible build.
+The mod searches the running executable's code sections for unique native-function signatures and checks twelve machine-instruction layout invariants before installing hooks. It also checks selected native record data at runtime. These precautions reduce dependence on fixed function addresses, but they do not guarantee compatibility with a future game update. The mod can deliberately decline to install hooks if code signatures or layout evidence differ. The Unreal Engine widget layouts used for label styling are read from the game's reflection data at startup, and label styling turns itself off (leaving the map lines working) if they do not match what it expects. The game's own native map structures still require a compatible build.
 
-**Tested game build:** CL9963 (v1.1.0 supported CL8239)
+**Tested game build:** CL10036 (v1.1.0 supported CL8239)
 
 ## Build from source
 
@@ -95,15 +116,21 @@ The exact output name and build directory can vary with your CMake setup; rename
 
 ## Configuration
 
-Edit 'ResortMapViewTweaks.ini' and restart the game. The shipped defaults are **'lines = dashed'** and **'trail_name_text = default'**.
+Edit 'ResortMapViewTweaks.ini' and restart the game. An option that is missing, for example because the INI is from an older version, uses its default.
 
 | Option | Values | Default | Effect |
 | --- | --- | --- | --- |
-| `lines` | `dashed`, `solid`, `hidden` | `dashed` | Bowl-centreline stroke mode. |
+| `lines` | `dashed`, `solid`, `hidden`, `soft shaded`, `hatched` | `hatched` | Bowl style in Settings: a centreline, no line or a tinted area. |
 | `dash_length` | 3–30 | `7` | Ink-segment length in dashed mode. Decimals are allowed here; Settings shows the nearest whole number. |
 | `gap_length` | 4–60 | `15` | Gap length in dashed mode. Decimals are allowed here; Settings shows the nearest whole number. |
+| `bowl_area_colour` | `lemon`, `sand`, `violet`, `pink`, `teal`, `white`, `match difficulty` | `lemon` | Tint for `lines = soft shaded` and `lines = hatched`. |
 | `trail_name_text` | `default`, `inverted`, `box` | `default` | Bowl name-label style. |
-| `trail_name_position` | `default`, `along trail` | `default` | Position of all trail names. |
+| `trail_name_position` | `default`, `along trail` | `along trail` | Position of all trail names. |
+| `trail_name_colour` | `default`, `match trail` | `match trail` | Colour of all trail names. |
+| `lift_name_position` | `default`, `along lift` | `along lift` | Position of lift names. |
+| `trail_markers` | `default`, `arrows`, `none` | `arrows` | Markers along trails. |
+| `ungroomed_trails` | `default`, `dotted` | `default` | Line style of trails not set to be groomed. |
+| `night_skiing` | `default`, `glow` | `glow` | Highlight for trails open for night skiing. |
 | `light_color` | `#RRGGBB` | `#EFE7D4` | Light label colour. |
 | `dark_color` | `#RRGGBB` | `#26262B` | Dark label colour. |
 | `id_label_style` | `true`, `false` | `true` | Native index/widget matching when true; exact name matching when false. |
@@ -115,7 +142,7 @@ The text styles are:
 - **inverted:** light letters with a dark glyph outline.
 - **box:** dark letters on a light rectangular plate, edged in dark colour.
 
-Colours are sRGB hex values. In 'hidden' line mode, bowl strokes are suppressed after the game has used their geometry to place the labels.
+Colours are sRGB hex values. In 'hidden', 'soft shaded' and 'hatched' line modes, bowl strokes are suppressed after the game has used their geometry to place the labels.
 
 ## Troubleshooting
 
