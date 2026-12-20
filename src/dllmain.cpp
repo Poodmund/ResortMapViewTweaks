@@ -692,6 +692,10 @@ constexpr char kDefaultSettingsIni[] = R"INI(; ResortMapViewTweaks settings
 
 [ResortMap]
 
+; painted map: the mod's own look. default: the map as it is without the mod.
+; custom: uses the options below, which the other two presets leave out of account.
+preset = painted map
+
 ; Diagnostic logging (creates logs/ only when enabled).
 debug = false
 
@@ -911,6 +915,61 @@ std::optional<int> parse_choice(const ChoiceSetting& setting, const std::string&
     return std::nullopt;
 }
 
+// The presets. Painted Map has the standard value of every option. Default leaves
+// the map as the game makes it, also where this mod has no option to change.
+// Custom uses the options in the INI, which the other two do not touch.
+enum : int { kPresetPainted, kPresetDefault, kPresetCustom };
+constexpr const char* kPresetNames[] = {"painted map", "default", "custom"};
+std::atomic<int> g_preset{kPresetPainted};
+bool map_left_alone() { return g_preset == kPresetDefault; }
+
+// The options that can change while the game runs, as this mod uses them.
+struct VisualSettings {
+    int preset = kPresetPainted;
+    StrokeStyle stroke = StrokeStyle::Hatched;
+    TextStyle text = TextStyle::Default;
+    double dash = 7.0, gap = 15.0;
+    std::array<int, kChoiceCount> choices{};
+    VisualSettings() {
+        for (std::size_t i = 0; i < kChoiceCount; ++i) choices[i] = kChoiceSettings[i].standard;
+    }
+    bool operator==(const VisualSettings&) const = default;
+};
+
+std::optional<int> parse_preset(const std::string& value) {
+    for (int i = 0; i < static_cast<int>(std::size(kPresetNames)); ++i)
+        if (value == kPresetNames[i]) return i;
+    return std::nullopt;
+}
+
+// Replaces the options with those of the preset. An INI from before v1.8.0 has no
+// preset: it counts as custom if any option was changed, so that nothing is lost.
+void apply_preset(VisualSettings& settings, std::optional<int> preset) {
+    if (!preset) {
+        VisualSettings rounded = settings; // Settings shows whole numbers
+        rounded.dash = std::round(rounded.dash);
+        rounded.gap = std::round(rounded.gap);
+        preset = rounded == VisualSettings{} ? kPresetPainted : kPresetCustom;
+    }
+    if (*preset != kPresetCustom) settings = {};
+    settings.preset = *preset;
+    if (*preset != kPresetDefault) return;
+    settings.stroke = StrokeStyle::Solid; // nothing that shades or hides bowls
+    settings.choices.fill(0);             // "default" in every list that has it
+}
+
+// Starts using the settings. False if they are what was used already.
+bool use_visual_settings(const VisualSettings& settings) {
+    bool changed = g_preset.exchange(settings.preset) != settings.preset;
+    changed |= g_strokeStyle.exchange(settings.stroke) != settings.stroke;
+    changed |= g_textStyle.exchange(settings.text) != settings.text;
+    changed |= g_dashLength.exchange(settings.dash) != settings.dash;
+    changed |= g_gapLength.exchange(settings.gap) != settings.gap;
+    for (std::size_t i = 0; i < kChoiceCount; ++i)
+        changed |= kChoiceSettings[i].target->exchange(settings.choices[i]) != settings.choices[i];
+    return changed;
+}
+
 std::string describe_choices() {
     std::string text;
     for (const auto& setting : kChoiceSettings)
@@ -945,11 +1004,8 @@ constexpr double kDashMin = 3.0, kDashMax = 30.0, kGapMin = 4.0, kGapMax = 60.0;
 // Load all settings at startup. The UI-controlled visual options are
 // subsequently reloaded before Resort Map rebuilds if the INI changes.
 void load_mod_settings() {
-    g_strokeStyle = StrokeStyle::Hatched;
-    g_dashLength = 7.0;
-    g_gapLength = 15.0;
-    g_textStyle = TextStyle::Default;
-    for (const auto& setting : kChoiceSettings) *setting.target = setting.standard;
+    VisualSettings visual;
+    use_visual_settings(visual);
     g_lightColor = {0.863157f, 0.799103f, 0.658375f, 1.f};
     g_darkColor = {0.019382f, 0.019382f, 0.024158f, 1.f};
     g_lightHex = "#EFE7D4";
@@ -999,27 +1055,35 @@ void load_mod_settings() {
         else warn("id_label_style", *v, "true or false");
     }
     if (const auto* v = ini_value(entries, "lines")) {
-        if (const auto style = parse_stroke_style(*v)) g_strokeStyle = *style;
+        if (const auto style = parse_stroke_style(*v)) visual.stroke = *style;
         else warn("lines", *v, "dashed, solid, hidden, soft shaded or hatched");
     }
     if (const auto* v = ini_value(entries, "trail_name_text")) {
-        if (const auto style = parse_text_style(*v)) g_textStyle = *style;
+        if (const auto style = parse_text_style(*v)) visual.text = *style;
         else warn("trail_name_text", *v, "default, inverted or box");
     }
-    for (const auto& setting : kChoiceSettings) {
+    for (std::size_t i = 0; i < kChoiceCount; ++i) {
+        const auto& setting = kChoiceSettings[i];
         const auto* v = ini_value(entries, setting.key);
         if (!v) continue;
-        if (const auto choice = parse_choice(setting, *v)) *setting.target = *choice;
+        if (const auto choice = parse_choice(setting, *v)) visual.choices[i] = *choice;
         else warn(setting.key, *v, "a listed value; see the README");
     }
     if (const auto* v = ini_value(entries, "dash_length")) {
-        if (const auto n = parse_length(*v, kDashMin, kDashMax)) g_dashLength = *n;
+        if (const auto n = parse_length(*v, kDashMin, kDashMax)) visual.dash = *n;
         else warn("dash_length", *v, "a number from 3 to 30");
     }
     if (const auto* v = ini_value(entries, "gap_length")) {
-        if (const auto n = parse_length(*v, kGapMin, kGapMax)) g_gapLength = *n;
+        if (const auto n = parse_length(*v, kGapMin, kGapMax)) visual.gap = *n;
         else warn("gap_length", *v, "a number from 4 to 60");
     }
+    std::optional<int> preset;
+    if (const auto* v = ini_value(entries, "preset")) {
+        preset = parse_preset(*v);
+        if (!preset) warn("preset", *v, "painted map, default or custom");
+    }
+    apply_preset(visual, preset);
+    use_visual_settings(visual);
     for (const char* key : {"light_color", "light_colour", "dark_color", "dark_colour"}) {
         const auto* v = ini_value(entries, key);
         if (!v) continue;
@@ -1035,7 +1099,8 @@ void load_mod_settings() {
         }
     }
     write_status("INI file: " + path.string());
-    write_status(std::string("Settings: lines=") + line_style_name(g_strokeStyle) +
+    write_status(std::string("Settings: preset=") + kPresetNames[g_preset] +
+                 ", lines=" + line_style_name(g_strokeStyle) +
                  ", dash=" + std::to_string(g_dashLength) +
                  ", gap=" + std::to_string(g_gapLength) +
                  ", trail_name_text=" +
@@ -1070,33 +1135,38 @@ bool current_ini_stamp(std::filesystem::file_time_type& timestamp,
 // partially change the live map. Options added since v1.4.0 may be missing,
 // because older INI files do not have them, but must be valid if present.
 // Renaming the INI during an Apply is harmless: a temporarily missing file simply gets retried on the next map rebuild.
-bool read_visual_settings(StrokeStyle& stroke, double& dash, double& gap,
-                          TextStyle& textStyle,
-                          std::array<int, kChoiceCount>& choices) {
+std::optional<VisualSettings> read_visual_settings() {
     IniEntries entries;
-    if (!read_ini_entries(g_modDirectory / L"ResortMapViewTweaks.ini", entries)) return false;
+    if (!read_ini_entries(g_modDirectory / L"ResortMapViewTweaks.ini", entries)) return std::nullopt;
     const auto* lines = ini_value(entries, "lines");
     const auto* text = ini_value(entries, "trail_name_text");
     const auto* dashText = ini_value(entries, "dash_length");
     const auto* gapText = ini_value(entries, "gap_length");
-    if (!lines || !text || !dashText || !gapText) return false;
-    const auto parsedStroke = parse_stroke_style(*lines);
-    const auto parsedText = parse_text_style(*text);
-    const auto parsedDash = parse_length(*dashText, kDashMin, kDashMax);
-    const auto parsedGap = parse_length(*gapText, kGapMin, kGapMax);
-    if (!parsedStroke || !parsedText || !parsedDash || !parsedGap) return false;
+    if (!lines || !text || !dashText || !gapText) return std::nullopt;
+    const auto stroke = parse_stroke_style(*lines);
+    const auto textStyle = parse_text_style(*text);
+    const auto dash = parse_length(*dashText, kDashMin, kDashMax);
+    const auto gap = parse_length(*gapText, kGapMin, kGapMax);
+    if (!stroke || !textStyle || !dash || !gap) return std::nullopt;
+    VisualSettings settings;
+    settings.stroke = *stroke;
+    settings.text = *textStyle;
+    settings.dash = *dash;
+    settings.gap = *gap;
     for (std::size_t i = 0; i < kChoiceCount; ++i) {
         const auto* value = ini_value(entries, kChoiceSettings[i].key);
-        const auto choice = value ? parse_choice(kChoiceSettings[i], *value)
-                                  : std::optional<int>(kChoiceSettings[i].standard);
-        if (!choice) return false;
-        choices[i] = *choice;
+        if (!value) continue;
+        const auto choice = parse_choice(kChoiceSettings[i], *value);
+        if (!choice) return std::nullopt;
+        settings.choices[i] = *choice;
     }
-    stroke = *parsedStroke;
-    textStyle = *parsedText;
-    dash = *parsedDash;
-    gap = *parsedGap;
-    return true;
+    std::optional<int> preset;
+    if (const auto* value = ini_value(entries, "preset")) {
+        preset = parse_preset(*value);
+        if (!preset) return std::nullopt;
+    }
+    apply_preset(settings, preset);
+    return settings;
 }
 
 void reload_visual_settings_if_changed() {
@@ -1108,11 +1178,8 @@ void reload_visual_settings_if_changed() {
     if (g_visualIniStampValid && timestamp == g_visualIniTimestamp &&
         bytes == g_visualIniBytes) return;
 
-    StrokeStyle stroke{};
-    TextStyle textStyle{};
-    double dash = 0.0, gap = 0.0;
-    std::array<int, kChoiceCount> choices{};
-    if (!read_visual_settings(stroke, dash, gap, textStyle, choices)) {
+    const auto settings = read_visual_settings();
+    if (!settings) {
         write_status("CONFIG_RELOAD: rejected incomplete or invalid INI; keeping active styles.");
         return;
     }
@@ -1121,23 +1188,16 @@ void reload_visual_settings_if_changed() {
     std::uintmax_t verifiedBytes = 0;
     if (!current_ini_stamp(verifiedTimestamp, verifiedBytes) ||
         timestamp != verifiedTimestamp || bytes != verifiedBytes) return;
-    bool changed = (g_strokeStyle.load() != stroke ||
-        g_textStyle.load() != textStyle ||
-        g_dashLength.load() != dash || g_gapLength.load() != gap);
-    g_strokeStyle.store(stroke, std::memory_order_release);
-    g_dashLength.store(dash, std::memory_order_release);
-    g_gapLength.store(gap, std::memory_order_release);
-    g_textStyle.store(textStyle, std::memory_order_release);
-    for (std::size_t i = 0; i < kChoiceCount; ++i)
-        if (kChoiceSettings[i].target->exchange(choices[i]) != choices[i]) changed = true;
+    const bool changed = use_visual_settings(*settings);
     g_visualIniTimestamp = timestamp;
     g_visualIniBytes = bytes;
     g_visualIniStampValid = true;
     if (changed) {
-        write_status(std::string("CONFIG_RELOAD: lines=") + line_style_name(stroke) +
-            ", dash=" + std::to_string(dash) + ", gap=" + std::to_string(gap) +
-            ", label=" + (textStyle == TextStyle::Default ? "default" :
-                            textStyle == TextStyle::Inverted ? "inverted" : "box") + describe_choices());
+        write_status(std::string("CONFIG_RELOAD: preset=") + kPresetNames[settings->preset] +
+            ", lines=" + line_style_name(settings->stroke) +
+            ", dash=" + std::to_string(settings->dash) + ", gap=" + std::to_string(settings->gap) +
+            ", label=" + (settings->text == TextStyle::Default ? "default" :
+                          settings->text == TextStyle::Inverted ? "inverted" : "box") + describe_choices());
     }
 }
 
@@ -2017,7 +2077,7 @@ std::uintptr_t __fastcall hooked_add_map_label(std::uintptr_t panel,
             if (!inserted && it->second != child) it->second = 0; // ambiguous
         }
     }
-    if (!g_idLabelStyleEnabled && panel && child && g_originalAddMapLabel &&
+    if (!g_idLabelStyleEnabled && !map_left_alone() && panel && child && g_originalAddMapLabel &&
         panel == g_activeLabelCanvas.load(std::memory_order_relaxed) &&
         g_textBlockClass && g_setFontFn && g_setColorFn) {
         auto* widget = reinterpret_cast<RC::Unreal::UObject*>(child);
@@ -2152,7 +2212,7 @@ std::uintptr_t __fastcall hooked_install_map_strokes(std::uintptr_t mapWidget,
 void apply_map_label_style_pass(std::uintptr_t mapWidget, const char* stage) {
     // In ID mode, wait for the native rebuild to finish and produce its
     // geometry-index / UObject-handle associations. Do not guess by name.
-    if (g_idLabelStyleEnabled) return;
+    if (g_idLabelStyleEnabled || map_left_alone()) return;
     if (!mapWidget) return;
     std::uintptr_t canvasPtr = 0;
     if (!read_at(mapWidget + kMapLabelCanvasOffset, canvasPtr) || !canvasPtr ||
@@ -2245,7 +2305,7 @@ void collect_canvas_widget_addresses(RC::Unreal::UObject* widget, int depth,
 // Do not resolve/dereference raw handles or retain object indexes across calls.
 void apply_id_label_style_pass(std::uintptr_t mapWidget,
                                std::uintptr_t sourceContext) {
-    if (!g_idLabelStyleEnabled || !mapWidget || !sourceContext) return;
+    if (!g_idLabelStyleEnabled || map_left_alone() || !mapWidget || !sourceContext) return;
     const auto pass = g_idLabelStylePasses.fetch_add(1,
         std::memory_order_relaxed) + 1;
     ArrayHeader geometry{}, labelSources{}, placed{};
@@ -4467,7 +4527,7 @@ void update_legend_totals(std::uintptr_t mapWidget) {
     constexpr std::uint8_t kDifficultyRow = 0;
     ArrayHeader rows{};
     RC::Unreal::UObject* list = nullptr;
-    if (!g_info.textReady || !g_info.legendRows || !g_distanceText || !mapWidget ||
+    if (map_left_alone() || !g_info.textReady || !g_info.legendRows || !g_distanceText || !mapWidget ||
         !read_at(mapWidget + kLegendRowCountOffset - 8, rows) || !rows.data || rows.num < 1 ||
         rows.num > 64 || rows.max < rows.num || !read_at(mapWidget + g_info.legendRows, list) ||
         !list || child_count(list) < rows.num) return;
@@ -4531,7 +4591,7 @@ void update_legend_length(std::uintptr_t mapWidget, std::uintptr_t sourceContext
     constexpr double kShown = 10000.0;               // lengths are shown to 0.1 km
     double gameTotal = 0.0;
     RC::Unreal::UObject* list = nullptr;
-    if (!g_info.textReady || !g_info.legendStats || !g_distanceText ||
+    if (map_left_alone() || !g_info.textReady || !g_info.legendStats || !g_distanceText ||
         !read_at(sourceContext + kTotalLengthOffset, gameTotal) || !(gameTotal > 0.0) ||
         !(gameTotal < 1e10) || !read_at(mapWidget + g_info.legendStats, list) || !list) return;
     std::map<std::uint8_t, double> lengths;
@@ -5733,7 +5793,8 @@ unsigned char __fastcall hooked_generator(std::uintptr_t mapWidget,
         g_activeLabelCanvas.store(labelCanvas, std::memory_order_release);
     // Native ID mode does not need per-record FText name extraction.
     if (!g_idLabelStyleEnabled) refresh_bowl_names(sourceContext);
-    if (!sourceContext) {
+    if (map_left_alone()) g_bowlRings.clear();
+    if (!sourceContext || map_left_alone()) {
         publish_bowl_indices({});
         return g_original(mapWidget, sourceContext, rebuildMode, output);
     }
@@ -7783,8 +7844,9 @@ int try_add_missing_views(std::uintptr_t content, std::uintptr_t params,
 
 bool __fastcall hooked_compute_faces(std::uintptr_t content, std::uintptr_t params,
                                      const NativeFunctionRef* height, ArrayHeader* faces) {
+    reload_visual_settings_if_changed(); // this is the first step when the map opens
     const bool ok = g_originalComputeFaces(content, params, height, faces);
-    if (!ok || !content || !params || !height || !faces) return ok;
+    if (map_left_alone() || !ok || !content || !params || !height || !faces) return ok;
     const int added = try_add_missing_views(content, params, height, faces);
     if (added != 1)
         write_status(added ? "WARNING: Adding map views raised an exception; the game's own are kept."
@@ -7801,7 +7863,7 @@ std::int32_t step_round(std::int32_t current, std::int32_t count, std::int32_t s
 // The map's own keys and controller buttons. Held keys do not repeat here.
 void __fastcall hooked_next_face(std::uintptr_t mapWidget, std::int32_t step) {
     std::int32_t current = -1, count = 0;
-    if (read_at(mapWidget + 0x5E0, current) && read_at(mapWidget + 0x5DC, count))
+    if (!map_left_alone() && read_at(mapWidget + 0x5E0, current) && read_at(mapWidget + 0x5DC, count))
         step = step_round(current, count, step);
     g_originalNextFace(mapWidget, step);
 }
@@ -7809,6 +7871,7 @@ void __fastcall hooked_next_face(std::uintptr_t mapWidget, std::int32_t step) {
 // The same keys after leaving the map for the resort: the game calls this in every
 // frame that the key is down, so only the first one counts.
 bool __fastcall hooked_turn_back(std::uintptr_t uiManager, std::int32_t step) {
+    if (map_left_alone()) return g_originalTurnBack(uiManager, step);
     using Clock = std::chrono::steady_clock;
     static Clock::time_point lastCall;
     static bool turned = false;

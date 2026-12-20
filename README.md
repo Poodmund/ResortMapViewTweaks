@@ -18,6 +18,7 @@ Screenshot showing various configurations: `Dashed | Inverted`, `Hidden | Defaul
 - Draw all trail names along their trails, bending with them as on a printed piste map, or leave them in the game's positions.
 - Show lift closing times, symbols for the facilities at each hub, and the number and length of runs at each difficulty.
 - View the map from all four sides, North, East, South and West. The game only offers the sides it thinks your runs face.
+- Choose the whole look with one preset, or set every option yourself.
 - Controls for style appearance under Settings -> Interface, available from the title screen and during a loaded game.
 
 ## Installation
@@ -49,7 +50,15 @@ If you installed version 1.4.0 in a folder called `ResortMapViewTweaks`, remove 
 
 ## Using the in-game settings
 
-Open Settings -> Interface and look immediately below Trail Rating Style for the Resort Map controls:
+Open Settings -> Interface and look immediately below Trail Rating Style for **Resort map preset**:
+
+- **Painted Map** (the default) uses the mod's own look: the default of every option below.
+- **Default** shows the map as it is without the mod. This also covers the parts that have no option of their own: the game's bowl outlines, its own choice of views, and its legend.
+- **Custom** shows all the options underneath, to set yourself. They start out like Painted Map. The other two presets hide them but keep your choices, so they are back when you choose Custom again.
+
+If you update from an older version and had changed any option, you start on Custom with your choices. Otherwise you start on Painted Map.
+
+The options under Custom are:
 
 | Control | Values | Default |
 | --- | --- | --- |
@@ -98,9 +107,9 @@ The other piste-map options are:
 - **Lines behind hills: Hidden** leaves out the parts of trails and lifts that are behind a mountain, and hides the names of trails, lifts and hubs there, also with Hub/lift names: Always shown. Very short stretches stay faint, so that a small bump does not break a line. Default draws all of them faintly and keeps the names, as the game does.
 - **Map look: Painted** gives the landscape the colours of a printed piste map while the map is open: white snow, pale shadows and grey-green forests, always under a clear late-morning sky whatever the real time and weather. Your resort's clock and weather are not changed. **Bright** only makes the colours lighter, and Default leaves the map as it is in the game: both still show the night and the weather. The rest of the game keeps its own colours.
 
-The map always has four views: North, East, South and West. It opens on the view the game would have chosen, and the game's camera rotation keys (Q and E by default) go round all four in either direction. The views the game makes itself keep its camera angle. The others look straight from their side and take in the whole resort, and name the trails and lifts that can be seen from there.
+Except with the Default preset, the map always has four views: North, East, South and West. It opens on the view the game would have chosen, and the game's camera rotation keys (Q and E by default) go round all four in either direction. The views the game makes itself keep its camera angle. The others look straight from their side and take in the whole resort, and name the trails and lifts that can be seen from there.
 
-The legend always shows the number and total length of runs beside each difficulty, in the game's units. A bowl is measured down its middle, so the lengths are approximate. The total length at the top of the legend is replaced with the sum of these, because the game measures bowls differently. With imperial units the game shows skiable acres there instead, which are left alone.
+Except with the Default preset, the legend always shows the number and total length of runs beside each difficulty, in the game's units. A bowl is measured down its middle, so the lengths are approximate. The total length at the top of the legend is replaced with the sum of these, because the game measures bowls differently. With imperial units the game shows skiable acres there instead, which are left alone.
 
 Closed trails always keep the game's dashes, without dots, arrows or glow.
 
@@ -138,6 +147,7 @@ Edit 'ResortMapViewTweaks.ini' and restart the game. An option that is missing, 
 
 | Option | Values | Default | Effect |
 | --- | --- | --- | --- |
+| `preset` | `painted map`, `default`, `custom` | `painted map` | The options from here to `map_look` only count with `custom`. If there is no `preset`, it is `custom` when any of those options differs from its default, and `painted map` otherwise. |
 | `lines` | `dashed`, `solid`, `hidden`, `soft shaded`, `hatched` | `hatched` | Bowl style in Settings: a centreline, no line or a tinted area. |
 | `dash_length` | 3–30 | `7` | Ink-segment length in dashed mode. Decimals are allowed here; Settings shows the nearest whole number. |
 | `gap_length` | 4–60 | `15` | Gap length in dashed mode. Decimals are allowed here; Settings shows the nearest whole number. |
@@ -178,7 +188,7 @@ To inspect a compatibility or styling problem, set 'debug = true', restart the g
 
 - The inserted spinners are styled by the game's own spinner-style routine (blue on the title screen, gold in-game). If a future game update changes that routine, the mod falls back to copying styles and the spinners may appear gold on the title screen. This is cosmetic.
 - After using the game's Settings -> Apply, opening Resort Map can sometimes require a second click. This has been reproduced with the mod disabled and is a vanilla Ski-E-O issue; ResortMapViewTweaks does not modify the map button to work around it.
-- The Settings UI reads the inserted spinners twice a second while Settings is open, rather than reacting to each change instantly. Back and Apply read them again first, so no change is missed.
+- The Settings UI reads the inserted spinners a few times a second while Settings is open, rather than reacting to each change instantly. Back and Apply read them again first, so no change is missed.
 - The game's Reset button resets only the vanilla settings on the current tab, not the mod's options.
 
 ## Distribution

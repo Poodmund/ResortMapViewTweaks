@@ -7,7 +7,9 @@ local PREFIX = "[ResortMapViewTweaks.UI] "
 local LOG_NAME = "ResortMapViewTweaks_UI.log"
 local automatic = true
 local automatic_positioning = true
-local monitor_interval_ms = 500
+local monitor_interval_ms = 100 -- for the preset, so that the options show at once
+local ticks_per_check = 5       -- everything else is checked every 500 ms
+local timer_calls = 0
 local ticks = 0
 local backend = "none"
 local installed, sessions, pending_apply = {}, {}, {}
@@ -17,6 +19,7 @@ local hooks = { apply=false, back=false, reset=false,
 local hook_attempts = 0
 
 local definitions = {
+    { key="preset", label="Resort map preset", values={"Painted Map", "Default", "Custom"}, default="Painted Map" },
     { key="lines", label="Bowl style", values={"Dashed", "Solid", "Hidden", "Soft shaded", "Hatched"}, default="Hatched" },
     { key="dash_length", label="Dash length", values={}, default="7" },
     { key="gap_length", label="Dash spacing", values={}, default="15" },
@@ -35,13 +38,23 @@ local definitions = {
     { key="covered_lines", label="Lines behind hills", values={"Default", "Hidden"}, default="Hidden" },
     { key="map_look", label="Map look", values={"Default", "Bright", "Painted"}, default="Painted" },
 }
-for n=3,30 do definitions[2].values[#definitions[2].values+1] = tostring(n) end
-for n=4,60 do definitions[3].values[#definitions[3].values+1] = tostring(n) end
+local LENGTH_RANGES={dash_length={3,30},gap_length={4,60}} -- as in the native loader
+for _, def in ipairs(definitions) do
+    local range=LENGTH_RANGES[def.key]
+    if range then
+        for n=range[1],range[2] do def.values[#def.values+1]=tostring(n) end
+    end
+end
 local allowed = {}
+local spelling = {} -- by the value as the INI has it, in lower case
 local committed = {}
 for _, def in ipairs(definitions) do
     allowed[def.key] = {}
-    for _, value in ipairs(def.values) do allowed[def.key][value] = true end
+    spelling[def.key] = {}
+    for _, value in ipairs(def.values) do
+        allowed[def.key][value] = true
+        spelling[def.key][value:lower()] = value
+    end
     committed[def.key] = def.default
 end
 
@@ -172,7 +185,6 @@ local function ini_flag(value)
     return value=="true" or value=="1" or value=="yes"
 end
 local VALUE_ALIASES={trail_name_text={yellow="default"}}
-local LENGTH_RANGES={dash_length={3,30},gap_length={4,60}} -- as in the native loader
 local function normalise_ini_value(key,value)
     if not allowed[key] or value==nil then return nil end
     local candidate=value
@@ -185,9 +197,8 @@ local function normalise_ini_value(key,value)
         candidate=string.format("%d",math.floor(n+0.5))
     else
         candidate=VALUE_ALIASES[key] and VALUE_ALIASES[key][candidate] or candidate
-        candidate=candidate:sub(1,1):upper()..candidate:sub(2)
     end
-    return allowed[key][candidate] and candidate or nil
+    return spelling[key][candidate]
 end
 local function read_ini_text()
     if not CONFIG_PATH then return nil, CONFIG_SOURCE or "INI path unavailable" end
@@ -206,6 +217,14 @@ local function parse_ini_values(body)
     for _,def in ipairs(definitions) do
         local parsed=normalise_ini_value(def.key,entries[def.key])
         if parsed then result[def.key]=parsed end
+    end
+    -- An INI from before v1.8.0 has no preset. As in the native loader, it counts
+    -- as Custom if any option was changed, so that the player's choices stay.
+    if not normalise_ini_value("preset",entries.preset) then
+        result.preset="Painted Map"
+        for _,def in ipairs(definitions) do
+            if result[def.key]~=def.default then result.preset="Custom" end
+        end
     end
     return result
 end
@@ -597,6 +616,23 @@ local function update_line_style_options(rec,lines)
         end
     end
 end
+-- The options show only under the Custom preset. The others leave them out of
+-- account but keep their values, so Custom comes back as it was.
+local VISIBLE,COLLAPSED=0,1
+local function update_shown_options(rec,preset)
+    local shown=preset=="Custom"
+    if rec.options_shown==shown then return end
+    local done=true
+    for key,part in pairs(rec.parts) do
+        if key~="preset" and valid(part.border) then
+            done=pcall(function()
+                part.border:SetVisibility(shown and VISIBLE or COLLAPSED)
+            end) and done
+        end
+    end
+    if done then rec.options_shown=shown end
+    report("OPTIONS: preset="..tostring(preset).." shown="..tostring(shown).." ok="..tostring(done))
+end
 local function sync_widgets(rec,values)
     if not rec then return end
     for _,def in ipairs(definitions) do
@@ -610,6 +646,7 @@ local function sync_widgets(rec,values)
         end
     end
     update_line_style_options(rec,values.lines)
+    update_shown_options(rec,values.preset)
 end
 local function dirty(session)
     return session and not session.closed and not equal_values(session.draft,committed)
@@ -670,6 +707,7 @@ local function capture(rec,source)
     end
     if changed then
         update_line_style_options(rec,session.draft.lines)
+        update_shown_options(rec,session.draft.preset)
         report("PENDING: dirty="..tostring(dirty(session)).." "..describe(session.draft))
         -- Also runs from the Apply pre-hook, so a change made just before
         -- clicking Apply is still seen by the native Apply that follows.
@@ -1004,6 +1042,13 @@ install_hooks=function(source)
     end
 end
 local function monitor_tick()
+    timer_calls=timer_calls+1
+    if timer_calls%ticks_per_check~=0 then
+        local rec=get_active_cached()
+        local part=rec and rec.parts.preset
+        if part and selected(part.choice)~=part.last_value then capture(rec,"preset") end
+        return
+    end
     ticks=ticks+1
     local rec=get_active_cached()
     if rec then
