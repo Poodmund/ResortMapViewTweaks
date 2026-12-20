@@ -6,9 +6,9 @@ Resort Map View Tweaks makes Ski-E-O's Resort Map look and read more like a prin
 
 It only changes how the Resort Map is shown. Your resort, its trails, the time and weather, and your saves are not changed.
 
-<img width="2560" height="480" alt="image" src="https://github.com/user-attachments/assets/a67850c6-9e96-4511-9047-e8affb8cd3fc" />
+<img width="2560" height="720" alt="image" src="https://github.com/user-attachments/assets/5ed36457-3291-4805-b33f-afb4080aff5f" />
 
-Some of the bowl and name-label styles available under Custom: `Dashed | Inverted`, `Hidden | Default`, and `Solid | Box`. Screenshot from an early version, without the Painted look.
+Screenshot of a resort using the 'Painted Map' preset.
 
 ## Features
 
