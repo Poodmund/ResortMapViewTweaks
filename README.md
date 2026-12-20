@@ -2,30 +2,32 @@
 
 **Version 1.8.0 - Ski-E-O Resort Map View Tweaks mod**
 
-Resort Map View Tweaks (called Resort Map Bowl Tweaks before v1.4.0) changes how bowls and trail names are shown in the game's Resort Map view. It replaces bowls' outline-based map strokes with calculated downhill centrelines and provides options for line and name-label presentation, including drawing trail names along their trails. It does not modify the resort's world geometry, save data, or trail definitions.
+Resort Map View Tweaks makes Ski-E-O's Resort Map look and read more like a printed piste map: a painted landscape, names that bend along their trails, shaded or striped bowls, and more information about lifts, hubs and runs. One preset chooses the whole look, or you can set every part yourself.
+
+It only changes how the Resort Map is shown. Your resort, its trails, the time and weather, and your saves are not changed.
 
 <img width="2560" height="480" alt="image" src="https://github.com/user-attachments/assets/a67850c6-9e96-4511-9047-e8affb8cd3fc" />
 
-Screenshot showing various configurations: `Dashed | Inverted`, `Hidden | Default`, and `Solid | Box`
+Some of the bowl and name-label styles available under Custom: `Dashed | Inverted`, `Hidden | Default`, and `Solid | Box`. Screenshot from an early version, without the Painted look.
 
 ## Features
 
-- Calculate a downhill centreline from each bowl's three-dimensional boundary geometry. The line follows the midpoints of elevation-slice intersections; results are approximate for complex or strongly concave bowls.
-- Show bowl centrelines as dashed lines, solid lines, or hide their map strokes.
-- Style bowl name labels with dark/light outlines or a bordered rectangular plate.
-- Identify bowl-label widgets using native map geometry indexes and live widget associations, without relying on displayed names. Exact bowl-name matching is available as an alternate mode.
-- Leave the choice of which labels to show to the game's Resort Map renderer. A bowl without a displayed game label will not gain a new label.
-- Draw all trail names along their trails, bending with them as on a printed piste map, or leave them in the game's positions.
-- Show lift closing times, symbols for the facilities at each hub, and the number and length of runs at each difficulty.
-- View the map from all four sides, North, East, South and West. The game only offers the sides it thinks your runs face.
-- Choose the whole look with one preset, or set every option yourself.
-- Controls for style appearance under Settings -> Interface, available from the title screen and during a loaded game.
+- **Presets:** Painted Map, the game's own map, or Custom to set every option yourself.
+- **Painted landscape:** white snow, pale shadows and grey-green forests under a clear sky, whatever the time and weather in your resort.
+- **Bowls:** diagonal stripes or a soft tint over the bowl's area, or a solid or dashed line down its middle, instead of the game's outline.
+- **Names:** trail and lift names along their lines, with trail names bending like those on a printed map and in their trail's colour.
+- **Trail styles:** downhill arrows, a glow on trails open for night skiing, and dots for ungroomed trails.
+- **Easiest way down:** point at a hub's name to light up the gentlest way to ski from it.
+- **Information:** lift closing times, symbols for what is at each hub, and the number and length of runs at each difficulty.
+- **Four views:** North, East, South and West. The game only offers the sides it thinks your runs face.
+- **Less clutter:** lines and names behind a mountain are left out.
+- **In-game settings** under Settings -> Interface, from the title screen and during a game.
 
 ## Installation
 
-For **easy** installation, please, install through Z's Mod Manager.
+The easiest way is to install through Z's Mod Manager.
 
-For **manual** installation, download the latest released mod download package and extract into Ski-E-O's 'mods' directory. The installed layout is:
+To install by hand, download the latest release and extract it into Ski-E-O's `mods` folder. The installed layout is:
 
 ```text
 skieogame/mods/ResortMapBowlTweaks/
@@ -38,15 +40,13 @@ skieogame/mods/ResortMapBowlTweaks/
 └── LICENSE.md
 ```
 
-Enable Resort Map View Tweaks (folder `ResortMapBowlTweaks`) through your UE4SS mod loader or mod manager i.e., Z's Mod Manager as appropriate for your installation.
+Enable Resort Map View Tweaks (folder `ResortMapBowlTweaks`) in Z's Mod Manager or your UE4SS mod loader.
 
-The mod creates `ResortMapViewTweaks.ini` on first native load if missing, and creates log files when diagnostic logging is enabled. These generated files are not part of the installation archive.
+The mod creates its settings file, `ResortMapViewTweaks.ini`, the first time it runs. Updating keeps your settings.
 
 ### Upgrading from Resort Map Bowl Tweaks
 
-The mod was renamed in version 1.4.0, but its folder is still called `ResortMapBowlTweaks` so that Z's Mod Manager can update it. Do not rename the folder. Your settings are copied from `ResortMapBowlTweaks.ini` to `ResortMapViewTweaks.ini` the first time the new version runs.
-
-If you installed version 1.4.0 in a folder called `ResortMapViewTweaks`, remove that folder: only one copy of the mod may be enabled.
+The mod was called Resort Map Bowl Tweaks before version 1.4.0. Its folder is still called `ResortMapBowlTweaks` so that Z's Mod Manager can update it. Do not rename the folder. Your settings are copied from `ResortMapBowlTweaks.ini` to `ResortMapViewTweaks.ini` the first time the new version runs.
 
 ## Using the in-game settings
 
@@ -58,9 +58,9 @@ Open Settings -> Interface and look immediately below Trail Rating Style for **R
 
 If you update from an older version and had changed any option, you start on Custom with your choices. Otherwise you start on Painted Map.
 
-The options under Custom are:
+In most of the options under Custom, the value Default means the game's own look. The game's bowl outlines are the exception: they only show with the Default preset. The options are:
 
-| Control | Values | Default |
+| Control | Values | Painted Map value |
 | --- | --- | --- |
 | Bowl style | Dashed, Solid, Hidden, Soft shaded, Hatched | Hatched |
 | Dash length | 3–30 | 7 |
@@ -80,21 +80,23 @@ The options under Custom are:
 | Lines behind hills | Default, Hidden | Hidden |
 | Map look | Default, Bright, Painted | Painted |
 
-The dash controls are disabled unless the bowl style is Dashed, and the bowl area colour unless it is Soft shaded or Hatched. The mod's controls behave like the game's own settings: changing one enables Apply, and pressing Apply saves all of the options to the INI, dims the Apply button and shows the game's applied confirmation. Pressing Back with unapplied changes shows the game's "unapplied settings" prompt; Apply & Exit saves the mod's options too, and Discard reverts them. To see new map styling, open or rebuild Resort Map after applying.
+The dash controls are disabled unless the bowl style is Dashed, and the bowl area colour unless it is Soft shaded or Hatched. The mod's controls behave like the game's own settings: changing one enables Apply, and pressing Apply saves all of the options to the INI, dims the Apply button and shows the game's applied confirmation. Pressing Back with unapplied changes shows the game's "unapplied settings" prompt; Apply & Exit saves the mod's options too, and Discard reverts them. If the Resort Map is open, close and reopen it to see the changes.
 
 The game draws closed trails as dashed lines, including trails closed for the season or outside opening hours. Closed bowls follow this: with Solid or Dashed selected they use the game's closed-trail dashes, and your chosen style returns when the bowl opens. Hidden, Soft shaded and Hatched still hide the line.
 
-The game's Reset button does not currently reset the mod's settings; change them using the controls and press Apply.
+The game's Reset button does not reset the mod's options. Choose the Painted Map preset to go back to the mod's standard look.
 
-Trail name position applies to every trail, not only bowls. Along trail rotates each name onto a straight part of its trail and leaves a gap in the line for it. Curved does the same, but also bends names with their trail, so more of them fit. Names on a Box plate and names in scripts whose letters join up stay straight. When the bowl style hides the line, bowl names still follow the hidden centreline and keep their coloured difficulty dot. Names that do not fit on their trail keep the game's normal label, and place names are not changed.
+Trail name position applies to every trail, not only bowls. Along trail rotates each name onto a straight part of its trail and leaves a gap in the line for it. Curved does the same, but also bends names with their trail, so more of them fit. Names on a Box plate and names in scripts whose letters join up stay straight. When the bowl style hides the line, bowl names still follow the hidden centreline and keep their coloured difficulty dot. Names that do not fit on their trail keep the game's normal label.
 
 While they are switched on, dotted ungroomed trails, the night-skiing glow and shaded or hatched bowls each have their own row at the bottom of the map's legend. Like the game's rows, pointing at one highlights the trails it stands for.
 
-The other piste-map options are:
+The options in more detail:
 
+- **Bowl style: Solid** and **Dashed** draw one line down the middle of the bowl, worked out from its shape, so it is approximate for bowls with a complicated outline. **Hidden** shows only the bowl's name.
 - **Bowl style: Soft shaded** leaves out the bowl's line and tints its area with edges that fade out, as on many printed piste maps. Choose the colour with Bowl area colour: one colour for all bowls, or Match difficulty for each bowl's own difficulty colour.
 - **Bowl style: Hatched** is like Soft shaded, but fills the bowls with diagonal stripes in the same choice of colours.
 - Both lie on the snow, so trees, lifts and buildings show in front of them. The stripes stay straight from wherever you look, so they shift a little over the ground while the camera moves.
+- **Bowl name label style** sets how bowl names are printed: Default is dark letters with a light outline, Inverted is light letters with a dark outline, and Box is dark letters on a light plate.
 - **Trail name colour: Match trail** prints every trail name in its trail's difficulty colour.
 - **Trail markers: Arrows** replaces the difficulty symbols along trails with double chevrons pointing downhill. None leaves them out.
 - **Night skiing trails: Glow** puts a warm glow under trails that are open for night skiing.
@@ -115,35 +117,33 @@ Closed trails always keep the game's dashes, without dots, arrows or glow.
 
 ## Requirements and compatibility
 
-**Build compatibility requirements**
-- Ski-E-O on Windows (64-bit), with the game executable named 'skieogame.exe'.
-- A compatible **RE-UE4SS** native C++ mod environment, including **MinHook**, for compiling this source.
-- A configured CMake project exposing the 'BowlMapDiagnostic' target (or an equivalent project configured to build this source).
+- Ski-E-O on 64-bit Windows.
+- RE-UE4SS, the mod loader that Z's Mod Manager uses.
 
-The mod searches the running executable's code sections for unique native-function signatures and checks twelve machine-instruction layout invariants before installing hooks. It also checks selected native record data at runtime. These precautions reduce dependence on fixed function addresses, but they do not guarantee compatibility with a future game update. The mod can deliberately decline to install hooks if code signatures or layout evidence differ. The Unreal Engine widget layouts used for label styling are read from the game's reflection data at startup, and label styling turns itself off (leaving the map lines working) if they do not match what it expects. The game's own native map structures still require a compatible build.
+**Tested game build:** CL10036
 
-**Tested game build:** CL10036 (v1.1.0 supported CL8239)
+When the game starts, the mod looks for the parts of the game it works with and checks that they are what it expects. After a game update it may therefore switch off one feature, or all of them, until the mod is updated. These checks lower the risk but cannot guarantee that the mod works with a future version of the game.
 
 ## Build from source
 
-This is a source-only archive. It does not contain the game executable, the RE-UE4SS SDK, the complete CMake project, or a prebuilt mod DLL.
+The repository holds the mod's own source. It does not include the game, the RE-UE4SS SDK, a complete CMake project or a built DLL. You need a working RE-UE4SS C++ mod project, with MinHook and a target named `BowlMapDiagnostic` (or your own equivalent).
 
-1. Copy 'src/dllmain.cpp' into 'BowlMapDiagnostic/dllmain.cpp' in a configured RE-UE4SS C++ mod project.
-2. From the project root, build with the project's normal Windows toolchain. For the project layout used during development:
+1. Copy `src/dllmain.cpp` to `BowlMapDiagnostic/dllmain.cpp` in that project.
+2. Build from the project's root folder:
 
    ```powershell
    cmake --build build --config Game__Shipping__Win64 --target BowlMapDiagnostic -- /p:VcpkgEnabled=false
    ```
 
-3. Install the resulting mod DLL as 'mods/ResortMapBowlTweaks/dlls/main.dll' under the Ski-E-O game directory.
-4. Install 'config/ResortMapViewTweaks.ini' at 'mods/ResortMapBowlTweaks/ResortMapViewTweaks.ini'.
-5. Restart the game to load the DLL and configuration.
+3. Copy the built DLL to `mods/ResortMapBowlTweaks/dlls/main.dll` in the game's folder.
+4. Copy `scripts/main.lua` to `mods/ResortMapBowlTweaks/Scripts/main.lua`, and `mod.ini` to `mods/ResortMapBowlTweaks/mod.ini`.
+5. Restart the game.
 
-The exact output name and build directory can vary with your CMake setup; rename the compiled DLL to 'main.dll' if necessary.
+`config/ResortMapViewTweaks.ini` is the settings file the mod creates by itself, so it does not have to be copied.
 
 ## Configuration
 
-Edit 'ResortMapViewTweaks.ini' and restart the game. An option that is missing, for example because the INI is from an older version, uses its default.
+Everything up to `map_look` can be changed in the game's settings; the last four options are only here. To edit them, close the game and open `mods/ResortMapBowlTweaks/ResortMapViewTweaks.ini`. An option that is missing, for example because the INI is from an older version, uses its default.
 
 | Option | Values | Default | Effect |
 | --- | --- | --- | --- |
@@ -165,35 +165,24 @@ Edit 'ResortMapViewTweaks.ini' and restart the game. An option that is missing, 
 | `easiest_way_down` | `default`, `shown` | `shown` | Light up the gentlest way down from the hub under the mouse. |
 | `covered_lines` | `default`, `hidden` | `hidden` | Parts of trails and lifts behind a mountain, and names there. |
 | `map_look` | `default`, `bright`, `painted` | `painted` | Colours of the landscape while the map is open. |
-| `light_color` | `#RRGGBB` | `#EFE7D4` | Light label colour. |
-| `dark_color` | `#RRGGBB` | `#26262B` | Dark label colour. |
-| `id_label_style` | `true`, `false` | `true` | Native index/widget matching when true; exact name matching when false. |
-| `debug` | `true`, `false` | `false` | Enable diagnostic logging. |
+| `light_color` | `#RRGGBB` | `#EFE7D4` | Light label colour, with the Painted Map and Custom presets. |
+| `dark_color` | `#RRGGBB` | `#26262B` | Dark label colour, with the Painted Map and Custom presets. |
+| `id_label_style` | `true`, `false` | `true` | How the mod finds the labels of bowls: by their place in the map's data, or by their exact name when false. Leave it on unless bowl names are styled wrongly. |
+| `debug` | `true`, `false` | `false` | Write log files, for troubleshooting. |
 
-The text styles are:
-
-- **default:** dark letters with a light glyph outline.
-- **inverted:** light letters with a dark glyph outline.
-- **box:** dark letters on a light rectangular plate, edged in dark colour.
-
-Colours are sRGB hex values. In 'hidden', 'soft shaded' and 'hatched' line modes, bowl strokes are suppressed after the game has used their geometry to place the labels.
+Colours are sRGB hex values.
 
 ## Troubleshooting
 
-To inspect a compatibility or styling problem, set 'debug = true', restart the game, and open the Resort Map. The log is written to:
+If something does not show as it should, first check which preset is chosen, then close and reopen the Resort Map.
 
-'mods/ResortMapBowlTweaks/logs/ResortMapViewTweaks.log'
+To report a problem, set `debug = true` in the INI, restart the game and open the Resort Map. The logs are written to `mods/ResortMapBowlTweaks/logs/`: `ResortMapViewTweaks.log` for the map and `ResortMapViewTweaks_UI.log` for the settings.
 
 ## Known issues
 
-- The inserted spinners are styled by the game's own spinner-style routine (blue on the title screen, gold in-game). If a future game update changes that routine, the mod falls back to copying styles and the spinners may appear gold on the title screen. This is cosmetic.
-- After using the game's Settings -> Apply, opening Resort Map can sometimes require a second click. This has been reproduced with the mod disabled and is a vanilla Ski-E-O issue; ResortMapViewTweaks does not modify the map button to work around it.
-- The Settings UI reads the inserted spinners a few times a second while Settings is open, rather than reacting to each change instantly. Back and Apply read them again first, so no change is missed.
-- The game's Reset button resets only the vanilla settings on the current tab, not the mod's options.
-
-## Distribution
-
-This source archive includes only the mod implementation, configuration template, and documentation. It contains no game binaries, SDK files, or third-party libraries.
+- After a future game update, the mod's settings may appear gold on the title screen instead of blue. This is cosmetic.
+- After using the game's Settings -> Apply, opening Resort Map can sometimes require a second click. This has been reproduced with the mod disabled and is a vanilla Ski-E-O issue; the mod does not work around it.
+- Bowls drawn with the Solid, Dashed or Hidden style have no row of their own in the map's legend.
 
 ## License
 
@@ -203,4 +192,4 @@ You are free to use, modify, redistribute, incorporate or otherwise reuse this p
 
 This software is provided as is, without warranty of any kind. The author provides no guarantee of compatibility with future Ski-E-O versions and undertakes no obligation to maintain, update or support the project.
 
-See the LICENSE file for the full licence terms.
+See [LICENSE.md](LICENSE.md) for the full licence terms.
