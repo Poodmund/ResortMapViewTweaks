@@ -1,6 +1,6 @@
 # Resort Map View Tweaks
 
-**Version 1.6.0 - Ski-E-O Resort Map View Tweaks mod**
+**Version 1.7.0 - Ski-E-O Resort Map View Tweaks mod**
 
 Resort Map View Tweaks (called Resort Map Bowl Tweaks before v1.4.0) changes how bowls and trail names are shown in the game's Resort Map view. It replaces bowls' outline-based map strokes with calculated downhill centrelines and provides options for line and name-label presentation, including drawing trail names along their trails. It does not modify the resort's world geometry, save data, or trail definitions.
 
@@ -17,6 +17,7 @@ Screenshot showing various configurations: `Dashed | Inverted`, `Hidden | Defaul
 - Leave the choice of which labels to show to the game's Resort Map renderer. A bowl without a displayed game label will not gain a new label.
 - Draw all trail names along their trails, as on a printed piste map, or leave them in the game's positions.
 - Show lift closing times, symbols for the facilities at each hub, and the number and length of runs at each difficulty.
+- View the map from all four sides, North, East, South and West. The game only offers the sides it thinks your runs face.
 - Controls for style appearance under Settings -> Interface, available from the title screen and during a loaded game.
 
 ## Installation
@@ -90,8 +91,10 @@ The other piste-map options are:
 - **Lift name position: Along lift** turns each lift's name plate onto the lift's line.
 - **Last lift time: Shown** adds each lift's closing time after its name, in the clock format chosen in the game's settings. Lifts that run day and night have none. Like the game's lift symbols, the times are left out when you zoom far out.
 - **Hub facility symbols: Shown** adds symbols after each hub's altitude for the buildings there: tickets, ski rental, ski school, ski patrol, food, après-ski, lodging and shops. A building counts even while it is closed. Like the game's lift symbols, they are left out when you zoom far out.
-- **Hub/lift names: Always shown** shows hub and lift names from both sides of the resort. Default leaves the choice to the game, which only names those it lists for the current side, even if others are in plain view.
+- **Hub/lift names: Always shown** shows hub and lift names from all sides of the resort. Default leaves the choice to the game, which only names those it lists for the current side, even if others are in plain view.
 - **Lines behind hills: Hidden** leaves out the parts of trails and lifts that are behind a mountain, and hides the names of trails, lifts and hubs there, also with Hub/lift names: Always shown. Very short stretches stay faint, so that a small bump does not break a line. Default draws all of them faintly and keeps the names, as the game does.
+
+The map always has four views: North, East, South and West. It opens on the view the game would have chosen, and the game's camera rotation keys (Q and E by default) go round all four in either direction. The views the game makes itself keep its camera angle. The others look straight from their side and take in the whole resort, and name the trails and lifts that can be seen from there.
 
 The legend always shows the number and total length of runs beside each difficulty, in the game's units. A bowl is measured down its middle, so the lengths are approximate. The total length at the top of the legend is replaced with the sum of these, because the game measures bowls differently. With imperial units the game shows skiable acres there instead, which are left alone.
 
