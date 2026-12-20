@@ -69,6 +69,7 @@ Open Settings -> Interface and look immediately below Trail Rating Style for the
 | Hub/lift names | Default, Always shown | Default |
 | Easiest way down | Default, Shown | Shown |
 | Lines behind hills | Default, Hidden | Hidden |
+| Map look | Default, Bright, Painted | Painted |
 
 The dash controls are disabled unless the bowl style is Dashed, and the bowl area colour unless it is Soft shaded or Hatched. The mod's controls behave like the game's own settings: changing one enables Apply, and pressing Apply saves all of the options to the INI, dims the Apply button and shows the game's applied confirmation. Pressing Back with unapplied changes shows the game's "unapplied settings" prompt; Apply & Exit saves the mod's options too, and Discard reverts them. To see new map styling, open or rebuild Resort Map after applying.
 
@@ -95,6 +96,7 @@ The other piste-map options are:
 - **Hub/lift names: Always shown** shows hub and lift names from all sides of the resort. Default leaves the choice to the game, which only names those it lists for the current side, even if others are in plain view.
 - **Easiest way down: Shown** lights up the gentlest way to ski from a hub when you point at its name, and fades the other trails. It goes to a hub with a ticket office, or the lowest hub you can ski to if there is none. Open trails come before closed ones, and the hardest trails are avoided first, however much longer that makes the way. Nothing is lit for a hub that has a ticket office itself.
 - **Lines behind hills: Hidden** leaves out the parts of trails and lifts that are behind a mountain, and hides the names of trails, lifts and hubs there, also with Hub/lift names: Always shown. Very short stretches stay faint, so that a small bump does not break a line. Default draws all of them faintly and keeps the names, as the game does.
+- **Map look: Painted** gives the landscape the colours of a printed piste map while the map is open: white snow, pale shadows and grey-green forests, always under a clear late-morning sky whatever the real time and weather. Your resort's clock and weather are not changed. **Bright** only makes the colours lighter, and Default leaves the map as it is in the game: both still show the night and the weather. The rest of the game keeps its own colours.
 
 The map always has four views: North, East, South and West. It opens on the view the game would have chosen, and the game's camera rotation keys (Q and E by default) go round all four in either direction. The views the game makes itself keep its camera angle. The others look straight from their side and take in the whole resort, and name the trails and lifts that can be seen from there.
 
@@ -152,6 +154,7 @@ Edit 'ResortMapViewTweaks.ini' and restart the game. An option that is missing, 
 | `hub_lift_names` | `default`, `always shown` | `default` | Which hub and lift names show. |
 | `easiest_way_down` | `default`, `shown` | `shown` | Light up the gentlest way down from the hub under the mouse. |
 | `covered_lines` | `default`, `hidden` | `hidden` | Parts of trails and lifts behind a mountain, and names there. |
+| `map_look` | `default`, `bright`, `painted` | `painted` | Colours of the landscape while the map is open. |
 | `light_color` | `#RRGGBB` | `#EFE7D4` | Light label colour. |
 | `dark_color` | `#RRGGBB` | `#26262B` | Dark label colour. |
 | `id_label_style` | `true`, `false` | `true` | Native index/widget matching when true; exact name matching when false. |

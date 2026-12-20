@@ -33,6 +33,7 @@ local definitions = {
     { key="hub_lift_names", label="Hub/lift names", values={"Default", "Always shown"}, default="Default" },
     { key="easiest_way_down", label="Easiest way down", values={"Default", "Shown"}, default="Shown" },
     { key="covered_lines", label="Lines behind hills", values={"Default", "Hidden"}, default="Hidden" },
+    { key="map_look", label="Map look", values={"Default", "Bright", "Painted"}, default="Painted" },
 }
 for n=3,30 do definitions[2].values[#definitions[2].values+1] = tostring(n) end
 for n=4,60 do definitions[3].values[#definitions[3].values+1] = tostring(n) end

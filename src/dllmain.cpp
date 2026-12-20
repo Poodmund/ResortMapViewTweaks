@@ -757,6 +757,11 @@ easiest_way_down = shown
 ; faint, names stay), hidden (short parts of lines stay faint).
 covered_lines = hidden
 
+; How the landscape looks while the map is open: default (as in the game), bright
+; (whiter snow, paler shadows), painted (like a printed piste map, and always
+; under a clear late-morning sky; the real time and weather do not change).
+map_look = painted
+
 ; Label colours as sRGB hexadecimal values (#RRGGBB).
 light_color = #EFE7D4
 dark_color = #26262B
@@ -872,6 +877,7 @@ std::atomic<int> g_nightStyle{1};       // 1 = glow
 std::atomic<int> g_liftTimes{1};        // 1 = shown
 std::atomic<int> g_areaFacilities{1};   // 1 = shown
 std::atomic<int> g_placeNames{0};       // hub and lift names: 1 = always shown
+std::atomic<int> g_mapLook{2};          // 1 = bright, 2 = painted
 std::atomic<int> g_easiestWay{1};       // 1 = shown for the hub under the mouse
 std::atomic<int> g_coveredLines{1};     // 1 = hidden
 std::atomic<int> g_areaColour{0};       // index into kAreaColours, or one past it: match difficulty
@@ -893,6 +899,7 @@ const ChoiceSetting kChoiceSettings[] = {
     {"hub_lift_names", {"default", "always shown"}, 0, &g_placeNames},
     {"easiest_way_down", {"default", "shown"}, 1, &g_easiestWay},
     {"covered_lines", {"default", "hidden"}, 1, &g_coveredLines},
+    {"map_look", {"default", "bright", "painted"}, 2, &g_mapLook},
     {"bowl_area_colour", {"lemon", "sand", "violet", "pink", "teal", "white",
                           "match difficulty"}, 0, &g_areaColour},
 };
@@ -5499,6 +5506,7 @@ UpdateMapCameraFn g_originalUpdateMapCamera = nullptr;
 void* g_updateMapCameraAddress = nullptr;
 
 void update_ground_shading(std::uintptr_t mapWidget);
+void update_map_look(std::uintptr_t mapWidget, float deltaSeconds);
 void find_checked_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 // Replaces the current face's lists of labels while the map is being built.
 class LabelsInSight {
@@ -5523,6 +5531,7 @@ void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSe
     g_strokesInstalled = false;
     g_originalUpdateMapCamera(mapWidget, deltaSeconds);
     project_way_down(mapWidget);
+    update_map_look(mapWidget, deltaSeconds);
     update_ground_shading(mapWidget);
     if (!g_strokesInstalled && (g_alongLabels.empty() || mapWidget != g_alongMapWidget)) return;
     const bool moved = g_strokesInstalled;
@@ -6192,7 +6201,7 @@ struct GroundBowl {
     GroundMesh mesh;        // the whole area
     std::uint64_t view = 0; // the view its stripes were last cut for
     std::array<float, 4> color{};
-    float lit = 1.f;
+    float lit = 1.f, opacity = 0.f;
     bool done = false;
 };
 struct GroundShading {
@@ -6785,13 +6794,29 @@ void set_ground_section(RC::Unreal::UObject* surface, int index, const GroundMes
 
 // The scene mixes linear light, which looks weaker than the interface's mixing.
 // These look like kStripeFill and kSoftFill do there.
-float ground_opacity() { return g_strokeStyle == StrokeStyle::Hatched ? 0.55f : 0.65f; }
+// Brighter snow shines through more, so the brighter map looks need more by day.
+float look_night();
+
+float ground_opacity() {
+    constexpr float kOpacity[3][2] = {{0.65f, 0.55f}, {0.74f, 0.72f}, {0.82f, 0.84f}};
+    const int style = g_strokeStyle == StrokeStyle::Hatched ? 1 : 0;
+    const float day = kOpacity[std::clamp(g_mapLook.load(), 0, 2)][style];
+    return day + (kOpacity[0][style] - day) * look_night();
+}
+
+static_assert(sizeof(std::array<float, 3>) == 12);
+std::array<float, 3> look_ground_tint();
+float look_strength();
 
 void tint_ground_bowl(const GroundBowl& bowl) {
     if (!bowl.material) return;
-    ColorParams color{RC::Unreal::FName(L"Color"),
-        {bowl.color[0] * kGroundBrightness, bowl.color[1] * kGroundBrightness,
-         bowl.color[2] * kGroundBrightness, 1.f}};
+    const auto tint = look_ground_tint();
+    // The brighter map looks wash stripes out a little, so make those more vivid.
+    const float vivid = g_strokeStyle == StrokeStyle::Hatched ? 1.f + 0.25f * look_strength() : 1.f;
+    const float grey = 0.2126f * bowl.color[0] + 0.7152f * bowl.color[1] + 0.0722f * bowl.color[2];
+    ColorParams color{RC::Unreal::FName(L"Color"), {0.f, 0.f, 0.f, 1.f}};
+    for (std::size_t i = 0; i < 3; ++i)
+        color.value[i] = std::max(0.f, grey + (bowl.color[i] - grey) * vivid) * kGroundBrightness * tint[i];
     bowl.material->ProcessEvent(g_ground.color, &color);
 }
 
@@ -6799,13 +6824,14 @@ void tint_ground_bowl(const GroundBowl& bowl) {
 bool draw_ground_bowl(GroundBowl& bowl) {
     const bool hatched = g_strokeStyle == StrokeStyle::Hatched;
     bowl.view = g_groundView.version;
+    bowl.opacity = ground_opacity();
     if (!hatched) {
-        set_ground_section(bowl.surface, 0, bowl.mesh, ground_opacity() * bowl.lit);
+        set_ground_section(bowl.surface, 0, bowl.mesh, bowl.opacity * bowl.lit);
         return true;
     }
     const auto stripes = cut_straight_stripes(bowl.mesh, g_groundView);
     if (stripes.triangles.empty()) return false;
-    set_ground_section(bowl.surface, 0, stripes, ground_opacity() * bowl.lit);
+    set_ground_section(bowl.surface, 0, stripes, bowl.opacity * bowl.lit);
     return true;
 }
 
@@ -6901,6 +6927,7 @@ void update_ground_shading(std::uintptr_t mapWidget) {
         const bool onScreen = g_groundView.bowls.contains(bowl.index);
         // Between updates the stripes stay where they are on the ground.
         const bool redraw = !bowl.material || lit != bowl.lit ||
+                            bowl.opacity != ground_opacity() ||
                             (hatched && bowl.view != g_groundView.version);
         if (redraw && (onScreen || (!hatched && !bowl.done)) && (!bowl.done || bowl.surface)) {
             if (cuts && elapsed() > kGroundBudget) {
@@ -6987,6 +7014,500 @@ void resolve_ground_functions() {
             {false, true, STR("ResortMapViewTweaks"), STR("GroundShading")});
     }
     write_status(std::string("Ground shading: ") + (g_ground.ready ? "ready" : "unavailable"));
+}
+
+// --- Map look ------------------------------------------------------------------
+// The map is the live world seen by the player's camera, which can carry colour
+// grading of its own. While the map is open it does, on top of the game's own
+// grading; every setting is put back when the map closes. The camera's blend
+// weight and materials are left alone: tilt-shift and the colour-vision filter
+// use those.
+enum LookField { kLookSaturation, kLookContrast, kLookGain, kLookHighlightGain, kLookShadowGain,
+                 kLookHighlights, kLookShadows, kLookDetail, kLookShadowRange, kLookFields };
+struct LookValue { std::array<double, 4> v{1.0, 1.0, 1.0, 1.0}; }; // red, green, blue, all
+struct LookStyle { std::array<LookValue, kLookFields> fields; };
+constexpr const wchar_t* kLookNames[kLookFields] = {
+    L"ColorSaturation", L"ColorContrast", L"ColorGain", L"ColorGainHighlights",
+    L"ColorGainShadows",
+    L"LocalExposureHighlightContrastScale", L"LocalExposureShadowContrastScale",
+    L"LocalExposureDetailStrength", L"ColorCorrectionShadowsMax"};
+constexpr bool look_is_colour(int field) { return field <= kLookShadowGain; }
+// The engine's values where the game sets none.
+constexpr double look_default(int field) { return field == kLookShadowRange ? 0.09 : 1.0; }
+
+// Brighter snow with less blue in it, and paler shadows. Painted also keeps the
+// darkest tones, which are the forests, dark and turns them from purple to green.
+const LookStyle kLookStyles[] = {
+    {{{{{1, 1, 1, 0.90}}, {{1, 1, 1, 1.0}}, {{1.10, 1.00, 0.84, 1.9}}, {{1, 1, 1, 0.80}},
+       {{1, 1, 1, 1}}, {{0.80}}, {{0.60}}, {{1.0}}, {{0.09}}}}},  // bright
+    {{{{{1, 1, 1, 1.15}}, {{1, 1, 1, 1.15}}, {{1.14, 1.03, 0.82, 3.0}}, {{1, 1, 1, 0.75}},
+       {{0.43, 0.58, 0.43, 1}}, {{0.70}}, {{0.45}}, {{0.80}}, {{0.24}}}}}, // painted
+};
+
+struct MapLook {
+    struct Field {
+        RC::Unreal::FBoolProperty* flag = nullptr; // "this setting is used"
+        std::size_t offset = 0;
+        LookValue base;                            // what the game uses
+        bool wasSet = false;                       // on the camera, before the map opened
+        std::array<std::byte, 32> original{};
+    };
+    bool ready = false;
+    std::array<Field, kLookFields> fields;
+    std::size_t settings = 0, pawn = 0, camera = 0; // offsets
+    GroundObject held;                              // the camera being graded
+    int style = 0, idleTicks = 1000;
+    float level = 0.f; // 0 = the game's look, 1 = all of ours
+    RC::Unreal::UFunction* getNight = nullptr;
+    RC::Unreal::UClass* timeClass = nullptr;
+    float night = 0.f;  // on the map, by the game's own measure: 0 by day, 1 at night
+    int nightTicks = 0; // until it is asked again
+} g_look;
+
+float look_night() { return g_look.held.object ? g_look.night : 0.f; }
+float look_strength() { return g_look.held.object ? g_look.level : 0.f; }
+
+// --- Clear sky -----------------------------------------------------------------
+// A printed piste map is always drawn on a sunny day, so the Painted look lights
+// the map as at 11 am under a clear sky. Only the picture changes: the game's own
+// lighting and weather-effect updates are given a clear late morning to work from,
+// and the real time and weather are put back before they return.
+using SkyTickFn = void(__fastcall*)(std::uintptr_t controller, float deltaSeconds);
+using WeatherPictureFn = void(__fastcall*)(std::uintptr_t weather);
+SkyTickFn g_originalSkyTick = nullptr;
+WeatherPictureFn g_originalWeatherPicture = nullptr;
+
+// In the weather subsystem, checked against the code that uses them.
+constexpr std::size_t kWeatherTimeline = 0x90, kWeatherStrength = 0xD8, kWeatherRain = 0xDC,
+                      kWeatherGust = 0xE4, kWeatherAtOnce = 0xE8;
+// In the controller, likewise: its colour moods for dawn, dusk and either side of a
+// storm, and which of them it last picked for which half of the day.
+constexpr std::size_t kSkyMoods = 0x300, kSkyMoodPick = 0x4BC;
+
+struct ClearSky {
+    bool ready = false, on = false;
+    std::size_t time = 0, weather = 0;         // offsets in the controller
+    std::array<std::size_t, 4> eyeSpeeds{};    // how fast the exposure adapts, by day and night
+    std::size_t monthPhase = 0;                // offset in the time subsystem
+    RC::Unreal::UFunction *getDays = nullptr, *getHour = nullptr;
+    RC::Unreal::UClass* effectsClass = nullptr;
+    std::array<std::size_t, 4> effects{};      // falling snow and rain: two components, two actors
+    RC::Unreal::UFunction *setVisible = nullptr, *setHidden = nullptr;
+    RC::Unreal::FBoolProperty *visible = nullptr, *hidden = nullptr;
+    float realPhase = -1.f, clearPhase = 0.f;  // how far through the month
+    float hurry = 0.f;                         // seconds of quick exposure still to go
+    std::vector<std::pair<GroundObject, bool>> putAway; // and whether it is an actor
+} g_sky;
+
+// Holds a value of the game's for as long as it is in scope.
+template <typename T>
+struct Borrowed {
+    std::uintptr_t address = 0;
+    T original{};
+    Borrowed(std::uintptr_t where, T value) {
+        if (where && read_at(where, original) &&
+            safe_copy(reinterpret_cast<void*>(where), &value, sizeof(T))) address = where;
+    }
+    ~Borrowed() { if (address) safe_copy(reinterpret_cast<void*>(address), &original, sizeof(T)); }
+    Borrowed(const Borrowed&) = delete;
+    Borrowed& operator=(const Borrowed&) = delete;
+};
+
+void __fastcall hooked_sky_tick(std::uintptr_t controller, float deltaSeconds) {
+    if (!g_sky.on && g_sky.hurry <= 0.f) return g_originalSkyTick(controller, deltaSeconds);
+    // Going from night to day would otherwise dazzle until the exposure catches up.
+    std::array<std::optional<Borrowed<float>>, 4> speeds;
+    if (g_sky.hurry > 0.f) {
+        g_sky.hurry -= std::clamp(deltaSeconds, 0.001f, 0.1f);
+        for (std::size_t i = 0; i < speeds.size(); ++i)
+            speeds[i].emplace(controller + g_sky.eyeSpeeds[i], 20.f);
+    }
+    std::uintptr_t time = 0, weather = 0;
+    if (!g_sky.on || !read_at(controller + g_sky.time, time) || !time ||
+        !read_at(controller + g_sky.weather, weather) || !weather)
+        return g_originalSkyTick(controller, deltaSeconds);
+    const Borrowed<float> phase(time + g_sky.monthPhase, g_sky.clearPhase);
+    const Borrowed<float> strength(weather + kWeatherStrength, 0.f);
+    const Borrowed<float> rain(weather + kWeatherRain, 0.f);
+    const Borrowed<float> gust(weather + kWeatherGust, 0.f);
+    // Without moods the light is plain. Otherwise a storm that ended after 11 am
+    // would seem to have only just passed, and tint the map yellow all evening.
+    const Borrowed<std::uintptr_t> moods(controller + kSkyMoods, 0);
+    const Borrowed<std::uint64_t> pick(controller + kSkyMoodPick, ~std::uint64_t{0});
+    g_originalSkyTick(controller, deltaSeconds);
+}
+
+void __fastcall hooked_weather_picture(std::uintptr_t weather) {
+    ArrayHeader timeline{};
+    if (!g_sky.on || !read_at(weather + kWeatherTimeline, timeline) || !timeline.data || timeline.num < 1)
+        return g_originalWeatherPicture(weather);
+    const Borrowed<std::uint8_t> kind(timeline.data, 0); // sunny
+    const Borrowed<float> strength(weather + kWeatherStrength, 0.f);
+    const Borrowed<std::uint8_t> atOnce(weather + kWeatherAtOnce, 1);
+    g_originalWeatherPicture(weather);
+}
+
+RC::Unreal::UObject* look_subsystem(std::uintptr_t mapWidget, RC::Unreal::UClass* type) {
+    WorldSubsystemParams params{reinterpret_cast<RC::Unreal::UObject*>(mapWidget), type, nullptr};
+    if (type) g_world.subsystemLibrary->ProcessEvent(g_world.getSubsystem, &params);
+    return params.result;
+}
+
+// Where 11 am today is in the month. False if the sums do not agree with the game's clock.
+bool find_clear_phase(std::uintptr_t mapWidget) {
+    auto* time = look_subsystem(mapWidget, g_look.timeClass);
+    float phase = 0.f, hour = -1.f;
+    std::int32_t days = 0;
+    if (!time || !read_at(reinterpret_cast<std::uintptr_t>(time) + g_sky.monthPhase, phase)) return false;
+    if (phase == g_sky.realPhase) return true;
+    time->ProcessEvent(g_sky.getDays, &days);
+    time->ProcessEvent(g_sky.getHour, &hour);
+    if (days < 1 || days > 366 || !std::isfinite(phase) || phase < 0.f || phase > 1.f) return false;
+    const float date = phase * static_cast<float>(days);
+    const float apart = std::fabs((date - std::floor(date)) * 24.f - hour);
+    if (std::min(apart, 24.f - apart) > 0.1f) return false;
+    g_sky.realPhase = phase;
+    g_sky.clearPhase = (std::min(std::floor(date), static_cast<float>(days - 1)) + 11.f / 24.f) /
+                       static_cast<float>(days);
+    return true;
+}
+
+void show_weather_effect(const GroundObject& effect, bool actor, bool show) {
+    if (actor) {
+        bool hide = !show;
+        effect.object->ProcessEvent(g_sky.setHidden, &hide);
+    } else {
+        std::array<bool, 2> params{show, true}; // and what hangs from it
+        effect.object->ProcessEvent(g_sky.setVisible, params.data());
+    }
+}
+
+void put_away_weather_effects(std::uintptr_t mapWidget) {
+    auto* effects = look_subsystem(mapWidget, g_sky.effectsClass);
+    if (!effects) return;
+    for (std::size_t i = 0; i < g_sky.effects.size(); ++i) {
+        const bool actor = i >= 2;
+        RC::Unreal::UObject* object = nullptr;
+        if (!read_at(reinterpret_cast<std::uintptr_t>(effects) + g_sky.effects[i], object) || !object) continue;
+        const bool shown = actor ? !g_sky.hidden->GetPropertyValueInContainer(object)
+                                 : g_sky.visible->GetPropertyValueInContainer(object);
+        if (!shown) continue;
+        const auto effect = ground_object(object);
+        show_weather_effect(effect, actor, false);
+        const bool known = std::any_of(g_sky.putAway.begin(), g_sky.putAway.end(),
+                                       [&](const auto& entry) { return entry.first.object == object; });
+        if (!known) g_sky.putAway.push_back({effect, actor});
+    }
+}
+
+void end_clear_sky() {
+    if (!g_sky.on) return;
+    g_sky.on = false;
+    g_sky.hurry = 1.f;
+    for (const auto& [effect, actor] : g_sky.putAway)
+        if (ground_object_alive(effect)) show_weather_effect(effect, actor, true);
+    g_sky.putAway.clear();
+    write_status("SKY: real time and weather shown again");
+}
+
+// Every frame while the map is open.
+void update_clear_sky(std::uintptr_t mapWidget) {
+    if (!g_sky.ready || g_mapLook != 2) return end_clear_sky();
+    if (!find_clear_phase(mapWidget)) {
+        write_status("WARNING: The clock is not as expected; Painted keeps the real time and weather.");
+        g_sky.ready = false;
+        return end_clear_sky();
+    }
+    const bool starting = !g_sky.on;
+    if (starting) {
+        g_sky.on = true;
+        g_sky.hurry = 1.f;
+    }
+    const auto before = g_sky.putAway.size();
+    put_away_weather_effects(mapWidget);
+    if (starting || g_sky.putAway.size() != before) {
+        std::ostringstream log;
+        log << "SKY: clear, phase " << g_sky.realPhase << " shown as " << g_sky.clearPhase
+            << ", effects put away=" << g_sky.putAway.size();
+        write_status(log.str());
+    }
+}
+
+// The rest of g_sky; the hooks come after it.
+bool resolve_clear_sky() {
+    using RC::Unreal::UObjectGlobals::StaticFindObject;
+    const auto offset = [](const wchar_t* owner, const wchar_t* name, int size, std::size_t& out) {
+        auto* type = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, owner);
+        auto* property = type ? type->GetPropertyByNameInChain(name) : nullptr;
+        if (!property || property->GetSize() != size) {
+            std::string plain;
+            for (const auto* c = name; *c; ++c) plain += static_cast<char>(*c);
+            write_status("SKY: " + plain + " not found");
+            return false;
+        }
+        out = static_cast<std::size_t>(property->GetOffset_Internal());
+        return true;
+    };
+    const auto flag = [](const wchar_t* owner, const wchar_t* name) -> RC::Unreal::FBoolProperty* {
+        auto* type = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, owner);
+        auto* property = type ? type->GetPropertyByNameInChain(name) : nullptr;
+        return property ? RC::Unreal::CastField<RC::Unreal::FBoolProperty>(property) : nullptr;
+    };
+    const auto function = [](const wchar_t* name, std::size_t size) -> RC::Unreal::UFunction* {
+        auto* found = StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, name);
+        return found && parameter_bytes(found) == size ? found : nullptr;
+    };
+    constexpr auto kController = L"/Script/SkiResortSimulator.ClayEnvironmentController";
+    constexpr auto kTime = L"/Script/SkiResortSimulator.TimeSubsystem";
+    constexpr auto kWeather = L"/Script/SkiResortSimulator.WeatherSubsystem";
+    constexpr auto kEffects = L"/Script/SkiResortSimulator.WeatherEffectsSubsystem";
+    std::size_t gameTime = 0, phase = 0, timeline = 0, temperature = 0;
+    const bool offsets = offset(kController, L"CachedTimeSubsystem", 8, g_sky.time) &&
+        offset(kController, L"CachedWeatherSubsystem", 8, g_sky.weather) &&
+        offset(kController, L"AutoExposureSpeedUp", 4, g_sky.eyeSpeeds[0]) &&
+        offset(kController, L"AutoExposureSpeedDown", 4, g_sky.eyeSpeeds[1]) &&
+        offset(kController, L"AutoExposureSpeedUp_Night", 4, g_sky.eyeSpeeds[2]) &&
+        offset(kController, L"AutoExposureSpeedDown_Night", 4, g_sky.eyeSpeeds[3]) &&
+        offset(kTime, L"GameTime", 12, gameTime) &&
+        offset(L"/Script/SkiResortSimulator.SimTime", L"MonthPhase", 4, phase) &&
+        offset(kWeather, L"ForecastTimeline", 16, timeline) &&
+        offset(kWeather, L"CurrentBaseTemperature", 4, temperature) &&
+        offset(kEffects, L"SnowFarVFXComponent", 8, g_sky.effects[0]) &&
+        offset(kEffects, L"RainFarVFXComponent", 8, g_sky.effects[1]) &&
+        offset(kEffects, L"SnowDetailActor", 8, g_sky.effects[2]) &&
+        offset(kEffects, L"RainDetailActor", 8, g_sky.effects[3]);
+    g_sky.monthPhase = gameTime + phase;
+    g_sky.getDays = function(L"/Script/SkiResortSimulator.TimeSubsystem:GetEffectiveDaysThisMonth", 4);
+    g_sky.getHour = function(L"/Script/SkiResortSimulator.TimeSubsystem:GetTimeOfDayHours", 4);
+    g_sky.setVisible = function(L"/Script/Engine.SceneComponent:SetVisibility", 2);
+    g_sky.setHidden = function(L"/Script/Engine.Actor:SetActorHiddenInGame", 1);
+    g_sky.visible = flag(L"/Script/Engine.SceneComponent", L"bVisible");
+    g_sky.hidden = flag(L"/Script/Engine.Actor", L"bHidden");
+    g_sky.effectsClass = StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, kEffects);
+    return offsets && timeline == kWeatherTimeline && temperature == 0x88 && g_look.ready &&
+           g_look.getNight && g_sky.getDays && g_sky.getHour && g_sky.setVisible &&
+           g_sky.setHidden && g_sky.visible && g_sky.hidden && g_sky.effectsClass;
+}
+
+// Steps of a twentieth: the hatching is redrawn whenever this changes.
+float read_night(std::uintptr_t mapWidget) {
+    if (!g_look.getNight || g_sky.on) return 0.f; // a clear sky is always by day
+    auto* time = look_subsystem(mapWidget, g_look.timeClass);
+    if (!time) return 0.f;
+    float night = 0.f;
+    time->ProcessEvent(g_look.getNight, &night);
+    return std::isfinite(night) ? std::round(std::clamp(night, 0.f, 1.f) * 20.f) / 20.f : 0.f;
+}
+
+std::size_t look_bytes(int field) { return look_is_colour(field) ? sizeof(LookValue) : sizeof(float); }
+
+LookValue read_look_value(std::uintptr_t address, int field) {
+    LookValue value;
+    if (look_is_colour(field)) {
+        read_at(address, value);
+    } else {
+        float single = 1.f;
+        read_at(address, single);
+        value.v[0] = single;
+    }
+    for (auto& v : value.v) if (!std::isfinite(v)) v = 1.0;
+    return value;
+}
+
+// Our value of a setting at the current strength. Colours work on top of the game's.
+LookValue look_value(int field) {
+    const auto& base = g_look.fields[static_cast<std::size_t>(field)].base;
+    const auto& wanted = kLookStyles[g_look.style].fields[static_cast<std::size_t>(field)];
+    LookValue value;
+    for (std::size_t i = 0; i < 4; ++i) {
+        const double full = look_is_colour(field) ? base.v[i] * wanted.v[i] : wanted.v[i];
+        value.v[i] = base.v[i] + (full - base.v[i]) * g_look.level;
+    }
+    return value;
+}
+
+// How much to darken colours laid on the ground, so that the look leaves them as they were.
+std::array<float, 3> look_ground_tint() {
+    std::array<float, 3> tint{1.f, 1.f, 1.f};
+    if (!g_look.held.object) return tint;
+    // Bright colours, the snow among them, are held back a little: allow for that too.
+    const double held = look_value(kLookHighlightGain).v[3] /
+        std::max(0.01, g_look.fields[kLookHighlightGain].base.v[3]);
+    // The scene is darker at night, so the same colour would stand out more.
+    const double dim = 1.0 - 0.25 * g_look.night * g_look.level;
+    const auto gain = look_value(kLookGain);
+    const auto& base = g_look.fields[kLookGain].base;
+    for (std::size_t i = 0; i < 3; ++i) {
+        const double change = held * gain.v[i] * gain.v[3] / std::max(0.01, base.v[i] * base.v[3]);
+        tint[i] = static_cast<float>(dim / std::max(0.2, change));
+    }
+    return tint;
+}
+
+void write_look() {
+    auto* container = reinterpret_cast<std::uint8_t*>(g_look.held.object) + g_look.settings;
+    for (int i = 0; i < kLookFields; ++i) {
+        const auto& field = g_look.fields[static_cast<std::size_t>(i)];
+        if (!field.flag) continue;
+        const auto value = look_value(i);
+        const float single = static_cast<float>(value.v[0]);
+        safe_copy(container + field.offset, look_is_colour(i) ? static_cast<const void*>(&value) : &single,
+                  look_bytes(i));
+        field.flag->SetPropertyValueInContainer(container, true);
+    }
+}
+
+void release_look() {
+    if (g_look.held.object && ground_object_alive(g_look.held)) {
+        auto* container = reinterpret_cast<std::uint8_t*>(g_look.held.object) + g_look.settings;
+        for (int i = 0; i < kLookFields; ++i) {
+            const auto& field = g_look.fields[static_cast<std::size_t>(i)];
+            if (!field.flag) continue;
+            safe_copy(container + field.offset, field.original.data(), look_bytes(i));
+            field.flag->SetPropertyValueInContainer(container, field.wasSet);
+        }
+        write_status("LOOK: camera put back");
+    }
+    g_look.held = {};
+    g_look.level = 0.f;
+}
+
+bool hold_look_camera(std::uintptr_t mapWidget) {
+    RC::Unreal::UObject *player = nullptr, *pawn = nullptr, *camera = nullptr;
+    reinterpret_cast<RC::Unreal::UObject*>(mapWidget)->ProcessEvent(g_world.getOwningPlayer, &player);
+    auto* pawnClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
+        nullptr, nullptr, STR("/Script/SkiResortSimulator.SkiResortCameraPawn"));
+    if (!player || !pawnClass ||
+        !read_at(reinterpret_cast<std::uintptr_t>(player) + g_look.pawn, pawn) || !pawn ||
+        !pawn->IsA(pawnClass) ||
+        !read_at(reinterpret_cast<std::uintptr_t>(pawn) + g_look.camera, camera) || !camera) return false;
+
+    // The game's grading comes from the volume that its weather sets up.
+    std::uintptr_t volume = 0;
+    if (auto* weather = RC::Unreal::UObjectGlobals::FindFirstOf(STR("ClayEnvironmentController"))) {
+        auto* held = weather->GetPropertyByNameInChain(STR("PostProcessVolume"));
+        RC::Unreal::UObject* actor = nullptr;
+        if (held && held->GetSize() == 8 &&
+            read_at(reinterpret_cast<std::uintptr_t>(weather) + held->GetOffset_Internal(), actor) && actor)
+            if (auto* settings = actor->GetPropertyByNameInChain(STR("Settings")))
+                volume = reinterpret_cast<std::uintptr_t>(actor) + settings->GetOffset_Internal();
+    }
+    const auto own = reinterpret_cast<std::uintptr_t>(camera) + g_look.settings;
+    std::ostringstream log;
+    log << "LOOK: camera held, volume=" << (volume != 0) << std::setprecision(3);
+    for (int i = 0; i < kLookFields; ++i) {
+        auto& field = g_look.fields[static_cast<std::size_t>(i)];
+        field.base = {};
+        field.base.v[0] = look_default(i);
+        if (!field.flag) continue;
+        field.wasSet = field.flag->GetPropertyValueInContainer(reinterpret_cast<void*>(own));
+        if (!safe_copy(field.original.data(), reinterpret_cast<const void*>(own + field.offset),
+                       look_bytes(i))) return false;
+        const bool inVolume = volume && field.flag->GetPropertyValueInContainer(reinterpret_cast<void*>(volume));
+        if (field.wasSet) field.base = read_look_value(own + field.offset, i);
+        else if (inVolume) field.base = read_look_value(volume + field.offset, i);
+        log << " | " << i << (field.wasSet ? " camera" : inVolume ? " volume" : " unset");
+        for (std::size_t k = 0; k < (look_is_colour(i) ? 4u : 1u); ++k) log << ' ' << field.base.v[k];
+    }
+    write_status(log.str());
+    g_look.held = ground_object(camera);
+    g_look.nightTicks = 0;
+    return true;
+}
+
+// Every frame while the map is open.
+void update_map_look(std::uintptr_t mapWidget, float deltaSeconds) {
+    if (!g_look.ready) return;
+    const bool wanted = g_mapLook > 0;
+    if (g_look.held.object && !ground_object_alive(g_look.held)) g_look.held = {};
+    if (!g_look.held.object) {
+        g_look.level = 0.f;
+        if (!wanted) return;
+        if (!hold_look_camera(mapWidget)) {
+            write_status("WARNING: The map look is unavailable: no camera.");
+            g_look.ready = false;
+            end_clear_sky();
+            return;
+        }
+    }
+    update_clear_sky(mapWidget);
+    const int style = wanted ? g_mapLook - 1 : g_look.style;
+    const float step = std::clamp(deltaSeconds, 0.f, 0.1f) / 0.6f;
+    const float level = std::clamp(g_look.level + (wanted ? step : -step), 0.f, 1.f);
+    g_look.idleTicks = 0;
+    const float before = g_look.night;
+    if (--g_look.nightTicks <= 0 || (g_sky.on && before > 0.f)) {
+        g_look.nightTicks = 30;
+        g_look.night = read_night(mapWidget);
+        if (g_look.night != before) write_status("LOOK: night=" + std::to_string(g_look.night));
+    }
+    if (level == g_look.level && style == g_look.style && g_look.night == before && level > 0.f) return;
+    g_look.level = level;
+    g_look.style = style;
+    if (!wanted && level <= 0.f) release_look();
+    else write_look();
+    for (const auto& bowl : g_ground.bowls)
+        if (bowl.material && ground_object_alive(bowl.actor)) tint_ground_bowl(bowl);
+}
+
+// Every frame. Fades the look out once the map has stopped updating.
+void look_engine_tick(float deltaSeconds) {
+    if (g_look.idleTicks < 1000) ++g_look.idleTicks;
+    if (g_look.idleTicks < 4) return;
+    end_clear_sky();
+    if (!g_look.held.object) return;
+    g_look.level -= std::clamp(deltaSeconds, 0.001f, 0.1f) / 0.5f;
+    if (g_look.level <= 0.f || !ground_object_alive(g_look.held)) release_look();
+    else write_look();
+}
+
+void resolve_look() {
+    using RC::Unreal::UObjectGlobals::StaticFindObject;
+    auto* settings = StaticFindObject<RC::Unreal::UStruct*>(
+        nullptr, nullptr, STR("/Script/Engine.PostProcessSettings"));
+    const auto offset = [](const wchar_t* owner, const wchar_t* name, std::size_t size, std::size_t& out) {
+        auto* type = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, owner);
+        auto* property = type ? type->GetPropertyByNameInChain(name) : nullptr;
+        if (!property || static_cast<std::size_t>(property->GetSize()) != size) return false;
+        out = static_cast<std::size_t>(property->GetOffset_Internal());
+        return true;
+    };
+    int found = 0;
+    if (settings) {
+        for (int i = 0; i < kLookFields; ++i) {
+            auto& field = g_look.fields[static_cast<std::size_t>(i)];
+            auto* value = settings->GetPropertyByNameInChain(kLookNames[i]);
+            auto* flag = RC::Unreal::CastField<RC::Unreal::FBoolProperty>(
+                settings->GetPropertyByNameInChain((std::wstring(L"bOverride_") + kLookNames[i]).c_str()));
+            if (!value || !flag || static_cast<std::size_t>(value->GetSize()) != look_bytes(i)) {
+                write_status("LOOK: setting " + std::to_string(i) + " not found");
+                continue;
+            }
+            field.offset = static_cast<std::size_t>(value->GetOffset_Internal());
+            field.flag = flag;
+            ++found;
+        }
+    }
+    g_look.ready = g_look.fields[kLookGain].flag && g_world.getOwningPlayer && g_world.projectionReady &&
+        offset(L"/Script/Engine.CameraComponent", L"PostProcessSettings",
+               static_cast<std::size_t>(settings->GetStructureSize()), g_look.settings) &&
+        offset(L"/Script/Engine.Controller", L"Pawn", 8, g_look.pawn) &&
+        offset(L"/Script/SkiResortSimulator.SkiResortCameraPawn", L"FollowCamera", 8, g_look.camera);
+    g_look.timeClass = StaticFindObject<RC::Unreal::UClass*>(
+        nullptr, nullptr, STR("/Script/SkiResortSimulator.TimeSubsystem"));
+    auto* getNight = StaticFindObject<RC::Unreal::UFunction*>(
+        nullptr, nullptr, STR("/Script/SkiResortSimulator.TimeSubsystem:GetAmbientNightWeight"));
+    if (getNight && parameter_bytes(getNight) == sizeof(float) && g_world.getSubsystem &&
+        parameter_bytes(g_world.getSubsystem) == sizeof(WorldSubsystemParams) && g_world.subsystemLibrary)
+        g_look.getNight = getNight;
+    else
+        write_status("WARNING: The map look cannot tell night from day.");
+    if (g_look.ready)
+        RC::Unreal::Hook::RegisterEngineTickPostCallback(
+            [](auto&, RC::Unreal::UEngine*, float deltaSeconds, bool) { look_engine_tick(deltaSeconds); },
+            {false, true, STR("ResortMapViewTweaks"), STR("MapLook")});
+    write_status(std::string("Map look: ") + (g_look.ready ? "ready" : "unavailable") +
+                 ", settings=" + std::to_string(found) + "/" + std::to_string(int{kLookFields}));
 }
 
 } // namespace
@@ -7546,6 +8067,8 @@ public:
         write_status("Trail names along the line are available.");
         resolve_world_functions();
         resolve_ground_functions();
+        resolve_look();
+        install_sky_hooks();
         g_groundShading = g_ground.ready; // otherwise keep the painted shading
         install_shading_hook();
         install_legend_hook();
@@ -7789,6 +8312,51 @@ public:
         const auto state = [](bool ok) { return ok ? "ready" : "failed"; };
         write_status(std::string("Map views: all four sides=") + state(views) +
                      ", keys go round=" + state(keys && backKeys));
+    }
+
+    // The clear sky of the Painted look. Optional: without it, the map shows the
+    // real time and weather.
+    void install_sky_hooks() {
+        std::uintptr_t sky = 0, picture = 0;
+        const auto uses = [](std::uintptr_t function, std::initializer_list<std::uint8_t> bytes) {
+            std::array<std::uint8_t, 0x1800> code{}; // and the functions that follow it
+            return read_at(function, code) &&
+                   std::search(code.begin(), code.end(), bytes.begin(), bytes.end()) != code.end();
+        };
+        const bool found = resolve_clear_sky() &&
+            resolve_unique_signature("sky_tick",
+                "40 53 48 81 EC 90 00 00 00 48 8B D9 E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? "
+                "48 8B C8 E8 ?? ?? ?? ?? 84 C0 75 10 48 8B CB 48 81 C4 90 00 00 00 5B E9 ?? ?? ?? ?? "
+                "48 8B 8B 60 05 00 00 48 85 C9 0F 84",
+                g_codeSpans, g_moduleBase, sky) &&
+            resolve_unique_signature("weather_picture",
+                "40 55 57 48 81 EC 98 00 00 00 48 8B F9 E8 ?? ?? ?? ?? 48 8B E8 48 85 C0 0F 84 ?? ?? ?? ?? "
+                "8B 40 0C 48 89 B4 24 90 00 00 00 33 F6 3B 05 ?? ?? ?? ?? 7D 1F",
+                g_codeSpans, g_moduleBase, picture);
+        // Where the weather keeps its strength, rain, gust, kind and "at once", and
+        // the controller its moods.
+        const bool checked = found && g_sky.time == 0x560 &&
+            uses(sky, {0xF3, 0x0F, 0x10, 0x80, 0xD8, 0x00, 0x00, 0x00}) &&
+            uses(sky, {0xF3, 0x0F, 0x10, 0x88, 0xDC, 0x00, 0x00, 0x00}) &&
+            uses(sky, {0xF3, 0x0F, 0x10, 0xB0, 0xE4, 0x00, 0x00, 0x00}) &&
+            uses(sky, {0x4C, 0x8B, 0x8B, 0x00, 0x03, 0x00, 0x00, 0x44, 0x8B, 0xF0, 0x4D, 0x85, 0xC9}) &&
+            uses(sky, {0x44, 0x89, 0xB3, 0xBC, 0x04, 0x00, 0x00, 0x89, 0x93, 0xC0, 0x04, 0x00, 0x00}) &&
+            uses(picture, {0x48, 0x8B, 0x87, 0x90, 0x00, 0x00, 0x00, 0x44, 0x0F, 0xB6, 0x38}) &&
+            uses(picture, {0xF3, 0x0F, 0x10, 0xB7, 0xD8, 0x00, 0x00, 0x00}) &&
+            uses(picture, {0x80, 0xBF, 0xE8, 0x00, 0x00, 0x00, 0x00});
+        const auto hook = [this](std::uintptr_t address, void* detour, void** original) {
+            auto* target = reinterpret_cast<void*>(address);
+            if (MH_CreateHook(target, detour, original) != MH_OK) return false;
+            m_viewHooks.push_back(target);
+            return MH_EnableHook(target) == MH_OK;
+        };
+        g_sky.ready = checked &&
+            hook(sky, reinterpret_cast<void*>(&hooked_sky_tick),
+                 reinterpret_cast<void**>(&g_originalSkyTick)) &&
+            hook(picture, reinterpret_cast<void*>(&hooked_weather_picture),
+                 reinterpret_cast<void**>(&g_originalWeatherPicture));
+        write_status(g_sky.ready ? "Clear sky for the Painted look: ready"
+                                 : "WARNING: The Painted look keeps the real time and weather.");
     }
 
     // Closing times, facility symbols and run totals. Each is optional.
