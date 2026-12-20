@@ -1,6 +1,6 @@
 # Resort Map View Tweaks
 
-**Version 1.5.0 - Ski-E-O Resort Map View Tweaks mod**
+**Version 1.6.0 - Ski-E-O Resort Map View Tweaks mod**
 
 Resort Map View Tweaks (called Resort Map Bowl Tweaks before v1.4.0) changes how bowls and trail names are shown in the game's Resort Map view. It replaces bowls' outline-based map strokes with calculated downhill centrelines and provides options for line and name-label presentation, including drawing trail names along their trails. It does not modify the resort's world geometry, save data, or trail definitions.
 
@@ -16,6 +16,7 @@ Screenshot showing various configurations: `Dashed | Inverted`, `Hidden | Defaul
 - Identify bowl-label widgets using native map geometry indexes and live widget associations, without relying on displayed names. Exact bowl-name matching is available as an alternate mode.
 - Leave the choice of which labels to show to the game's Resort Map renderer. A bowl without a displayed game label will not gain a new label.
 - Draw all trail names along their trails, as on a printed piste map, or leave them in the game's positions.
+- Show lift closing times, symbols for the facilities at each hub, and the number and length of runs at each difficulty.
 - Controls for style appearance under Settings -> Interface, available from the title screen and during a loaded game.
 
 ## Installation
@@ -58,10 +59,14 @@ Open Settings -> Interface and look immediately below Trail Rating Style for the
 | Bowl name label style | Default, Inverted, Box | Default |
 | Trail name position | Default, Along trail | Along trail |
 | Trail name colour | Default, Match trail | Match trail |
-| Lift name position | Default, Along lift | Along lift |
 | Trail markers | Default, Arrows, None | Arrows |
-| Ungroomed trails | Default, Dotted | Default |
 | Night skiing trails | Default, Glow | Glow |
+| Ungroomed trails | Default, Dotted | Default |
+| Lift name position | Default, Along lift | Along lift |
+| Last lift time | Default, Shown | Shown |
+| Hub facility symbols | Default, Shown | Shown |
+| Hub/lift names | Default, Always shown | Default |
+| Lines behind hills | Default, Hidden | Hidden |
 
 The dash controls are disabled unless the bowl style is Dashed, and the bowl area colour unless it is Soft shaded or Hatched. The mod's controls behave like the game's own settings: changing one enables Apply, and pressing Apply saves all of the options to the INI, dims the Apply button and shows the game's applied confirmation. Pressing Back with unapplied changes shows the game's "unapplied settings" prompt; Apply & Exit saves the mod's options too, and Discard reverts them. To see new map styling, open or rebuild Resort Map after applying.
 
@@ -79,10 +84,16 @@ The other piste-map options are:
 - **Bowl style: Hatched** is like Soft shaded, but fills the bowls with diagonal stripes in the same choice of colours.
 - Both lie on the snow, so trees, lifts and buildings show in front of them. The stripes stay straight from wherever you look, so they shift a little over the ground while the camera moves.
 - **Trail name colour: Match trail** prints every trail name in its trail's difficulty colour.
-- **Lift name position: Along lift** turns each lift's name plate onto the lift's line.
 - **Trail markers: Arrows** replaces the difficulty symbols along trails with double chevrons pointing downhill. None leaves them out.
-- **Ungroomed trails: Dotted** draws trails that are not set to be groomed as dots. Bowls keep their own style.
 - **Night skiing trails: Glow** puts a warm glow under trails that are open for night skiing.
+- **Ungroomed trails: Dotted** draws trails that are not set to be groomed as dots. Bowls keep their own style.
+- **Lift name position: Along lift** turns each lift's name plate onto the lift's line.
+- **Last lift time: Shown** adds each lift's closing time after its name, in the clock format chosen in the game's settings. Lifts that run day and night have none. Like the game's lift symbols, the times are left out when you zoom far out.
+- **Hub facility symbols: Shown** adds symbols after each hub's altitude for the buildings there: tickets, ski rental, ski school, ski patrol, food, après-ski, lodging and shops. A building counts even while it is closed. Like the game's lift symbols, they are left out when you zoom far out.
+- **Hub/lift names: Always shown** shows hub and lift names from both sides of the resort. Default leaves the choice to the game, which only names those it lists for the current side, even if others are in plain view.
+- **Lines behind hills: Hidden** leaves out the parts of trails and lifts that are behind a mountain, and hides the names of trails, lifts and hubs there, also with Hub/lift names: Always shown. Very short stretches stay faint, so that a small bump does not break a line. Default draws all of them faintly and keeps the names, as the game does.
+
+The legend always shows the number and total length of runs beside each difficulty, in the game's units. A bowl is measured down its middle, so the lengths are approximate. The total length at the top of the legend is replaced with the sum of these, because the game measures bowls differently. With imperial units the game shows skiable acres there instead, which are left alone.
 
 Closed trails always keep the game's dashes, without dots, arrows or glow.
 
@@ -127,10 +138,14 @@ Edit 'ResortMapViewTweaks.ini' and restart the game. An option that is missing, 
 | `trail_name_text` | `default`, `inverted`, `box` | `default` | Bowl name-label style. |
 | `trail_name_position` | `default`, `along trail` | `along trail` | Position of all trail names. |
 | `trail_name_colour` | `default`, `match trail` | `match trail` | Colour of all trail names. |
-| `lift_name_position` | `default`, `along lift` | `along lift` | Position of lift names. |
 | `trail_markers` | `default`, `arrows`, `none` | `arrows` | Markers along trails. |
-| `ungroomed_trails` | `default`, `dotted` | `default` | Line style of trails not set to be groomed. |
 | `night_skiing` | `default`, `glow` | `glow` | Highlight for trails open for night skiing. |
+| `ungroomed_trails` | `default`, `dotted` | `default` | Line style of trails not set to be groomed. |
+| `lift_name_position` | `default`, `along lift` | `along lift` | Position of lift names. |
+| `last_lift_times` | `default`, `shown` | `shown` | Closing time beside each lift's name. |
+| `hub_facilities` | `default`, `shown` | `shown` | Symbols beside hub altitudes for what is there. |
+| `hub_lift_names` | `default`, `always shown` | `default` | Which hub and lift names show. |
+| `covered_lines` | `default`, `hidden` | `hidden` | Parts of trails and lifts behind a mountain, and names there. |
 | `light_color` | `#RRGGBB` | `#EFE7D4` | Light label colour. |
 | `dark_color` | `#RRGGBB` | `#26262B` | Dark label colour. |
 | `id_label_style` | `true`, `false` | `true` | Native index/widget matching when true; exact name matching when false. |
