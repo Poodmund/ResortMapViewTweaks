@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: 0BSD
-// Ski-E-O ResortMapViewTweaks v1.6.0
+// Ski-E-O ResortMapViewTweaks v1.7.0
 // Customises bowl centreline strokes and name labels in the Resort Map view.
 
 #include <Windows.h>
@@ -40,6 +40,7 @@
 #include <set>
 #include <unordered_set>
 #include <unordered_map>
+#include <numeric>
 #include <optional>
 #include <functional>
 #include <utility>
@@ -742,7 +743,7 @@ last_lift_times = shown
 hub_facilities = shown
 
 ; Which hub and lift names show: default (the game's choice for each side of the
-; resort), always shown (from both sides).
+; resort), always shown (from all sides).
 hub_lift_names = default
 
 ; Parts of trails and lifts behind a mountain, and names there: default (lines are
@@ -975,7 +976,7 @@ void load_mod_settings() {
         if (!logPath.empty()) {
             std::lock_guard<std::mutex> guard(g_logMutex);
             std::ofstream reset(logPath, std::ios::trunc);
-            if (reset) reset << "ResortMapViewTweaks 1.6.0\n";
+            if (reset) reset << "ResortMapViewTweaks 1.7.0\n";
         }
         if (iniStatus == DefaultIniStatus::Created)
             write_status("Created default INI: " + path.string());
@@ -6146,11 +6147,337 @@ void resolve_ground_functions() {
 
 } // namespace
 
+// --- Four map views ------------------------------------------------------------
+// The game makes up to three views of a resort ("faces"), only from the sides its
+// runs look towards, and its keys stop at either end of the list. Here the sides
+// without a view get one as well, using the game's own functions to place the
+// camera and to measure what it sees, and the keys go round all four.
+struct MapFace {
+    float azimuth = 0.f; // degrees; 90 is titled North, 180 East, 270 South, 0 West
+    Vector3D position{};
+    double pitch = 0.0, yaw = 0.0, roll = 0.0;
+    float fieldOfView = 0.f;
+    ArrayHeader items{}, areas{}; // indices of the names that show
+};
+static_assert(sizeof(MapFace) == 96 && offsetof(MapFace, position) == 8 &&
+              offsetof(MapFace, pitch) == 0x20 && offsetof(MapFace, fieldOfView) == 0x38 &&
+              offsetof(MapFace, items) == 0x40 && offsetof(MapFace, areas) == 0x50);
+
+struct NativeView { const void* data; std::int32_t num; };      // TArrayView
+struct NativeFunctionRef { std::uintptr_t function, object; };  // TFunctionRef
+struct alignas(16) NativePose { double rotation[4]; double translation[4]; double scale[4]; };
+static_assert(sizeof(NativePose) == 96);
+
+using ComputeFacesFn = bool(__fastcall*)(std::uintptr_t content, std::uintptr_t params,
+                                         const NativeFunctionRef* height, ArrayHeader* faces);
+using SampleItemsFn = void(__fastcall*)(std::uintptr_t content, std::uintptr_t params,
+                                        NativeFunctionRef* height, ArrayHeader* samples,
+                                        ArrayHeader* lengths);
+using SeenLengthsFn = void(__fastcall*)(NativeView* samples, const Vector3D* camera,
+                                        std::int32_t itemCount, NativeFunctionRef* height,
+                                        ArrayHeader* seen);
+using FramePointsFn = void(__fastcall*)(std::uintptr_t content, NativeView* items,
+                                        NativeView* areas, std::uintptr_t params,
+                                        NativeFunctionRef* height, ArrayHeader* points);
+using FramePoseFn = NativePose*(__fastcall*)(NativePose* pose, NativeView* points, float azimuth,
+                                             std::uintptr_t params, NativeFunctionRef* height);
+using AppendFaceFn = std::uintptr_t(__fastcall*)(ArrayHeader* faces);
+using GrowArrayFn = std::int32_t(__fastcall*)(std::uint32_t sizeAndAlignment, ArrayHeader* array,
+                                              std::int32_t* max);
+using FreeMemoryFn = void(__fastcall*)(std::uintptr_t memory);
+using NextFaceFn = void(__fastcall*)(std::uintptr_t mapWidget, std::int32_t step);
+using TurnBackFn = bool(__fastcall*)(std::uintptr_t uiManager, std::int32_t step);
+using FindFromObjectFn = std::uintptr_t(__fastcall*)(std::uintptr_t object);
+
+struct MapViewFunctions {
+    SampleItemsFn sampleItems = nullptr;
+    SeenLengthsFn seenLengths = nullptr;
+    FramePointsFn framePoints = nullptr;
+    FramePoseFn framePose = nullptr;
+    AppendFaceFn appendFace = nullptr;
+    GrowArrayFn grow = nullptr;
+    FreeMemoryFn free = nullptr;
+    FindFromObjectFn worldOf = nullptr, mapViewOf = nullptr;
+} g_views;
+ComputeFacesFn g_originalComputeFaces = nullptr;
+NextFaceFn g_originalNextFace = nullptr;
+TurnBackFn g_originalTurnBack = nullptr;
+
+constexpr int kSides = 4;
+constexpr const char* kSideNames[kSides] = {"North", "East", "South", "West"};
+
+// The side the game names in the title of a view with this azimuth.
+int side_of(double azimuth) {
+    const double turned = std::fmod(std::fmod(azimuth - 90.0, 360.0) + 360.0, 360.0);
+    return static_cast<int>(std::floor(turned / 90.0 + 0.5)) % kSides;
+}
+
+// An array that the game allocates and that has to be given back.
+struct NativeArray : ArrayHeader {
+    NativeArray() : ArrayHeader{} {}
+    ~NativeArray() { if (data) g_views.free(data); }
+    NativeArray(const NativeArray&) = delete;
+    NativeArray& operator=(const NativeArray&) = delete;
+};
+
+void set_native_list(ArrayHeader& list, const std::vector<std::int32_t>& values) {
+    list.num = 0;
+    for (const auto value : values) {
+        if (list.num == list.max) g_views.grow(0x404, &list, &list.max); // 4 bytes, aligned to 4
+        reinterpret_cast<std::int32_t*>(list.data)[list.num++] = value;
+    }
+}
+
+bool add_missing_views(std::uintptr_t content, std::uintptr_t params,
+                       const NativeFunctionRef* height, ArrayHeader* faces) {
+    constexpr float kEnough = 0.4f; // the game's own share of a line that has to be in view
+    ArrayHeader items{}, areas{};
+    if (faces->num < 1 || faces->num > kSides || !faces->data || !read_at(content, items) ||
+        !read_at(content + 0x10, areas) || items.num < 0 || items.num > kMaxSourceRecords ||
+        areas.num < 0 || areas.num > 1024 || (items.num && !items.data) ||
+        (areas.num && !areas.data)) return false;
+    const auto itemCount = static_cast<std::size_t>(items.num);
+    const auto areaCount = static_cast<std::size_t>(areas.num);
+
+    struct View {
+        MapFace face;
+        int slot = -1; // where the game put it, or -1 for a new one
+        std::vector<std::int32_t> items, areas;
+        std::vector<float> seen;
+    };
+    std::array<View, kSides> views; // North, East, South, West
+    std::vector<int> spare;         // places in the game's list for new views
+    std::vector<MapFace> given(static_cast<std::size_t>(faces->num));
+    std::memcpy(given.data(), reinterpret_cast<const void*>(faces->data), given.size() * sizeof(MapFace));
+    const int firstSide = side_of(given.front().azimuth);
+    for (int slot = 0; slot < faces->num; ++slot) {
+        const auto& face = given[static_cast<std::size_t>(slot)];
+        const auto listedItems = read_face_list(face.items, items.num);
+        const auto listedAreas = read_face_list(face.areas, areas.num);
+        if (!std::isfinite(face.azimuth) || !listedItems || !listedAreas) return false;
+        auto& view = views[static_cast<std::size_t>(side_of(face.azimuth))];
+        if (view.slot < 0) {
+            view.slot = slot;
+            view.face = face;
+        } else {
+            spare.push_back(slot); // two views of one side: keep the first, with all names
+        }
+        for (const auto& [from, to] : {std::pair{&*listedItems, &view.items},
+                                       std::pair{&*listedAreas, &view.areas}})
+            for (const auto index : *from)
+                if (std::find(to->begin(), to->end(), index) == to->end()) to->push_back(index);
+    }
+
+    std::vector<std::int32_t> allItems(itemCount), allAreas(areaCount);
+    std::iota(allItems.begin(), allItems.end(), 0);
+    std::iota(allAreas.begin(), allAreas.end(), 0);
+
+    // The camera of a new view looks straight from its side and takes in the whole
+    // resort. The functions may change what they are given, so each gets a copy.
+    {
+        NativeArray points;
+        auto heightRef = *height;
+        NativeView itemView{allItems.data(), items.num}, areaView{allAreas.data(), areas.num};
+        g_views.framePoints(content, &itemView, &areaView, params, &heightRef, &points);
+        if (points.num < 1 || !points.data) return false;
+        for (int side = 0; side < kSides; ++side) {
+            auto& view = views[static_cast<std::size_t>(side)];
+            if (view.slot >= 0) continue;
+            view.face.azimuth = static_cast<float>((90 * (side + 1)) % 360);
+            NativePose pose{};
+            NativeView pointView{reinterpret_cast<const void*>(points.data), points.num};
+            heightRef = *height;
+            g_views.framePose(&pose, &pointView, view.face.azimuth, params, &heightRef);
+            const double x = pose.rotation[0], y = pose.rotation[1],
+                         z = pose.rotation[2], w = pose.rotation[3];
+            const double ahead[] = {1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)};
+            constexpr double kDegrees = 180.0 / 3.14159265358979323846;
+            view.face.position = {pose.translation[0], pose.translation[1], pose.translation[2]};
+            view.face.pitch = std::atan2(ahead[2], std::hypot(ahead[0], ahead[1])) * kDegrees;
+            view.face.yaw = std::atan2(ahead[1], ahead[0]) * kDegrees;
+            if (!read_at(params, view.face.fieldOfView)) return false;
+            for (const double value : {view.face.position.x, view.face.position.y,
+                                       view.face.position.z, view.face.pitch, view.face.yaw})
+                if (!std::isfinite(value)) return false;
+            if (std::abs(x * x + y * y + z * z + w * w - 1.0) > 0.01) return false;
+        }
+    }
+
+    // How much of each trail and lift every view sees.
+    if (itemCount) {
+        NativeArray samples, lengths;
+        auto heightRef = *height;
+        g_views.sampleItems(content, params, &heightRef, &samples, &lengths);
+        if (lengths.num != items.num || !lengths.data || samples.num < 0) return false;
+        const auto* length = reinterpret_cast<const float*>(lengths.data);
+        for (auto& view : views) {
+            NativeArray seen;
+            NativeView sampleView{reinterpret_cast<const void*>(samples.data), samples.num};
+            heightRef = *height;
+            g_views.seenLengths(&sampleView, &view.face.position, items.num, &heightRef, &seen);
+            if (seen.num != items.num || !seen.data) return false;
+            const auto* values = reinterpret_cast<const float*>(seen.data);
+            view.seen.assign(values, values + seen.num);
+        }
+        const auto enough = [&](const View& view, std::int32_t i) {
+            const auto at = static_cast<std::size_t>(i);
+            return length[at] > 0.f && view.seen[at] >= kEnough * length[at];
+        };
+        for (auto& view : views)
+            if (view.slot < 0)
+                std::copy_if(allItems.begin(), allItems.end(), std::back_inserter(view.items),
+                             [&](std::int32_t i) { return enough(view, i); });
+        // The game had to name everything on one of its own views, even what hardly
+        // shows there. If a new view shows it, that is where its name belongs.
+        for (auto& view : views)
+            if (view.slot >= 0)
+                std::erase_if(view.items, [&](std::int32_t i) {
+                    return !enough(view, i) && std::any_of(views.begin(), views.end(),
+                        [&](const View& other) { return other.slot < 0 && enough(other, i); });
+                });
+    }
+
+    // As in the game, a hub is named where one of its lifts is. One without lifts
+    // is named on every new view.
+    struct Id {
+        std::uint64_t low, high;
+        bool operator==(const Id& other) const { return low == other.low && high == other.high; }
+    };
+    std::vector<std::optional<Id>> lifts(itemCount);
+    for (std::size_t i = 0; i < itemCount; ++i) {
+        const auto record = items.data + i * kSourceRecordBytes;
+        std::uint8_t shape = 0xFF;
+        Id id{};
+        if (read_at(record, shape) && shape == 1 && read_at(record + 8, id)) lifts[i] = id;
+    }
+    for (std::int32_t area = 0; area < areas.num; ++area) {
+        ArrayHeader ids{};
+        if (!read_at(areas.data + static_cast<std::uintptr_t>(area) * kAreaRecordBytes + 0x48, ids) ||
+            ids.num < 0 || ids.num > 256 || (ids.num && !ids.data)) return false;
+        std::vector<Id> own(static_cast<std::size_t>(ids.num));
+        if (ids.num && !safe_copy(own.data(), reinterpret_cast<const void*>(ids.data),
+                                  own.size() * sizeof(Id))) return false;
+        const auto has_lift = [&](std::int32_t i) {
+            const auto& lift = lifts[static_cast<std::size_t>(i)];
+            return lift && std::find(own.begin(), own.end(), *lift) != own.end();
+        };
+        const bool anyLift = std::any_of(allItems.begin(), allItems.end(), has_lift);
+        for (auto& view : views)
+            if (view.slot < 0 && (!anyLift || std::any_of(view.items.begin(), view.items.end(), has_lift)))
+                view.areas.push_back(area);
+    }
+
+    // Everything is known: change the game's list. Each place in it is used once.
+    while (faces->num < kSides) {
+        const int slot = faces->num;
+        g_views.appendFace(faces);
+        if (faces->num != slot + 1 || !faces->data) return false;
+        spare.push_back(slot);
+    }
+    given.resize(kSides);
+    std::memcpy(given.data(), reinterpret_cast<const void*>(faces->data), given.size() * sizeof(MapFace));
+    std::array<MapFace, kSides> result;
+    std::string report;
+    for (int i = 0; i < kSides; ++i) {
+        // The map opens on the first view, so that stays the one the game chose.
+        const auto side = static_cast<std::size_t>((firstSide + i) % kSides);
+        auto& view = views[side];
+        const bool isNew = view.slot < 0;
+        if (isNew) {
+            view.slot = spare.back();
+            spare.pop_back();
+        }
+        const auto& memory = given[static_cast<std::size_t>(view.slot)];
+        view.face.items = memory.items;
+        view.face.areas = memory.areas;
+        set_native_list(view.face.items, view.items);
+        set_native_list(view.face.areas, view.areas);
+        result[static_cast<std::size_t>(i)] = view.face;
+        std::ostringstream text;
+        text << std::fixed << std::setprecision(0) << " " << kSideNames[side]
+             << (isNew ? "(new" : "(game") << " azimuth=" << view.face.azimuth
+             << " yaw=" << view.face.yaw << " pitch=" << view.face.pitch
+             << " height=" << view.face.position.z / 100.0 << "m lines=" << view.items.size()
+             << " hubs=" << view.areas.size() << ")";
+        report += text.str();
+    }
+    std::memcpy(reinterpret_cast<void*>(faces->data), result.data(), sizeof(result));
+    write_status("VIEWS of " + std::to_string(items.num) + " lines and " +
+                 std::to_string(areas.num) + " hubs:" + report);
+    return true;
+}
+
+int try_add_missing_views(std::uintptr_t content, std::uintptr_t params,
+                          const NativeFunctionRef* height, ArrayHeader* faces) noexcept {
+    __try {
+        return add_missing_views(content, params, height, faces) ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+bool __fastcall hooked_compute_faces(std::uintptr_t content, std::uintptr_t params,
+                                     const NativeFunctionRef* height, ArrayHeader* faces) {
+    const bool ok = g_originalComputeFaces(content, params, height, faces);
+    if (!ok || !content || !params || !height || !faces) return ok;
+    const int added = try_add_missing_views(content, params, height, faces);
+    if (added != 1)
+        write_status(added ? "WARNING: Adding map views raised an exception; the game's own are kept."
+                           : "WARNING: Map views were not added; the game's own are kept.");
+    return ok;
+}
+
+// The step that goes round a list of views instead of past its end.
+std::int32_t step_round(std::int32_t current, std::int32_t count, std::int32_t step) {
+    if (count < 2 || count > 64 || current < 0 || current >= count) return step;
+    return ((current + step) % count + count) % count - current;
+}
+
+// The map's own keys and controller buttons. Held keys do not repeat here.
+void __fastcall hooked_next_face(std::uintptr_t mapWidget, std::int32_t step) {
+    std::int32_t current = -1, count = 0;
+    if (read_at(mapWidget + 0x5E0, current) && read_at(mapWidget + 0x5DC, count))
+        step = step_round(current, count, step);
+    g_originalNextFace(mapWidget, step);
+}
+
+// The same keys after leaving the map for the resort: the game calls this in every
+// frame that the key is down, so only the first one counts.
+bool __fastcall hooked_turn_back(std::uintptr_t uiManager, std::int32_t step) {
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point lastCall;
+    static bool turned = false;
+    const auto now = Clock::now();
+    const bool held = now - lastCall < std::chrono::milliseconds(60);
+    lastCall = now;
+    if (held && turned) return true;
+    std::uintptr_t world = 0, mapView = 0;
+    std::int32_t current = -1, count = 0;
+    if (read_at(uiManager + 0xB0, world)) { // found the way the game does
+        if (!world) world = g_views.worldOf(uiManager);
+        if (world) mapView = g_views.mapViewOf(world);
+        if (read_at(mapView + 0xB0, current) && read_at(mapView + 0xA8, count))
+            step = step_round(current, count, step);
+    }
+    turned = g_originalTurnBack(uiManager, step);
+    return turned;
+}
+
+// The function called at `address`, which has to be a direct call.
+std::uintptr_t called_function(std::uintptr_t address) {
+    std::array<std::uint8_t, 5> code{};
+    if (!read_at(address, code) || code[0] != 0xE8) return 0;
+    std::int32_t distance = 0;
+    std::memcpy(&distance, code.data() + 1, sizeof(distance));
+    const auto target = address + code.size() + static_cast<std::intptr_t>(distance);
+    return is_executable_address(reinterpret_cast<const void*>(target)) ? target : 0;
+}
+
 class ResortMapViewTweaks final : public RC::CppUserModBase {
 public:
     ResortMapViewTweaks() : RC::CppUserModBase() {
         ModName = STR("ResortMapViewTweaks");
-        ModVersion = STR("1.6.0");
+        ModVersion = STR("1.7.0");
         ModDescription = STR("Configurable bowl centrelines, bowl labels and trail-name placement");
         ModAuthors = STR("Resort Map View Tweaks project");
         // Do not touch logs here: INI settings are loaded in on_unreal_init().
@@ -6379,6 +6706,7 @@ public:
         install_shading_hook();
         install_legend_hook();
         install_information_hooks();
+        install_view_hooks();
         // Optional: without it, difficulty symbols may show under a name.
         if (!resolve_unique_signature("map_symbol_painter",
                 "48 8B C4 48 89 58 10 48 89 78 18 55 48 8D A8 B8 FE FF FF 48 81 EC 40 02 00 00 "
@@ -6546,6 +6874,72 @@ public:
         write_status(std::string("Legend hook ") + (m_legendHooked ? "enabled." : "failed."));
     }
 
+    // All four map views, and keys that go round them. Optional.
+    void install_view_hooks() {
+        std::uintptr_t faces = 0, next = 0, back = 0;
+        if (!resolve_unique_signature("map_view_faces",
+                "48 89 5C 24 18 55 56 57 41 54 41 55 41 56 41 57 48 8D AC 24 30 FE FF FF "
+                "48 81 EC D0 02 00 00 44 0F 29 84 24 A0 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 "
+                "48 89 85 80 01 00 00 45 33 F6 48 89 55 E0 44 89 74 24 58 4D 8D 61 0C 49 8B D9 "
+                "48 8B F2 4C 8B E9 41 8B 51 08 49 8B F8",
+                g_codeSpans, g_moduleBase, faces) ||
+            !resolve_unique_signature("map_next_face",
+                "41 56 48 83 EC 30 44 8B B1 E0 05 00 00 44 03 F2 0F 88 ?? ?? ?? ?? "
+                "44 3B B1 DC 05 00 00 0F 8D ?? ?? ?? ?? 48 89 5C 24 40 48 8D 99 60 04 00 00",
+                g_codeSpans, g_moduleBase, next) ||
+            !resolve_unique_signature("map_turn_back",
+                "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 83 B9 B0 00 00 00 00 8B FA "
+                "48 8B F1 75 71 E8 ?? ?? ?? ?? 48 85 C0 75 67 33 DB 32 C9 48 85 DB 0F 84 99 00 00 00 "
+                "03 BB B0 00 00 00 84 C9 0F 84 8B 00 00 00 85 FF 0F 88 83 00 00 00 "
+                "3B BB A8 00 00 00 7D 7B",
+                g_codeSpans, g_moduleBase, back)) {
+            write_status("WARNING: The map keeps the game's own views.");
+            return;
+        }
+        // The functions it uses, from its calls. The sizes it passes (a view is 96
+        // bytes, a list entry 4) and a second call to the same function confirm them.
+        const auto bestView = called_function(faces + 0x26F);
+        std::array<std::uint8_t, 5> viewSize{}, entrySize{};
+        g_views.grow = reinterpret_cast<GrowArrayFn>(called_function(faces + 0xD5));
+        g_views.free = reinterpret_cast<FreeMemoryFn>(called_function(faces + 0x188));
+        g_views.appendFace = reinterpret_cast<AppendFaceFn>(called_function(faces + 0x277));
+        g_views.sampleItems = reinterpret_cast<SampleItemsFn>(called_function(faces + 0x378));
+        g_views.framePoints = reinterpret_cast<FramePointsFn>(called_function(faces + 0x554));
+        g_views.framePose = reinterpret_cast<FramePoseFn>(called_function(faces + 0xA21));
+        g_views.seenLengths = bestView ? reinterpret_cast<SeenLengthsFn>(
+                                             called_function(bestView + 0x21A)) : nullptr;
+        g_views.worldOf = reinterpret_cast<FindFromObjectFn>(called_function(back + 0x1E));
+        g_views.mapViewOf = reinterpret_cast<FindFromObjectFn>(called_function(back + 0xA6));
+        if (!bestView || called_function(faces + 0x61F) != bestView ||
+            called_function(bestView + 0x191) != reinterpret_cast<std::uintptr_t>(g_views.framePose) ||
+            !read_at(faces + 0x126, viewSize) ||
+            viewSize != std::array<std::uint8_t, 5>{0xB9, 0x60, 0x00, 0x00, 0x00} ||
+            !read_at(faces + 0xC6, entrySize) ||
+            entrySize != std::array<std::uint8_t, 5>{0xB9, 0x04, 0x04, 0x00, 0x00} ||
+            !g_views.grow || !g_views.free || !g_views.appendFace || !g_views.sampleItems ||
+            !g_views.framePoints || !g_views.framePose || !g_views.seenLengths ||
+            !g_views.worldOf || !g_views.mapViewOf) {
+            write_status("WARNING: Map view functions are not where expected; "
+                         "the map keeps the game's own views.");
+            return;
+        }
+        const auto hook = [this](std::uintptr_t address, void* detour, void** original) {
+            auto* target = reinterpret_cast<void*>(address);
+            if (MH_CreateHook(target, detour, original) != MH_OK) return false;
+            m_viewHooks.push_back(target);
+            return MH_EnableHook(target) == MH_OK;
+        };
+        const bool views = hook(faces, reinterpret_cast<void*>(&hooked_compute_faces),
+                                reinterpret_cast<void**>(&g_originalComputeFaces));
+        const bool keys = hook(next, reinterpret_cast<void*>(&hooked_next_face),
+                               reinterpret_cast<void**>(&g_originalNextFace));
+        const bool backKeys = hook(back, reinterpret_cast<void*>(&hooked_turn_back),
+                                   reinterpret_cast<void**>(&g_originalTurnBack));
+        const auto state = [](bool ok) { return ok ? "ready" : "failed"; };
+        write_status(std::string("Map views: all four sides=") + state(views) +
+                     ", keys go round=" + state(keys && backKeys));
+    }
+
     // Closing times, facility symbols and run totals. Each is optional.
     void install_information_hooks() {
         std::uintptr_t lift = 0, area = 0, hour = 0, distance = 0;
@@ -6611,6 +7005,10 @@ public:
     }
 
     ~ResortMapViewTweaks() override {
+        for (auto* target : m_viewHooks) {
+            MH_DisableHook(target);
+            MH_RemoveHook(target);
+        }
         if (m_areaLabelHooked) MH_DisableHook(g_makeAreaLabelAddress);
         if (m_areaLabelHookCreated) MH_RemoveHook(g_makeAreaLabelAddress);
         if (m_liftLabelHooked) MH_DisableHook(g_makeLiftLabelAddress);
@@ -6641,6 +7039,7 @@ public:
     }
 
 private:
+    std::vector<void*> m_viewHooks;
     bool m_areaLabelHookCreated = false;
     bool m_areaLabelHooked = false;
     bool m_liftLabelHookCreated = false;
