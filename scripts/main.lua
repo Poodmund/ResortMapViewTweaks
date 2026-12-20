@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: 0BSD
--- ResortMapViewTweaks v1.5.0: in-game Interface settings.
+-- ResortMapViewTweaks v1.6.0: in-game Interface settings.
 -- The visual options are committed only through the game's Apply action.
 -- The native component reloads the committed INI before rebuilding Resort Map.
 
@@ -24,10 +24,14 @@ local definitions = {
     { key="trail_name_text", label="Bowl name label style", values={"Default", "Inverted", "Box"}, default="Default" },
     { key="trail_name_position", label="Trail name position", values={"Default", "Along trail"}, default="Along trail" },
     { key="trail_name_colour", label="Trail name colour", values={"Default", "Match trail"}, default="Match trail" },
-    { key="lift_name_position", label="Lift name position", values={"Default", "Along lift"}, default="Along lift" },
     { key="trail_markers", label="Trail markers", values={"Default", "Arrows", "None"}, default="Arrows" },
-    { key="ungroomed_trails", label="Ungroomed trails", values={"Default", "Dotted"}, default="Default" },
     { key="night_skiing", label="Night skiing trails", values={"Default", "Glow"}, default="Glow" },
+    { key="ungroomed_trails", label="Ungroomed trails", values={"Default", "Dotted"}, default="Default" },
+    { key="lift_name_position", label="Lift name position", values={"Default", "Along lift"}, default="Along lift" },
+    { key="last_lift_times", label="Last lift time", values={"Default", "Shown"}, default="Shown" },
+    { key="hub_facilities", label="Hub facility symbols", values={"Default", "Shown"}, default="Shown" },
+    { key="hub_lift_names", label="Hub/lift names", values={"Default", "Always shown"}, default="Default" },
+    { key="covered_lines", label="Lines behind hills", values={"Default", "Hidden"}, default="Hidden" },
 }
 for n=3,30 do definitions[2].values[#definitions[2].values+1] = tostring(n) end
 for n=4,60 do definitions[3].values[#definitions[3].values+1] = tostring(n) end
@@ -1055,8 +1059,8 @@ local function start_monitor()
     report("MONITOR: backend="..backend.." interval_ms="..monitor_interval_ms)
 end
 -- UI is installed automatically. No development hotkeys are registered.
-print(PREFIX .. "v1.5.0 Settings UI loading\n")
-report("v1.5.0 loaded: Interface settings and Apply-only INI persistence")
+print(PREFIX .. "v1.6.0 Settings UI loading\n")
+report("v1.6.0 loaded: Interface settings and Apply-only INI persistence")
 install_hooks("startup")
 watch_panels()
 start_monitor()
