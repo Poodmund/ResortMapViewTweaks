@@ -17,17 +17,17 @@ local hooks = { apply=false, back=false, reset=false,
 local hook_attempts = 0
 
 local definitions = {
-    { key="lines", label="Bowl line style", values={"Dashed", "Solid", "Hidden", "Soft shaded", "Hatched"}, default="Hidden" },
+    { key="lines", label="Bowl style", values={"Dashed", "Solid", "Hidden", "Soft shaded", "Hatched"}, default="Hatched" },
     { key="dash_length", label="Dash length", values={}, default="7" },
     { key="gap_length", label="Dash spacing", values={}, default="15" },
+    { key="bowl_area_colour", label="Bowl area colour", values={"Lemon", "Sand", "Violet", "Pink", "Teal", "White", "Match difficulty"}, default="Lemon" },
     { key="trail_name_text", label="Bowl name label style", values={"Default", "Inverted", "Box"}, default="Default" },
     { key="trail_name_position", label="Trail name position", values={"Default", "Along trail"}, default="Along trail" },
-    { key="trail_name_colour", label="Trail name colour", values={"Default", "Match trail"}, default="Default" },
-    { key="lift_name_position", label="Lift name position", values={"Default", "Along lift"}, default="Default" },
-    { key="trail_markers", label="Trail markers", values={"Default", "Arrows", "None"}, default="Default" },
+    { key="trail_name_colour", label="Trail name colour", values={"Default", "Match trail"}, default="Match trail" },
+    { key="lift_name_position", label="Lift name position", values={"Default", "Along lift"}, default="Along lift" },
+    { key="trail_markers", label="Trail markers", values={"Default", "Arrows", "None"}, default="Arrows" },
     { key="ungroomed_trails", label="Ungroomed trails", values={"Default", "Dotted"}, default="Default" },
-    { key="night_skiing", label="Night skiing trails", values={"Default", "Glow"}, default="Default" },
-    { key="bowl_area_colour", label="Bowl area colour", values={"Sand", "Lemon", "Violet", "Pink", "Teal", "White", "Match difficulty"}, default="Sand" },
+    { key="night_skiing", label="Night skiing trails", values={"Default", "Glow"}, default="Glow" },
 }
 for n=3,30 do definitions[2].values[#definitions[2].values+1] = tostring(n) end
 for n=4,60 do definitions[3].values[#definitions[3].values+1] = tostring(n) end
@@ -577,7 +577,7 @@ local function new_row(tree, native_class, fallback_class, reference, def, init)
     end
     return part
 end
--- Some options only matter for certain bowl line styles; disable them otherwise.
+-- Some options only matter for certain bowl styles; disable them otherwise.
 local LINE_STYLE_OPTIONS={
     dash_length={Dashed=true},
     gap_length={Dashed=true},

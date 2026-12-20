@@ -188,7 +188,7 @@ struct EngineLayout {
     std::size_t brushOutlineWidth = 0;  // Brush.OutlineSettings.Width
 };
 EngineLayout g_layout{};
-std::atomic<StrokeStyle> g_strokeStyle{StrokeStyle::Hidden};
+std::atomic<StrokeStyle> g_strokeStyle{StrokeStyle::Hatched};
 std::atomic<bool> g_namesAlongTrail{true}; // trail_name_position
 std::atomic<double> g_dashLength{7.0};
 std::atomic<double> g_gapLength{15.0};
@@ -672,18 +672,18 @@ debug = false
 ; Match bowl labels to live map widgets using native geometry identifiers.
 id_label_style = true
 
-; Bowl lines: dashed, solid, hidden, soft shaded, hatched.
+; Bowl style: dashed, solid, hidden, soft shaded, hatched.
 ; soft shaded: no line; the bowl's area is tinted, with faded edges.
 ; hatched: like soft shaded, but with diagonal stripes.
-lines = hidden
+lines = hatched
 
 ; Used when lines = dashed (dash: 3-30, gap: 4-60).
 dash_length = 7
 gap_length = 15
 
-; Used when lines = soft shaded or hatched: sand, lemon, violet, pink, teal, white,
+; Used when lines = soft shaded or hatched: lemon, sand, violet, pink, teal, white,
 ; match difficulty.
-bowl_area_colour = sand
+bowl_area_colour = lemon
 
 ; Bowl label appearance: default, inverted, box.
 ; default: dark text with a light outline.
@@ -696,20 +696,20 @@ trail_name_text = default
 trail_name_position = along trail
 
 ; Colour of all trail names: default, match trail.
-trail_name_colour = default
+trail_name_colour = match trail
 
 ; Position of lift names: default, along lift.
-lift_name_position = default
+lift_name_position = along lift
 
 ; Markers along trails: default, arrows, none.
 ; arrows: double chevrons pointing downhill instead of difficulty symbols.
-trail_markers = default
+trail_markers = arrows
 
 ; Trails that are not set to be groomed: default, dotted.
 ungroomed_trails = default
 
 ; Trails open for night skiing: default, glow.
-night_skiing = default
+night_skiing = glow
 
 ; Label colours as sRGB hexadecimal values (#RRGGBB).
 light_color = #EFE7D4
@@ -822,28 +822,29 @@ std::optional<double> parse_length(const std::string& value, double low, double 
 }
 
 // Piste-map options. Each has a fixed list of INI values; the index of the
-// chosen value is stored in `target`. Index 0 is used when an older INI does not
-// have the key; for most options it is the game's own appearance.
+// chosen value is stored in `target`. `standard` is the index of the default,
+// which is also used when an older INI does not have the key.
 enum : int { kMarkersDefault, kMarkersArrows, kMarkersNone };
-std::atomic<int> g_nameColour{0};       // 1 = match trail
-std::atomic<int> g_liftNamePosition{0}; // 1 = along lift
-std::atomic<int> g_trailMarkers{kMarkersDefault};
+std::atomic<int> g_nameColour{1};       // 1 = match trail
+std::atomic<int> g_liftNamePosition{1}; // 1 = along lift
+std::atomic<int> g_trailMarkers{kMarkersArrows};
 std::atomic<int> g_ungroomedStyle{0};   // 1 = dotted
-std::atomic<int> g_nightStyle{0};       // 1 = glow
+std::atomic<int> g_nightStyle{1};       // 1 = glow
 std::atomic<int> g_areaColour{0};       // index into kAreaColours, or one past it: match difficulty
 struct ChoiceSetting {
     const char* key;
     std::array<const char*, 7> values; // unused entries are null
+    int standard;
     std::atomic<int>* target;
 };
 const ChoiceSetting kChoiceSettings[] = {
-    {"trail_name_colour", {"default", "match trail"}, &g_nameColour},
-    {"lift_name_position", {"default", "along lift"}, &g_liftNamePosition},
-    {"trail_markers", {"default", "arrows", "none"}, &g_trailMarkers},
-    {"ungroomed_trails", {"default", "dotted"}, &g_ungroomedStyle},
-    {"night_skiing", {"default", "glow"}, &g_nightStyle},
-    {"bowl_area_colour", {"sand", "lemon", "violet", "pink", "teal", "white",
-                          "match difficulty"}, &g_areaColour},
+    {"trail_name_colour", {"default", "match trail"}, 1, &g_nameColour},
+    {"lift_name_position", {"default", "along lift"}, 1, &g_liftNamePosition},
+    {"trail_markers", {"default", "arrows", "none"}, kMarkersArrows, &g_trailMarkers},
+    {"ungroomed_trails", {"default", "dotted"}, 0, &g_ungroomedStyle},
+    {"night_skiing", {"default", "glow"}, 1, &g_nightStyle},
+    {"bowl_area_colour", {"lemon", "sand", "violet", "pink", "teal", "white",
+                          "match difficulty"}, 0, &g_areaColour},
 };
 constexpr std::size_t kChoiceCount = std::size(kChoiceSettings);
 
@@ -863,8 +864,8 @@ std::string describe_choices() {
 
 // Colours of soft shaded and hatched bowls, as linear values.
 constexpr std::array<std::array<float, 4>, 6> kAreaColours{{
-    {0.723f, 0.429f, 0.133f, 1.f}, // sand #DCAF66
     {1.f, 0.815f, 0.045f, 1.f},    // lemon #FFE93C
+    {0.723f, 0.429f, 0.133f, 1.f}, // sand #DCAF66
     {0.301f, 0.082f, 0.723f, 1.f}, // violet #9552DC
     {0.871f, 0.054f, 0.371f, 1.f}, // pink #F042A4
     {0.005f, 0.456f, 0.376f, 1.f}, // teal #10B4A5
@@ -887,12 +888,12 @@ constexpr double kDashMin = 3.0, kDashMax = 30.0, kGapMin = 4.0, kGapMax = 60.0;
 // Load all settings at startup. The UI-controlled visual options are
 // subsequently reloaded before Resort Map rebuilds if the INI changes.
 void load_mod_settings() {
-    g_strokeStyle = StrokeStyle::Hidden;
+    g_strokeStyle = StrokeStyle::Hatched;
     g_dashLength = 7.0;
     g_gapLength = 15.0;
     g_textStyle = TextStyle::Default;
     g_namesAlongTrail = true;
-    for (const auto& setting : kChoiceSettings) *setting.target = 0;
+    for (const auto& setting : kChoiceSettings) *setting.target = setting.standard;
     g_lightColor = {0.863157f, 0.799103f, 0.658375f, 1.f};
     g_darkColor = {0.019382f, 0.019382f, 0.024158f, 1.f};
     g_lightHex = "#EFE7D4";
@@ -1039,7 +1040,8 @@ bool read_visual_settings(StrokeStyle& stroke, double& dash, double& gap,
         return false;
     for (std::size_t i = 0; i < kChoiceCount; ++i) {
         const auto* value = ini_value(entries, kChoiceSettings[i].key);
-        const auto choice = value ? parse_choice(kChoiceSettings[i], *value) : std::optional<int>(0);
+        const auto choice = value ? parse_choice(kChoiceSettings[i], *value)
+                                  : std::optional<int>(kChoiceSettings[i].standard);
         if (!choice) return false;
         choices[i] = *choice;
     }
