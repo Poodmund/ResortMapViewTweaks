@@ -768,7 +768,7 @@ easiest_way_down = shown
 
 ; Parts of trails and lifts behind a mountain, names there, and terrain parks
 ; mostly behind one: default (lines are faint, names stay), hidden (short parts of
-; lines stay faint).
+; lines stay faint; trails on slopes that face away from you fade).
 covered_lines = hidden
 
 ; How the landscape looks while the map is open: default (as in the game), bright
@@ -2185,6 +2185,15 @@ std::vector<StrokePath> read_stroke_paths(std::uintptr_t layer) {
     return result;
 }
 
+// How strongly to draw each line of a map layer, in steps down from full: trails on
+// slopes that face away from the camera fade. In the order of the layer's lines.
+struct LineFacing { std::int32_t index = -1; std::vector<std::uint8_t> steps; }; // one per point
+constexpr int kFacingSteps = 4;
+constexpr float kFacingFaintest = 0.35f;
+std::vector<LineFacing> g_lineFacing;
+std::uintptr_t g_lineFacingLayer = 0;
+void update_line_facing(std::uintptr_t mapWidget);
+
 // Bowl lines blanked by the hidden, soft shaded and hatched modes. Names along trails still
 // follow them.
 std::vector<StrokePath> g_hiddenBowlPaths;
@@ -2199,6 +2208,7 @@ std::uintptr_t __fastcall hooked_install_map_strokes(std::uintptr_t mapWidget,
     if (!mapWidget) return result;
     g_strokesInstalled = true;
     g_hiddenBowlPaths.clear();
+    update_line_facing(mapWidget);
 
     // The installer runs after label creation and transfers its native-owned
     // 72-byte stroke records to StrokeLayer (stroke array at +0x328).
@@ -3960,6 +3970,9 @@ public:
             !m_original.data || m_original.num < 1 || m_original.num > 16384 ||
             m_original.max < m_original.num) return;
         bool changed = false;
+        const bool faces = g_coveredLines == 1 && layer == g_lineFacingLayer &&
+                           g_lineFacing.size() == static_cast<std::size_t>(m_original.num);
+        const auto lit = faces ? highlighted_trails(layer) : std::nullopt;
         for (std::int32_t i = 0; i < m_original.num; ++i) {
             const auto address = m_original.data + static_cast<std::uintptr_t>(i) * sizeof(Record);
             Record record{};
@@ -3970,6 +3983,14 @@ public:
                 const auto part = g_wayDown.parts.find(path.index);
                 if (part != g_wayDown.parts.end() && add_way_down(record, path, part->second)) {
                     changed = true;
+                    continue;
+                }
+            }
+            if (readable && faces && !(lit && lit->count(path.index))) {
+                const auto& facing = g_lineFacing[static_cast<std::size_t>(i)];
+                if (facing.index == path.index && facing.steps.size() == path.points.size()) {
+                    changed = true;
+                    add_facing(record, path, facing.steps);
                     continue;
                 }
             }
@@ -4059,6 +4080,28 @@ private:
         }
         m_strength = 1.f;
         return true;
+    }
+
+    // Each stretch of the same step is a line of its own.
+    void add_facing(const Record& record, const StrokePath& path, const std::vector<std::uint8_t>& steps) {
+        const std::size_t last = path.points.size() - 1;
+        for (std::size_t from = 0; from < last;) {
+            std::size_t to = from + 1;
+            while (to < last && steps[to] == steps[from]) ++to;
+            StrokePath piece = path;
+            piece.points.assign(path.points.begin() + from, path.points.begin() + to + 1);
+            piece.visible.assign(path.visible.begin() + from, path.visible.begin() + to + 1);
+            Record own = record;
+            if (from > 0) own[0x34] = std::byte{0};
+            if (to < last) own[0x35] = std::byte{0};
+            m_strength = 1.f - (1.f - kFacingFaintest) * steps[from] / kFacingSteps;
+            if (std::any_of(piece.visible.begin(), piece.visible.end(), [](auto v) { return v == 0; }))
+                add_parts(own, piece);
+            else
+                add(own, piece.points, {piece.visible.begin(), piece.visible.end()}, {}, true, true);
+            from = to;
+        }
+        m_strength = 1.f;
     }
 
     void add_parts(const Record& record, const StrokePath& path) {
@@ -4351,6 +4394,7 @@ struct InformationApi {
 using Guid = std::array<std::uint64_t, 2>;
 std::map<Guid, float> g_liftClosing;             // by the lift's ID
 std::map<Guid, std::uint32_t> g_areaCapabilities; // by the area's ID
+std::vector<Vector3D> g_buildingPlaces;          // of all buildings with a purpose
 bool g_facilitiesKnown = false;                  // an area not in that list has no facilities
 std::vector<std::byte> g_symbolFont;             // from the current map's lift labels
 int g_liftTimesAdded = 0, g_areasSeen = 0, g_areasMarked = 0, g_signsRemoved = 0, g_peaksHidden = 0;
@@ -4377,6 +4421,7 @@ constexpr FacilitySymbol kFacilitySymbols[] = { // EBuildingCapability
 void refresh_resort_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
     g_liftClosing.clear();
     g_areaCapabilities.clear();
+    g_buildingPlaces.clear();
     g_symbolFont.clear();
     g_facilitiesKnown = false;
     g_liftTimesAdded = g_areasSeen = g_areasMarked = g_signsRemoved = g_peaksHidden = 0;
@@ -4427,6 +4472,9 @@ void refresh_resort_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext
                 !read_at(building + g_info.capabilities, capabilities) || !capabilities ||
                 !read_at(building + g_info.areaId, id)) return;
             ++buildings;
+            Vector3D place{};
+            reinterpret_cast<RC::Unreal::UObject*>(building)->ProcessEvent(g_info.getLocation, &place);
+            g_buildingPlaces.push_back(place);
             for (const auto& area : known) {
                 if (area.id != id) continue;
                 g_areaCapabilities[id] |= capabilities;
@@ -4435,8 +4483,6 @@ void refresh_resort_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext
             }
             // Not told its area: use the one it stands in, if any.
             constexpr double kMargin = 2000.0; // 20 m
-            Vector3D place{};
-            reinterpret_cast<RC::Unreal::UObject*>(building)->ProcessEvent(g_info.getLocation, &place);
             const Area* nearest = nullptr;
             double best = std::numeric_limits<double>::infinity();
             for (const auto& area : known) {
@@ -5766,6 +5812,7 @@ private:
 void hide_covered_labels(std::uintptr_t mapWidget);
 void hide_covered_places(std::uintptr_t mapWidget);
 void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
+void read_resort_ground(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 
 void update_area_sight(std::uintptr_t mapWidget);
 
@@ -5807,6 +5854,7 @@ double __fastcall hooked_full_map_rebuild(std::uintptr_t mapWidget,
     g_network = {};
     refresh_trail_facts(mapWidget, a2);
     refresh_resort_facts(mapWidget, a2);
+    read_resort_ground(mapWidget, a2);
     const double result = [&] {
         const LabelsInSight labels(mapWidget, a2);
         return g_originalFullMapRebuild(mapWidget, a2, a3);
@@ -6558,17 +6606,34 @@ struct CheckedLabel {
     std::uint64_t handle = 0;
     RC::Unreal::UObject* widget = nullptr;
     LabelKind kind = LabelKind::Area;
+    Vector3D low{}, high{}; // a hub's box
+    bool ticketOffice = false;
 };
+// Labels raised above their summit, and plain hub labels that make way for those.
+std::unordered_set<std::uint64_t> g_raisedSummits, g_yieldingHubs;
 std::vector<CheckedLabel> g_checkedLabels;
 std::uintptr_t g_checkedMapWidget = 0;
 
 bool hides_covered() { return g_coveredLines == 1; }
 std::unordered_map<std::uint64_t, float> g_terrainHeights; // corners of a coarse grid
 
+std::unordered_map<std::uint64_t, float> g_edgeHeights; // every 5 m, only where the terrain ends
+
+// The exact height for finding where the terrain ends; 0 past the end.
+double edge_height(RC::Unreal::UObject* context, double x, double y) {
+    constexpr double kCell = 500.0;
+    const auto column = static_cast<std::int32_t>(std::floor(x / kCell));
+    const auto row = static_cast<std::int32_t>(std::floor(y / kCell));
+    const auto key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(column)) << 32) |
+                     static_cast<std::uint32_t>(row);
+    if (g_edgeHeights.size() > 200000) g_edgeHeights.clear();
+    const auto [entry, added] = g_edgeHeights.try_emplace(key, 0.f);
+    if (added) entry->second = static_cast<float>(ground_height(context, column * kCell, row * kCell));
+    return entry->second;
+}
+
 // Terrain height from that grid; nothing where the game has no terrain.
-// With toEdge, a square with only some corners on the terrain still gives the
-// height of those, so the terrain seems to reach a little past its true edge.
-std::optional<double> coarse_height(RC::Unreal::UObject* context, double x, double y, bool toEdge = false) {
+std::optional<double> coarse_height(RC::Unreal::UObject* context, double x, double y) {
     constexpr double kCell = 4000.0; // 40 m
     const double column = std::floor(x / kCell), row = std::floor(y / kCell);
     const auto corner = [&](double c, double r) {
@@ -6580,11 +6645,7 @@ std::optional<double> coarse_height(RC::Unreal::UObject* context, double x, doub
     };
     const double a = corner(column, row), b = corner(column + 1, row);
     const double c = corner(column, row + 1), d = corner(column + 1, row + 1);
-    if (a == 0.0 || b == 0.0 || c == 0.0 || d == 0.0) {
-        const int known = (a != 0.0) + (b != 0.0) + (c != 0.0) + (d != 0.0);
-        if (!toEdge || known == 0) return std::nullopt;
-        return std::max({a, b, c, d}); // the highest, so the sky stays above the edge
-    }
+    if (a == 0.0 || b == 0.0 || c == 0.0 || d == 0.0) return std::nullopt;
     const double u = x / kCell - column, v = y / kCell - row;
     return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
 }
@@ -6625,6 +6686,47 @@ void update_area_sight(std::uintptr_t mapWidget) {
 constexpr double kRidgeMargin = 500.0; // 5 m, so that names do not flicker on a ridge
 // Areas count as seen from 20 m above the ground: their rooftops.
 Vector3D rooftops(const Vector3D& ground) { return {ground.x, ground.y, ground.z + 2000.0}; }
+
+bool has_ticket_office(std::uintptr_t area) {
+    Guid id{};
+    if (!read_at(area, id)) return false;
+    const auto found = g_areaCapabilities.find(id);
+    return found != g_areaCapabilities.end() && (found->second & kTicketOffice);
+}
+
+// The part of a hub that can be seen, from 0 to 1: of its area or of its buildings,
+// whichever is less. The area often takes in a lot of open slope around them.
+double hub_in_sight(RC::Unreal::UObject* context, const Vector3D& eye, const Vector3D& low,
+                    const Vector3D& high) {
+    constexpr int kSide = 5;
+    int seen = 0, known = 0;
+    for (int i = 0; i < kSide; ++i)
+        for (int j = 0; j < kSide; ++j) {
+            const double x = low.x + (high.x - low.x) * (i + 0.5) / kSide;
+            const double y = low.y + (high.y - low.y) * (j + 0.5) / kSide;
+            const auto ground = coarse_height(context, x, y);
+            if (!ground) continue;
+            ++known;
+            if (!behind_terrain(context, eye, {x, y, *ground + 400.0}, 0.0)) ++seen;
+        }
+    const double area = known ? static_cast<double>(seen) / known : 1.0;
+    seen = known = 0;
+    for (const auto& place : g_buildingPlaces) {
+        if (place.x < low.x || place.x > high.x || place.y < low.y || place.y > high.y) continue;
+        ++known;
+        if (!behind_terrain(context, eye, {place.x, place.y, place.z + 500.0}, 0.0)) ++seen;
+    }
+    return known ? std::min(area, static_cast<double>(seen) / known) : area;
+}
+
+// A hub with a ticket office is a place with buildings all over it: it needs
+// about half of it in sight. Others are small and count by their middle. `before`:
+// already hidden, so that a label does not flicker.
+bool hub_covered(RC::Unreal::UObject* context, const Vector3D& eye, const Vector3D& centre,
+                 const Vector3D& low, const Vector3D& high, bool ticketOffice, bool before) {
+    if (ticketOffice) return hub_in_sight(context, eye, low, high) < (before ? 0.60 : 0.50);
+    return behind_terrain(context, eye, rooftops(centre), before ? 0.0 : kRidgeMargin);
+}
 
 // Whether at least `enough` of nine places spread along a line can be seen.
 bool line_in_sight(RC::Unreal::UObject* context, const Vector3D& from,
@@ -6692,6 +6794,7 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
     constexpr std::size_t kFaceItemsOffset = 0x40, kFaceAreasOffset = 0x50, kAreaNameOffset = 0x78;
     static SightReport areaReport{"HUBS"}, liftReport{"LIFTS"};
     g_terrainHeights.clear(); // the terrain may have been reshaped
+    g_edgeHeights.clear();
     const bool everyFace = g_placeNames == 1, hideCovered = hides_covered();
     ArrayHeader faces{};
     std::int32_t face = -1;
@@ -6730,8 +6833,14 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
             if (!readable) break;
             Vector3D place{(low.x + high.x) / 2, (low.y + high.y) / 2, 0.0};
             place.z = ground_height(context, place.x, place.y);
+            const bool ticketOffice = has_ticket_office(record);
             const bool hidden = hideCovered &&
-                behind_terrain(context, camera->origin, rooftops(place), kRidgeMargin);
+                hub_covered(context, camera->origin, place, low, high, ticketOffice, false);
+            if (static std::atomic<unsigned int> reports{0}; ticketOffice && hideCovered && reports.fetch_add(1) < 400)
+                write_status("HUB " + std::to_string(i) + " in sight: " + std::to_string(static_cast<int>(
+                    100.0 * hub_in_sight(context, camera->origin, low, high))) + "% of " +
+                    std::to_string(static_cast<int>((high.x - low.x) / 100.0)) + "x" +
+                    std::to_string(static_cast<int>((high.y - low.y) / 100.0)) + "m" + (hidden ? ", hidden" : ""));
             if (!hidden) m_areas.indices.push_back(i);
             if (hidden) areaReport.note(areaReport.covered, record + kAreaNameOffset);
             else if (!before.count(i)) areaReport.note(areaReport.added, record + kAreaNameOffset);
@@ -6787,12 +6896,14 @@ void find_checked_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
     g_coveredLabels.clear();
     g_checkedMapWidget = mapWidget;
     std::vector<PlacedLabel> placed;
-    ArrayHeader items{};
+    ArrayHeader items{}, areas{};
     RC::Unreal::UObject* canvas = nullptr;
-    if (!hides_covered() || !g_along.ready || !g_ground.terrain || !g_ground.height || !mapWidget ||
+    if ((!hides_covered() && g_raisedSummits.empty()) || !g_along.ready || !g_ground.terrain || !g_ground.height || !mapWidget ||
         !sourceContext || !read_at(sourceContext + 0x70, items) || !read_placed_labels(mapWidget, placed) ||
         !read_at(mapWidget + kMapLabelCanvasOffset, canvas) || !canvas ||
         !canvas->IsA(g_panelWidgetClass)) return;
+    if (!read_at(sourceContext + kAreaRecordsOffset, areas) || areas.num < 0 || areas.num > 1024 ||
+        areas.max < areas.num) areas = {};
     const auto children = canvas_children(canvas);
     for (const auto& item : placed) {
         LabelKind kind = LabelKind::Area;
@@ -6806,8 +6917,15 @@ void find_checked_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
             continue;
         }
         const auto child = children.find(static_cast<std::uint32_t>(item.handle));
-        if (child != children.end())
-            g_checkedLabels.push_back({item.handle, child->second, kind});
+        if (child == children.end()) continue;
+        CheckedLabel label{item.handle, child->second, kind};
+        if (kind == LabelKind::Area && areas.data && item.index >= 0 && item.index < areas.num) {
+            const auto area = areas.data + static_cast<std::uintptr_t>(item.index) * kAreaRecordBytes;
+            label.ticketOffice = read_at(area + kAreaBoxOffset, label.low) &&
+                                 read_at(area + kAreaBoxOffset + sizeof(Vector3D), label.high) &&
+                                 has_ticket_office(area);
+        }
+        g_checkedLabels.push_back(label);
     }
 }
 
@@ -6846,35 +6964,226 @@ void hide_covered_labels(std::uintptr_t mapWidget) {
                 }
             }
     }
-    each_checked_label(mapWidget, [&](const PlacedLabel& item, const CheckedLabel& label,
-                                      const Vector3D& eye) {
+    std::vector<LabelBox> summits; // the raised labels in sight
+    const auto each_kind = [&](bool yielding, const auto& use) {
+        each_checked_label(mapWidget, [&](const PlacedLabel& item, const CheckedLabel& label,
+                                          const Vector3D& eye) {
+            if ((g_yieldingHubs.count(item.handle) != 0) == yielding) use(item, label, eye);
+        });
+    };
+    const auto check = [&](const PlacedLabel& item, const CheckedLabel& label, const Vector3D& eye) {
         bool covered = false;
-        if (label.kind == LabelKind::Area) {
+        if (!hides_covered()) {
+            // Only make room for the summits.
+        } else if (label.kind == LabelKind::Area) {
             const bool before = g_coveredLabels.count(item.handle) != 0;
-            covered = behind_terrain(context, eye, rooftops(item.anchor), before ? 0.0 : kRidgeMargin);
+            covered = hub_covered(context, eye, item.anchor, label.low, label.high, label.ticketOffice, before);
         } else if (const auto line = lengths.find(item.index); line != lengths.end()) {
             covered = line->second.first < line->second.second * kEnough;
         }
+        if (!covered && g_raisedSummits.count(item.handle)) summits.push_back(item.box);
+        if (!covered && g_yieldingHubs.count(item.handle))
+            covered = std::any_of(summits.begin(), summits.end(), [&](const LabelBox& box) {
+                return box.left < item.box.right && item.box.left < box.right &&
+                       box.top < item.box.bottom && item.box.top < box.bottom; });
         if (covered) {
             g_coveredLabels.insert(item.handle);
             set_widget_visibility(label.widget, kHidden);
         } else {
             g_coveredLabels.erase(item.handle);
         }
-    });
+    };
+    each_kind(false, check); // the summits first
+    each_kind(true, check);
 }
 
 // A name that was not put along its line stays at the game's place for it. Hide it
-// if that place is behind terrain.
+// if that place is behind terrain, or under the label of a summit.
 void hide_covered_places(std::uintptr_t mapWidget) {
+    std::vector<LabelBox> summits;
+    each_checked_label(mapWidget, [&](const PlacedLabel& item, const CheckedLabel&, const Vector3D&) {
+        if (g_raisedSummits.count(item.handle) && !g_coveredLabels.count(item.handle))
+            summits.push_back(item.box);
+    });
+    const auto under_summit = [&](const LabelBox& a) {
+        return std::any_of(summits.begin(), summits.end(), [&](const LabelBox& b) {
+            return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom; });
+    };
     auto* context = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
     each_checked_label(mapWidget, [&](const PlacedLabel& item, const CheckedLabel& label,
                                       const Vector3D& eye) {
         if (label.kind != LabelKind::Area && !g_nameGaps.count(item.index) &&
             !g_coveredLabels.count(item.handle) &&
-            behind_terrain(context, eye, item.anchor, kRidgeMargin))
+            (under_summit(item.box) ||
+             (hides_covered() && behind_terrain(context, eye, item.anchor, kRidgeMargin))))
             set_widget_visibility(label.widget, kHidden);
     });
+}
+
+// --- Slopes that face away ------------------------------------------------------
+// From high up you look over a ridge at the slope behind it. The trails there are
+// in sight, but so flattened that they run together and seem to belong to the near
+// side. Fade a trail where the ground falls away from the camera and is seen at a
+// narrow angle. Lifts keep their strength.
+struct GroundPoint { Vector3D place{}; double slopeX = 0.0, slopeY = 0.0; };
+struct TrailGround { int points = 0; Vector3D first{}, last{}; std::vector<GroundPoint> line; };
+std::unordered_map<std::int32_t, TrailGround> g_trailGround; // by source-record index
+std::vector<Vector3D> g_resortPoints; // spread over all trails and lifts
+std::atomic<unsigned int> g_facingLogs{0};
+
+// Before the map is built: the slope of the ground along every trail.
+void read_resort_ground(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
+    constexpr double kStep = 2500.0, kReach = 6000.0; // a point every 25 m, slopes over 120 m
+    g_resortPoints.clear();
+    ArrayHeader items{};
+    if (map_left_alone() || !g_ground.terrain || !g_ground.height || !mapWidget || !sourceContext ||
+        !read_at(sourceContext + 0x70, items) || !items.data || items.num < 1 ||
+        items.num > kMaxSourceRecords || items.max < items.num) return g_trailGround.clear();
+    auto* context = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
+    std::unordered_map<std::int32_t, TrailGround> result;
+    for (std::int32_t i = 0; i < items.num; ++i) {
+        const auto record = items.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes;
+        ArrayHeader points{};
+        std::uint8_t shape = 0xFF, ringed = 0;
+        if (!read_at(record, shape) || shape > 1 || !read_at(record + 24, points) ||
+            !read_at(record + 40, ringed) || !points.data || points.num < 2 || points.num > 16384 ||
+            points.max < points.num) continue;
+        std::vector<Vector3D> line(static_cast<std::size_t>(points.num));
+        if (!safe_copy(line.data(), reinterpret_cast<const void*>(points.data),
+                       line.size() * sizeof(Vector3D))) continue;
+        for (std::size_t k = 0; k < line.size(); k += 8) g_resortPoints.push_back(line[k]);
+        g_resortPoints.push_back(line.back());
+        if (shape != 0 || ringed || index_is_replaced_bowl(i)) continue;
+        TrailGround trail;
+        if (const auto known = g_trailGround.find(i); known != g_trailGround.end() &&
+            known->second.points == points.num &&
+            std::memcmp(&known->second.first, &line.front(), sizeof(Vector3D)) == 0 &&
+            std::memcmp(&known->second.last, &line.back(), sizeof(Vector3D)) == 0) {
+            result[i] = std::move(known->second);
+            continue;
+        }
+        trail.points = points.num;
+        trail.first = line.front();
+        trail.last = line.back();
+        for (std::size_t k = 0; k < line.size(); ++k) {
+            const auto& p = line[k];
+            if (!trail.line.empty() && k + 1 < line.size() &&
+                std::hypot(p.x - trail.line.back().place.x, p.y - trail.line.back().place.y) < kStep) continue;
+            const auto east = coarse_height(context, p.x + kReach, p.y), west = coarse_height(context, p.x - kReach, p.y);
+            const auto north = coarse_height(context, p.x, p.y + kReach), south = coarse_height(context, p.x, p.y - kReach);
+            GroundPoint point{p, 0.0, 0.0};
+            if (east && west) point.slopeX = (*east - *west) / (2 * kReach);
+            if (north && south) point.slopeY = (*north - *south) / (2 * kReach);
+            trail.line.push_back(point);
+        }
+        result[i] = std::move(trail);
+    }
+    g_trailGround = std::move(result);
+}
+
+// 0 for ground that faces the camera or is seen well, up to 1.
+double turned_away(const GroundPoint& ground, const Vector3D& eye) {
+    const auto smooth = [](double from, double to, double v) {
+        const double t = std::clamp((v - from) / (to - from), 0.0, 1.0);
+        return t * t * (3.0 - 2.0 * t);
+    };
+    const double dx = eye.x - ground.place.x, dy = eye.y - ground.place.y, dz = eye.z - ground.place.z;
+    const double level = std::hypot(dx, dy), distance = std::hypot(level, dz);
+    if (!(level > 1.0)) return 0.0;
+    // How steeply the ground rises towards the camera: that is, falls away from it.
+    const double away = (ground.slopeX * dx + ground.slopeY * dy) / level;
+    // The sine of the angle at which the ground is seen.
+    const double seen = (dz - ground.slopeX * dx - ground.slopeY * dy) /
+                        (distance * std::sqrt(1.0 + ground.slopeX * ground.slopeX + ground.slopeY * ground.slopeY));
+    return smooth(0.07, 0.25, away) * (1.0 - smooth(0.20, 0.50, seen));
+}
+
+// Runs whenever the game has projected its lines, so also while the camera moves.
+void update_line_facing(std::uintptr_t mapWidget) {
+    constexpr double kShortest = 60.0; // on screen: a shorter stretch joins the one beside it
+    g_lineFacing.clear();
+    g_lineFacingLayer = 0;
+    std::uintptr_t layer = 0;
+    ArrayHeader strokes{};
+    if (g_coveredLines != 1 || g_trailGround.empty() ||
+        !read_at(mapWidget + kMapStrokeLayerOffset, layer) || !layer ||
+        !read_at(layer + 0x328, strokes) || !strokes.data || strokes.num < 1 ||
+        strokes.num > 16384 || strokes.max < strokes.num) return;
+    const auto camera = map_camera(mapWidget);
+    if (!camera) return;
+    struct Seen { Vector2D at; double away; };
+    std::unordered_map<std::int32_t, std::vector<Seen>> trails;
+    int faded = 0;
+    std::string names;
+    g_lineFacing.resize(static_cast<std::size_t>(strokes.num));
+    for (std::int32_t i = 0; i < strokes.num; ++i) {
+        StrokePath path;
+        if (!read_stroke_path(strokes.data + static_cast<std::uintptr_t>(i) * 72, path)) continue;
+        const auto ground = g_trailGround.find(path.index);
+        if (ground == g_trailGround.end()) continue;
+        const auto [entry, added] = trails.try_emplace(path.index);
+        auto& seen = entry->second;
+        if (added) {
+            const auto& line = ground->second.line;
+            std::vector<double> away;
+            for (const auto& point : line) away.push_back(turned_away(point, camera->origin));
+            for (std::size_t k = 0; k < line.size(); ++k) {
+                if (!(camera->depth(line[k].place) > 1.0)) continue;
+                // The average of about 150 m, so that small bumps do not matter.
+                const std::size_t from = k >= 3 ? k - 3 : 0, to = std::min(k + 3, line.size() - 1);
+                double sum = 0.0;
+                for (std::size_t n = from; n <= to; ++n) sum += away[n];
+                seen.push_back({camera->project(line[k].place), sum / static_cast<double>(to - from + 1)});
+            }
+        }
+        if (seen.empty()) continue;
+        const std::size_t count = path.points.size();
+        std::vector<std::uint8_t> steps(count, 0);
+        for (std::size_t p = 0; p < count; ++p) {
+            double best = std::numeric_limits<double>::infinity(), away = 0.0;
+            for (const auto& point : seen) {
+                const double x = point.at.x - path.points[p].x, y = point.at.y - path.points[p].y;
+                const double d = x * x + y * y;
+                if (d < best) { best = d; away = point.away; }
+            }
+            steps[p] = static_cast<std::uint8_t>(std::lround(away * kFacingSteps));
+        }
+        // Stretch by stretch: one that is too short takes the step before it.
+        for (std::size_t from = 0; from + 1 < count;) {
+            std::size_t to = from + 1;
+            double length = 0.0;
+            for (;; ++to) {
+                length += std::hypot(path.points[to].x - path.points[to - 1].x,
+                                     path.points[to].y - path.points[to - 1].y);
+                if (to + 1 >= count || steps[to] != steps[from]) break;
+            }
+            if (length < kShortest) {
+                const auto step = from > 0 ? steps[from - 1] : steps[to];
+                for (std::size_t p = from; p < to; ++p) steps[p] = step;
+            }
+            from = to;
+        }
+        if (count > 1) steps[count - 1] = steps[count - 2];
+        if (std::all_of(steps.begin(), steps.end(), [](auto v) { return v == 0; })) continue;
+        ++faded;
+        names += " " + std::to_string(path.index) + ":" +
+                 std::to_string(*std::max_element(steps.begin(), steps.end()));
+        g_lineFacing[static_cast<std::size_t>(i)] = {path.index, std::move(steps)};
+    }
+    g_lineFacingLayer = layer;
+    if (g_facingLogs.fetch_add(1) % 200 == 0 && g_facingLogs < 4000)
+        write_status("FACING: lines=" + std::to_string(strokes.num) + " faded=" + std::to_string(faded) +
+                     " (index:step)" + names);
+}
+
+// The furthest trail or lift in front of the camera.
+double furthest_resort_point(const MapCamera& camera) {
+    double furthest = 0.0;
+    for (const auto& p : g_resortPoints)
+        if (camera.depth(p) > 1.0)
+            furthest = std::max(furthest, std::hypot(p.x - camera.origin.x, p.y - camera.origin.y,
+                                                     p.z - camera.origin.z));
+    return furthest;
 }
 
 // --- Hubs on summits ------------------------------------------------------------
@@ -6919,8 +7228,10 @@ bool stands_on_summit(RC::Unreal::UObject* context, const Vector3D& centre, cons
 // its distance from the hub, and uses those when the camera moves and to find the
 // name under the mouse, so change them along with the widget.
 void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
-    constexpr std::uintptr_t kTopOffset = 0x10, kBottomOffset = 0x20, kDistanceOffset = 0x50;
+    constexpr std::uintptr_t kBoxOffset = 0x08, kDistanceOffset = 0x50;
     constexpr double kClearance = 5.0; // above the hub: room for the station's symbol
+    g_raisedSummits.clear();
+    g_yieldingHubs.clear();
     ArrayHeader areas{}, records{}, items{};
     std::vector<PlacedLabel> placed;
     RC::Unreal::UObject* canvas = nullptr;
@@ -6962,7 +7273,31 @@ void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
                    return p.x >= low.x - kMargin && p.x <= high.x + kMargin &&
                           p.y >= low.y - kMargin && p.y <= high.y + kMargin; });
     };
+    // Moves a label and what the game keeps about its place.
+    const auto shift = [&](std::size_t i, double x, double y) {
+        auto& item = placed[i];
+        const auto record = records.data + static_cast<std::uintptr_t>(i) * 104;
+        Vector2D distance{}; // from the place it belongs to, to its top left corner
+        RC::Unreal::UObject* slot = nullptr;
+        const auto child = children.find(static_cast<std::uint32_t>(item.handle));
+        if (child == children.end() || !read_at(record + kDistanceOffset, distance) ||
+            !read_at(reinterpret_cast<std::uintptr_t>(child->second) + g_layout.widgetSlot, slot) ||
+            !slot || !slot->IsA(g_canvasSlotClass)) return false;
+        item.box = {item.box.left + x, item.box.top + y, item.box.right + x, item.box.bottom + y};
+        distance = {distance.x + x, distance.y + y};
+        safe_copy(reinterpret_cast<void*>(record + kBoxOffset), &item.box, sizeof(item.box));
+        safe_copy(reinterpret_cast<void*>(record + kDistanceOffset), &distance, sizeof(distance));
+        Vector2D corner{item.box.left, item.box.top};
+        slot->ProcessEvent(g_along.setPosition, &corner);
+        return true;
+    };
+    const auto overlap = [](const LabelBox& a, const LabelBox& b) {
+        if (b.right - b.left < 1.0 || b.bottom - b.top < 1.0) return false; // a hidden altitude
+        return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    };
     std::string raised, kept;
+    struct Summit { std::size_t label; std::string name; };
+    std::vector<Summit> summits;
     for (std::size_t i = 0; i < placed.size(); ++i) {
         auto& item = placed[i];
         if (item.category != kAreaLabel || item.index < 0 || item.index >= areas.num) continue;
@@ -6975,45 +7310,103 @@ void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
         auto& ground = g_hubGrounds[id];
         if (ground.centre.x != item.anchor.x || ground.centre.y != item.anchor.y)
             ground = {item.anchor, stands_on_summit(context, item.anchor, name)};
-        const auto facilities = g_areaCapabilities.find(id);
-        if (!ground.summit ||
-            (facilities != g_areaCapabilities.end() && (facilities->second & kTicketOffice))) continue;
-        if (!has_station(area)) { kept += " [" + name + ": no lift]"; continue; }
-
+        if (has_ticket_office(area)) continue;
+        if (ground.summit && has_station(area)) {
+            summits.push_back({i, name});
+        } else {
+            g_yieldingHubs.insert(item.handle);
+            if (ground.summit) kept += " [" + name + ": no lift]";
+        }
+    }
+    // Wherever the game put the label, also beside or below the hub. A second round,
+    // as a summit without room may get it when the one beside it has moved.
+    for (std::size_t turn = 0; turn < summits.size() * 2; ++turn) {
+        const auto& [i, name] = summits[turn % summits.size()];
+        const bool last = turn >= summits.size();
+        auto& item = placed[i];
+        if (g_raisedSummits.count(item.handle)) continue;
         const auto record = records.data + static_cast<std::uintptr_t>(i) * 104;
         Vector2D distance{}; // from the hub to the label's top left corner
         const double width = item.box.right - item.box.left, height = item.box.bottom - item.box.top;
-        if (!read_at(record + kDistanceOffset, distance) || !(width > 1.0) || !(height > 1.0)) continue;
-        // Leave it if the game had to put it beside or below the hub.
-        double up = distance.y + height + kClearance;
-        if (viewport) up = std::min(up, item.box.top - viewport->top - 2.0); // stay on the screen
-        if (!(up > 0.0) || up > height || distance.x > 0.0 || distance.x + width < 0.0) continue;
-        LabelBox box = item.box;
-        box.top -= up;
-        box.bottom -= up;
-        if (std::any_of(placed.begin(), placed.end(), [&](const PlacedLabel& other) {
-                return &other != &item && (other.category == kAreaLabel || is_lift(other.index)) &&
-                       box.left < other.box.right && other.box.left < box.right &&
-                       box.top < other.box.bottom && other.box.top < box.bottom; })) {
-            kept += " [" + name + ": no room]";
-            continue;
+        if (!read_at(record + kDistanceOffset, distance) || !(width > 1.0) || !(height > 1.0) ||
+            !(std::abs(distance.x) < 3000.0) || !(std::abs(distance.y) < 3000.0)) continue;
+        const Vector2D hub{item.box.left - distance.x, item.box.top - distance.y};
+        LabelBox box{hub.x - width / 2, hub.y - kClearance - height, hub.x + width / 2, hub.y - kClearance};
+        // Stay on the screen if the hub is on it.
+        if (viewport && hub.y > viewport->top && box.top < viewport->top + 2.0) {
+            box.bottom += viewport->top + 2.0 - box.top;
+            box.top = viewport->top + 2.0;
         }
-        const auto child = children.find(static_cast<std::uint32_t>(item.handle));
-        RC::Unreal::UObject* slot = nullptr;
-        if (child == children.end() ||
-            !read_at(reinterpret_cast<std::uintptr_t>(child->second) + g_layout.widgetSlot, slot) ||
-            !slot || !slot->IsA(g_canvasSlotClass)) continue;
-        distance.y -= up;
-        safe_copy(reinterpret_cast<void*>(record + kTopOffset), &box.top, sizeof(box.top));
-        safe_copy(reinterpret_cast<void*>(record + kBottomOffset), &box.bottom, sizeof(box.bottom));
-        safe_copy(reinterpret_cast<void*>(record + kDistanceOffset), &distance, sizeof(distance));
-        Vector2D corner{box.left, box.top};
-        slot->ProcessEvent(g_along.setPosition, &corner);
-        item.box = box;
-        raised += " [" + name + " " + std::to_string(static_cast<int>(up)) + "]";
+        // Only the sign of a hub with a ticket office and other raised summits keep their
+        // place. Beside those is fine too, as long as the label is still above its hub.
+        const auto blocker = [&](const LabelBox& at) -> const LabelBox* {
+            for (std::size_t n = 0; n < placed.size(); ++n) {
+                const auto& other = placed[n];
+                if (n == i || other.category != kAreaLabel || !overlap(at, other.box) ||
+                    g_yieldingHubs.count(other.handle)) continue;
+                if (!g_raisedSummits.count(other.handle) &&
+                    std::any_of(summits.begin(), summits.end(), [&](const Summit& s) { return s.label == n; }))
+                    continue; // not at its own place yet
+                return &other.box;
+            }
+            return nullptr;
+        };
+        if (const auto* sign = blocker(box)) {
+            const double right = sign->right + 2.0 - box.left, left = sign->left - 2.0 - box.right;
+            bool room = false;
+            for (const double aside : {right < -left ? right : left, right < -left ? left : right}) {
+                const LabelBox there{box.left + aside, box.top, box.right + aside, box.bottom};
+                if (std::abs(aside) > width / 2 + 10.0 || blocker(there)) continue;
+                box = there;
+                room = true;
+                break;
+            }
+            if (!room) {
+                if (!last) continue;
+                kept += " [" + name + ": no room]";
+                g_yieldingHubs.insert(item.handle); // left where it is, unless a raised one covers it
+                continue;
+            }
+        }
+        // Names of trails and lifts in the way make room if they can. Most of them go
+        // along their line later; hide_covered_places hides one that is still here then.
+        struct Move { std::size_t label; double x, y; };
+        std::vector<Move> moves;
+        for (std::size_t n = 0; n < placed.size(); ++n) {
+            const auto& other = placed[n].box;
+            if (placed[n].category != kLineLabel || !overlap(box, other)) continue;
+            constexpr double kGap = 2.0, kFurthest = 160.0;
+            const std::array<Vector2D, 4> ways{{{box.right + kGap - other.left, 0.0},
+                                                {box.left - kGap - other.right, 0.0},
+                                                {0.0, box.bottom + kGap - other.top},
+                                                {0.0, box.top - kGap - other.bottom}}};
+            double best = kFurthest;
+            Move move{n, 0.0, 0.0};
+            for (const auto& way : ways) {
+                const double length = std::abs(way.x) + std::abs(way.y);
+                const LabelBox there{other.left + way.x, other.top + way.y, other.right + way.x, other.bottom + way.y};
+                if (length >= best || overlap(there, box)) continue;
+                bool free = true;
+                for (std::size_t k = 0; k < placed.size() && free; ++k)
+                    free = k == n || k == i || !overlap(there, placed[k].box);
+                for (const auto& earlier : moves) {
+                    const auto& from = placed[earlier.label].box;
+                    free = free && !overlap(there, {from.left + earlier.x, from.top + earlier.y,
+                                                    from.right + earlier.x, from.bottom + earlier.y});
+                }
+                if (free) { best = length; move = {n, way.x, way.y}; }
+            }
+            if (best < kFurthest) moves.push_back(move);
+        }
+        const double across = box.left - item.box.left, down = box.top - item.box.top;
+        if (!shift(i, across, down)) continue;
+        g_raisedSummits.insert(item.handle);
+        for (const auto& move : moves) shift(move.label, move.x, move.y);
+        raised += " [" + name + " " + std::to_string(static_cast<int>(across)) + "," +
+                  std::to_string(static_cast<int>(down)) + "]";
     }
     static std::atomic<unsigned int> reports{0};
-    if (reports.fetch_add(1) < 12) write_status("SUMMIT raised:" + raised + (kept.empty() ? "" : " left:" + kept));
+    if (reports.fetch_add(1) < 150) write_status("SUMMIT raised:" + raised + (kept.empty() ? "" : " left:" + kept));
 }
 
 // A bowl's area as a sheet of squares that follows the terrain and stays above
@@ -7541,8 +7934,9 @@ struct ClearSky {
 // Past the edge of the resort's terrain the world is empty: tilted up, the map
 // showed a dark blue band below the horizon. With the Painted look the game's
 // height fog becomes a haze the colour of a pale sky. It begins near the edge of
-// the terrain and soon hides everything beyond it, and it thins with height, so
-// the sky above stays the game's own blue.
+// the terrain, but never before the last trail or lift, as those are drawn over it.
+// It soon hides everything beyond, and it thins with height, so the sky above stays
+// the game's own blue.
 struct SkyHaze {
     bool ready = false;
     std::size_t fog = 0, component = 0; // offsets: controller.HeightFog, fog actor.Component
@@ -7667,25 +8061,48 @@ void update_painted_sky(std::uintptr_t mapWidget, const MapCamera& camera) {
         if (length < 1e-9) continue;
         dx /= length;
         dy /= length;
-        const auto mark = [&](double at, double height) {
+        const auto mark = [&](double at, double height) { // returns how high on screen
             const Vector3D top{camera.origin.x + dx * at, camera.origin.y + dy * at, height};
-            if (camera.depth(top) < 100.0) return;
+            if (camera.depth(top) < 100.0) return std::numeric_limits<double>::infinity();
             const auto screen = camera.project(top);
             const int strip = static_cast<int>(std::floor((screen.x - view->left) / width * kStrips));
             if (strip >= 0 && strip < kStrips) skyline[strip] = std::min(skyline[strip], screen.y);
+            return screen.y;
+        };
+        const auto height_at = [&](double at) {
+            return coarse_height(context, camera.origin.x + dx * at, camera.origin.y + dy * at);
         };
         bool onTerrain = false;
+        double before = 0.0, top = std::numeric_limits<double>::infinity(), topAt = 0.0, topStep = 0.0;
         for (double at = 2000.0; at < 4.0e6; at += std::max(2000.0, at * 0.015)) {
-            // Heights reaching right to the edge of the terrain: the quick ones stop a
-            // square short of it, which gave the edge steps.
-            const auto ground = coarse_height(context, camera.origin.x + dx * at, camera.origin.y + dy * at, true);
+            const auto ground = height_at(at);
             if (!ground) {
-                if (onTerrain) break; // past the far edge
-                continue;
+                if (!onTerrain) continue;
+                // The steps are long this far away and the quick heights stop a square
+                // short, which gave the edge teeth. Close in on where it really ends.
+                constexpr double kPast = 6000.0;
+                const auto exact = [&](double d) {
+                    return edge_height(context, camera.origin.x + dx * d, camera.origin.y + dy * d);
+                };
+                double on = before, off = at + kPast;
+                if (exact(off) != 0.0) continue; // only a gap
+                while (off - on > 300.0) {
+                    const double middle = (on + off) / 2, height = exact(middle);
+                    if (height != 0.0) { on = middle; mark(on, height); }
+                    else off = middle;
+                }
+                break; // past the far edge
             }
             onTerrain = true;
-            mark(at, *ground);
+            const double high = mark(at, *ground);
+            if (high < top) { top = high; topAt = at; topStep = at - before; }
+            before = at;
         }
+        // A crest between two steps: look closer around the highest one.
+        if (topStep > 2500.0 && std::isfinite(top))
+            for (int k = -3; k <= 3; ++k)
+                if (const double at = topAt + topStep * k / 4; k != 0)
+                    if (const auto ground = height_at(at)) mark(at, *ground);
     }
     // A strip that no ray happened to reach takes the higher skyline of its
     // nearest neighbours that did, so the sky does not cover the terrain there.
@@ -7791,7 +8208,7 @@ void update_haze(std::uintptr_t mapWidget, float deltaSeconds) {
     // Thick enough that the light through 30% of the way to the edge beyond the
     // start is an eighth, halving in density every 600 m higher up.
     constexpr double kHalving = 60000.0; // cm
-    const double start = g_haze.edge * 0.85;
+    const double start = std::max(g_haze.edge * 0.85, furthest_resort_point(*camera) * 1.03);
     const double perCm = 3.0 / (g_haze.edge * 0.30) * look_strength();
     const double falloff = 1.0 / kHalving;
     const double power = std::clamp(falloff * (camera->origin.z - g_haze.fogHeight), -100.0, 100.0);
