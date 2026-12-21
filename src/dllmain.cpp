@@ -758,18 +758,20 @@ hub_lift_names = default
 ; shown: lights up the gentlest way from there to a hub with a ticket office.
 easiest_way_down = shown
 
-; Parts of trails and lifts behind a mountain, and names there: default (lines are
-; faint, names stay), hidden (short parts of lines stay faint).
+; Parts of trails and lifts behind a mountain, names there, and terrain parks
+; mostly behind one: default (lines are faint, names stay), hidden (short parts of
+; lines stay faint).
 covered_lines = hidden
 
 ; How the landscape looks while the map is open: default (as in the game), bright
 ; (whiter snow, paler shadows), painted (like a printed piste map, and always
-; under a clear late-morning sky; the real time and weather do not change).
+; under a clear late-morning sky, with a painted sky and distant haze; the real
+; time and weather do not change).
 map_look = painted
 
-; Tilt the map camera with R and F (or Page Up and Page Down): default (the game's
-; angle only), keys.
-map_tilt = keys
+; Tilt the map camera by dragging with the right mouse button: default (the game's
+; angle only), mouse.
+map_tilt = mouse
 
 ; Label colours as sRGB hexadecimal values (#RRGGBB).
 light_color = #EFE7D4
@@ -889,7 +891,7 @@ std::atomic<int> g_placeNames{0};       // hub and lift names: 1 = always shown
 std::atomic<int> g_mapLook{2};          // 1 = bright, 2 = painted
 std::atomic<int> g_easiestWay{1};       // 1 = shown for the hub under the mouse
 std::atomic<int> g_coveredLines{1};     // 1 = hidden
-std::atomic<int> g_mapTilt{1};          // 1 = tilted with keys
+std::atomic<int> g_mapTilt{1};          // 1 = tilted with the mouse
 std::atomic<int> g_areaColour{0};       // index into kAreaColours, or one past it: match difficulty
 struct ChoiceSetting {
     const char* key;
@@ -910,7 +912,7 @@ const ChoiceSetting kChoiceSettings[] = {
     {"easiest_way_down", {"default", "shown"}, 1, &g_easiestWay},
     {"covered_lines", {"default", "hidden"}, 1, &g_coveredLines},
     {"map_look", {"default", "bright", "painted"}, 2, &g_mapLook},
-    {"map_tilt", {"default", "keys"}, 1, &g_mapTilt},
+    {"map_tilt", {"default", "mouse"}, 1, &g_mapTilt},
     {"bowl_area_colour", {"lemon", "sand", "violet", "pink", "teal", "white",
                           "match difficulty"}, 0, &g_areaColour},
 };
@@ -5649,7 +5651,7 @@ void* g_updateMapCameraAddress = nullptr;
 
 void update_ground_shading(std::uintptr_t mapWidget);
 void update_map_look(std::uintptr_t mapWidget, float deltaSeconds);
-void update_map_tilt(std::uintptr_t mapWidget, float deltaSeconds);
+void update_map_tilt(std::uintptr_t mapWidget);
 void find_checked_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 // Replaces the current face's lists of labels while the map is being built.
 class LabelsInSight {
@@ -5677,7 +5679,7 @@ void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSe
     g_originalUpdateMapCamera(mapWidget, deltaSeconds);
     project_way_down(mapWidget);
     update_map_look(mapWidget, deltaSeconds);
-    update_map_tilt(mapWidget, deltaSeconds);
+    update_map_tilt(mapWidget);
     update_area_sight(mapWidget);
     update_ground_shading(mapWidget);
     if (!g_strokesInstalled && (g_alongLabels.empty() || mapWidget != g_alongMapWidget)) return;
@@ -7934,7 +7936,7 @@ bool hold_look_camera(std::uintptr_t mapWidget) {
 // Every frame while the map is open.
 // --- Map tilt --------------------------------------------------------------------
 // The map lets the camera pan and zoom but keeps the angle of the view it flew to.
-// Here keys tilt it. The camera keeps its own pitch, yaw and roll, which it turns
+// Here the mouse tilts it. The camera keeps its own pitch, yaw and roll, which it turns
 // to in every frame, but they are not in the reflection data: they are found by
 // matching the camera's current angle, and only used once a small test tilt has
 // moved the view. Each view starts at the game's angle.
@@ -7959,8 +7961,7 @@ double angle_gap(double a, double b) {
     return std::min(gap, 360.0 - gap);
 }
 
-void update_map_tilt(std::uintptr_t mapWidget, float deltaSeconds) {
-    constexpr double kRate = 30.0;                   // degrees per second
+void update_map_tilt(std::uintptr_t mapWidget) {
     constexpr double kMostUp = 20.0, kMostDown = 15.0;
     constexpr double kFlattest = -5.0, kSteepest = -85.0;
     constexpr double kTrial = 0.5;
@@ -7974,15 +7975,9 @@ void update_map_tilt(std::uintptr_t mapWidget, float deltaSeconds) {
     }
     constexpr double kDegreesPerPixel = 0.12;
     double input = 0.0; // degrees; more is flatter
-    const bool focused = game_has_focus();
-    const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
-    if (focused) {
-        if (down('R') || down(VK_PRIOR)) input += kRate * deltaSeconds;
-        if (down('F') || down(VK_NEXT)) input -= kRate * deltaSeconds;
-    }
     // Dragging with the right mouse button, as the game's camera does elsewhere.
     POINT mouse{};
-    const bool dragging = focused && down(VK_RBUTTON) && GetCursorPos(&mouse);
+    const bool dragging = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) && game_has_focus() && GetCursorPos(&mouse);
     if (dragging && g_tilt.dragging) input += (g_tilt.mouse.y - mouse.y) * kDegreesPerPixel;
     g_tilt.dragging = dragging;
     g_tilt.mouse = mouse;
@@ -8015,7 +8010,7 @@ void update_map_tilt(std::uintptr_t mapWidget, float deltaSeconds) {
     };
 
     if (!g_tilt.field) {
-        if (input <= 0.0 || std::abs(view.x) < 1.0) return;
+        if (input == 0.0 || std::abs(view.x) < 1.0) return;
         constexpr std::size_t kFrom = 0x300, kTo = 0xC00;
         int matches = 0;
         for (std::size_t at = kFrom; at + sizeof(Rotation) <= kTo; at += 8) {
@@ -8033,7 +8028,7 @@ void update_map_tilt(std::uintptr_t mapWidget, float deltaSeconds) {
         Rotation r{};
         read_at(address + g_tilt.field, r);
         g_tilt.trialFrom = r.pitch;
-        g_tilt.trialTo = r.pitch + kTrial;
+        g_tilt.trialTo = r.pitch + std::copysign(kTrial, input); // the way of the drag
         g_tilt.trialFrames = 1;
         write_pitch(g_tilt.trialTo);
         tilt_log("testing +" + hex(g_tilt.field) + " of " + std::to_string(matches) +
@@ -8046,7 +8041,7 @@ void update_map_tilt(std::uintptr_t mapWidget, float deltaSeconds) {
         if (std::abs(view.x - g_tilt.trialTo) < 0.05) {
             g_tilt.confirmed = true;
             g_tilt.base = g_tilt.trialFrom;
-            g_tilt.offset = kTrial;
+            g_tilt.offset = g_tilt.trialTo - g_tilt.trialFrom;
             g_tilt.written = r.pitch;
             tilt_log("view follows +" + hex(g_tilt.field) + " after " +
                      std::to_string(g_tilt.trialFrames) + " frames");

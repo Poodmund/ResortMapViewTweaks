@@ -37,7 +37,7 @@ local definitions = {
     { key="easiest_way_down", label="Easiest way down", values={"Default", "Shown"}, default="Shown" },
     { key="covered_lines", label="Lines behind hills", values={"Default", "Hidden"}, default="Hidden" },
     { key="map_look", label="Map look", values={"Default", "Bright", "Painted"}, default="Painted" },
-    { key="map_tilt", label="Map tilt", values={"Default", "Keys"}, default="Keys" },
+    { key="map_tilt", label="Map tilt", values={"Default", "Mouse"}, default="Mouse" },
 }
 local LENGTH_RANGES={dash_length={3,30},gap_length={4,60}} -- as in the native loader
 for _, def in ipairs(definitions) do
