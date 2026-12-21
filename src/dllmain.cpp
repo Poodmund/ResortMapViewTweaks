@@ -540,10 +540,11 @@ bool resolve_native_functions(ResolvedNativeFunctions& functions) {
     write_status("All native signatures and layout checks passed. PE timestamp=" +
                  std::to_string(nt->FileHeader.TimeDateStamp) +
                  ", image size=" + std::to_string(imageSize));
-    // Verified build: CL10036 (CL9963 was TimeDateStamp=3845363019, image size=192782336;
+    // Verified build: CL10101 (CL10036 was TimeDateStamp=687338622, image size=192802816;
+    // CL9963 was TimeDateStamp=3845363019, image size=192782336;
     // CL9750 was TimeDateStamp=2392827625, image size=192655360;
     // CL8239 was TimeDateStamp=2061847679, image size=190664704).
-    if (nt->FileHeader.TimeDateStamp != 687338622U || imageSize != 192802816U) {
+    if (nt->FileHeader.TimeDateStamp != 1980085735U || imageSize != 192823296U) {
         write_status("WARNING: Updated/unverified game build: instruction evidence passed, "
                      "but native layouts, UMG fields and hook ABI are not fully proven.");
     }
@@ -766,6 +767,10 @@ covered_lines = hidden
 ; under a clear late-morning sky; the real time and weather do not change).
 map_look = painted
 
+; Tilt the map camera with R and F (or Page Up and Page Down): default (the game's
+; angle only), keys.
+map_tilt = keys
+
 ; Label colours as sRGB hexadecimal values (#RRGGBB).
 light_color = #EFE7D4
 dark_color = #26262B
@@ -884,6 +889,7 @@ std::atomic<int> g_placeNames{0};       // hub and lift names: 1 = always shown
 std::atomic<int> g_mapLook{2};          // 1 = bright, 2 = painted
 std::atomic<int> g_easiestWay{1};       // 1 = shown for the hub under the mouse
 std::atomic<int> g_coveredLines{1};     // 1 = hidden
+std::atomic<int> g_mapTilt{1};          // 1 = tilted with keys
 std::atomic<int> g_areaColour{0};       // index into kAreaColours, or one past it: match difficulty
 struct ChoiceSetting {
     const char* key;
@@ -904,6 +910,7 @@ const ChoiceSetting kChoiceSettings[] = {
     {"easiest_way_down", {"default", "shown"}, 1, &g_easiestWay},
     {"covered_lines", {"default", "hidden"}, 1, &g_coveredLines},
     {"map_look", {"default", "bright", "painted"}, 2, &g_mapLook},
+    {"map_tilt", {"default", "keys"}, 1, &g_mapTilt},
     {"bowl_area_colour", {"lemon", "sand", "violet", "pink", "teal", "white",
                           "match difficulty"}, 0, &g_areaColour},
 };
@@ -3158,6 +3165,14 @@ struct BowlRing {
     std::vector<Vector3D> points;
 };
 std::vector<BowlRing> g_bowlRings; // outlines of the replaced bowls
+// Terrain parks behind mountains. The game paints a park's area flat on the map,
+// so it showed through mountains, while the park's own trail line hides properly:
+// the game marks which points of every line are behind terrain. The area takes
+// those marks from the nearest point of a park trail.
+std::unordered_set<std::int32_t> g_parkRecords; // the parks' trail records
+struct ParkLine { std::vector<Vector2D> points; std::vector<std::uint8_t> visible; };
+std::vector<ParkLine> g_parkLines; // where they are on the map now
+thread_local const std::vector<float>* t_areaStrength = nullptr; // per corner, while one is drawn
 
 // The game's filled-area record.
 struct MapArea {
@@ -3427,6 +3442,21 @@ std::uintptr_t __fastcall hooked_make_triangles(std::uintptr_t elementList, std:
     const auto original = [&](std::uintptr_t v, std::uintptr_t i) {
         return g_originalMakeTriangles(elementList, layerId, resource, v, i, a6, a7, a8, a9, a10);
     };
+    if (const auto* strength = std::exchange(t_areaStrength, nullptr); strength && !pending) {
+        // One of the game's areas, partly behind terrain: fade the corners out of sight.
+        constexpr std::size_t kBytes = 44, kAlphaAt = 0x23;
+        ArrayHeader made{};
+        if (read_at(vertices, made) && made.data && made.num == static_cast<std::int32_t>(strength->size())) {
+            for (std::int32_t i = 0; i < made.num; ++i) {
+                const auto at = made.data + static_cast<std::uintptr_t>(i) * kBytes + kAlphaAt;
+                std::uint8_t alpha = 0;
+                if (!read_at(at, alpha)) break;
+                alpha = static_cast<std::uint8_t>(alpha * (*strength)[static_cast<std::size_t>(i)] + 0.5f);
+                safe_copy(reinterpret_cast<void*>(at), &alpha, 1);
+            }
+        }
+        return original(vertices, indices);
+    }
     if (!pending) return original(vertices, indices);
     // FSlateVertex: 44 bytes with the position at 0x18 and the colour at 0x20
     // (alpha last). Check that against the vertices the game just made.
@@ -3474,6 +3504,40 @@ std::uintptr_t __fastcall hooked_make_triangles(std::uintptr_t elementList, std:
                                 static_cast<std::int32_t>(mesh.indices.size())};
     return original(reinterpret_cast<std::uintptr_t>(&cornerView),
                     reinterpret_cast<std::uintptr_t>(&indexView));
+}
+
+PaintAreaFn g_originalPaintArea = nullptr;
+
+// The game's own areas: left out when all of one is behind terrain, and faded
+// where its corners are.
+void __fastcall hooked_paint_area(std::uintptr_t elementList, std::int32_t layerId,
+                                  std::uintptr_t geometry, const MapArea* area, float opacity) {
+    const auto original = [&] { g_originalPaintArea(elementList, layerId, geometry, area, opacity); };
+    if (t_pendingMesh || !area || g_coveredLines != 1) return original();
+    if (g_parkLines.empty() || area->num < 1 || area->num > 4096) return original();
+    std::vector<Vector2D> corners(static_cast<std::size_t>(area->num));
+    if (!safe_copy(corners.data(), reinterpret_cast<const void*>(area->points), corners.size() * sizeof(Vector2D)))
+        return original();
+    constexpr double kFurthest = 400.0; // further from every park trail, it is left alone
+    std::vector<float> strength(corners.size(), 1.f);
+    std::size_t hidden = 0;
+    for (std::size_t i = 0; i < corners.size(); ++i) {
+        double best = kFurthest;
+        for (const auto& line : g_parkLines)
+            for (std::size_t k = 0; k < line.points.size(); ++k) {
+                const double d = std::hypot(line.points[k].x - corners[i].x, line.points[k].y - corners[i].y);
+                if (d < best) { best = d; strength[i] = line.visible[k] ? 1.f : 0.f; }
+            }
+        if (strength[i] == 0.f) ++hidden;
+    }
+    if (hidden == 0) return original();
+    // A park mostly behind terrain goes. Otherwise the corners out of sight fade,
+    // and its dashed edge, which the painter draws by itself, fades as a whole.
+    if (hidden * 2 >= corners.size()) return;
+    t_areaStrength = &strength;
+    g_originalPaintArea(elementList, layerId, geometry, area,
+                        opacity * static_cast<float>(corners.size() - hidden) / static_cast<float>(corners.size()));
+    t_areaStrength = nullptr;
 }
 
 // Draw a mesh through the game's area painter, with a placeholder for it to fill.
@@ -4062,10 +4126,28 @@ PartLook part_look(std::uintptr_t colorPtr) {
     return g_linesInSight ? g_linesInSight->look(colorPtr) : PartLook{};
 }
 
+// The Painted look's sky: pale at the horizon, deepening to blue overhead, as on
+// printed piste maps. The game's sky dome has no colours to change, so the sky
+// is painted on the map like the bowls, from the top of the view down to the
+// skyline of the terrain. Worked out by update_painted_sky.
+struct PaintedSky {
+    bool on = false;
+    std::uintptr_t layer = 0;     // the stroke layer it is painted with
+    AreaMesh pale, deep;          // pale everywhere, then deep blue fading in upwards
+    std::array<double, 8> key{};  // the view it was made for
+    int logs = 0;
+} g_paintedSky;
+constexpr std::array<float, 4> kSkyPale{0.624f, 0.716f, 0.753f, 1.f}; // #CFDCE1, as the haze shows
+constexpr std::array<float, 4> kSkyDeep{0.069f, 0.275f, 0.658f, 1.f}; // #4A8FD4
+
 std::int32_t __fastcall hooked_paint_stroke_layer(std::uintptr_t layer, std::uintptr_t args,
         std::uintptr_t geometry, std::uintptr_t culling, std::uintptr_t elementList,
         std::int32_t layerId, std::uintptr_t style, bool parentEnabled) {
     float opacity = 1.f; // the widget alpha the game applies to its own lines
+    if (layer && layer == g_paintedSky.layer && g_paintedSky.on && read_at(style + 0xC, opacity)) {
+        paint_mesh(elementList, layerId, geometry, g_paintedSky.pale, kSkyPale, opacity);
+        paint_mesh(elementList, layerId, geometry, g_paintedSky.deep, kSkyDeep, opacity);
+    }
     if (layer && layer == g_shadedLayer && shades_bowls(g_strokeStyle) && !g_groundShading &&
         !g_shadedAreas.empty() && read_at(style + 0xC, opacity)) {
         const float fill = g_strokeStyle == StrokeStyle::Hatched ? kStripeFill : kSoftFill;
@@ -5567,6 +5649,7 @@ void* g_updateMapCameraAddress = nullptr;
 
 void update_ground_shading(std::uintptr_t mapWidget);
 void update_map_look(std::uintptr_t mapWidget, float deltaSeconds);
+void update_map_tilt(std::uintptr_t mapWidget, float deltaSeconds);
 void find_checked_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 // Replaces the current face's lists of labels while the map is being built.
 class LabelsInSight {
@@ -5587,11 +5670,15 @@ private:
 void hide_covered_labels(std::uintptr_t mapWidget);
 void hide_covered_places(std::uintptr_t mapWidget);
 
+void update_area_sight(std::uintptr_t mapWidget);
+
 void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSeconds) {
     g_strokesInstalled = false;
     g_originalUpdateMapCamera(mapWidget, deltaSeconds);
     project_way_down(mapWidget);
     update_map_look(mapWidget, deltaSeconds);
+    update_map_tilt(mapWidget, deltaSeconds);
+    update_area_sight(mapWidget);
     update_ground_shading(mapWidget);
     if (!g_strokesInstalled && (g_alongLabels.empty() || mapWidget != g_alongMapWidget)) return;
     const bool moved = g_strokesInstalled;
@@ -5827,6 +5914,7 @@ unsigned char __fastcall hooked_generator(std::uintptr_t mapWidget,
     int bowlCount = 0, replaced = 0;
     std::array<std::uint64_t, 8> replacedIndices{};
     g_bowlRings.clear();
+    g_parkRecords.clear();
     for (int i = 0; i < originals.num; ++i) {
         auto* record = records.data() + static_cast<std::size_t>(i) * kSourceRecordBytes;
         std::uint8_t shape = 0, closed = 0;
@@ -5834,6 +5922,9 @@ unsigned char __fastcall hooked_generator(std::uintptr_t mapWidget,
         std::memcpy(&shape, record, 1);
         std::memcpy(&points, record + 24, sizeof(points));
         std::memcpy(&closed, record + 40, 1);
+        std::int32_t park = 0;
+        std::memcpy(&park, record + 0x80, sizeof(park));
+        if (park != 0) g_parkRecords.insert(i);
         // Closed multi-point records represent bowls; two-point shape-1
         // records represent lift paths in the supported native layout.
         if (shape != 0 || closed != 1 || points.num < 8 ||
@@ -5938,6 +6029,25 @@ void resolve_legend_functions() {
 
 // Look up what shaded bowls and the trail register need. Each part is
 // optional: without it the matching option has no effect.
+struct MapTilt {
+    RC::Unreal::UFunction* getPawn = nullptr;
+    RC::Unreal::UClass* pawnClass = nullptr;
+    bool ready = false;
+    std::uintptr_t pawn = 0;
+    std::size_t field = 0;           // the camera's pitch, yaw and roll, in degrees
+    std::set<std::size_t> rejected;  // places that turned out to be something else
+    bool confirmed = false;
+    int trialFrames = 0;
+    double trialFrom = 0.0, trialTo = 0.0;
+    double base = 0.0;               // the game's own pitch
+    double offset = 0.0;             // degrees added to it; more is flatter
+    double written = 0.0;
+    std::int32_t face = -1;
+    POINT mouse{};
+    bool dragging = false;
+    int logs = 0, gameMoves = 0;
+} g_tilt;
+
 void resolve_world_functions() {
     using RC::Unreal::UObjectGlobals::StaticFindObject;
     const auto find = [](const wchar_t* path) {
@@ -5948,6 +6058,9 @@ void resolve_world_functions() {
     };
     g_world.getOwningPlayer = find(L"/Script/UMG.Widget:GetOwningPlayer");
     g_world.getCameraManager = find(L"/Script/Engine.GameplayStatics:GetPlayerCameraManager");
+    g_tilt.getPawn = find(L"/Script/Engine.Controller:K2_GetPawn");
+    g_tilt.pawnClass = StaticFindObject<RC::Unreal::UClass*>(
+        nullptr, nullptr, STR("/Script/SkiResortSimulator.SkiResortCameraPawn"));
     g_world.getCameraLocation = find(L"/Script/Engine.PlayerCameraManager:GetCameraLocation");
     g_world.getCameraRotation = find(L"/Script/Engine.PlayerCameraManager:GetCameraRotation");
     g_world.project = find(L"/Script/Engine.GameplayStatics:ProjectWorldToScreen");
@@ -5969,6 +6082,9 @@ void resolve_world_functions() {
                      " project=" + bytes(g_world.project) +
                      " library=" + std::to_string(g_world.gameplay != nullptr));
     }
+
+    g_tilt.ready = g_world.projectionReady && sized(g_tilt.getPawn, 8) && g_tilt.pawnClass;
+    write_status(std::string("Map tilt: ") + (g_tilt.ready ? "ready" : "unavailable"));
 
     g_world.getSubsystem = find(L"/Script/Engine.SubsystemBlueprintLibrary:GetWorldSubsystem");
     g_world.subsystemLibrary = StaticFindObject<RC::Unreal::UObject*>(
@@ -6352,7 +6468,9 @@ bool hides_covered() { return g_coveredLines == 1; }
 std::unordered_map<std::uint64_t, float> g_terrainHeights; // corners of a coarse grid
 
 // Terrain height from that grid; nothing where the game has no terrain.
-std::optional<double> coarse_height(RC::Unreal::UObject* context, double x, double y) {
+// With toEdge, a square with only some corners on the terrain still gives the
+// height of those, so the terrain seems to reach a little past its true edge.
+std::optional<double> coarse_height(RC::Unreal::UObject* context, double x, double y, bool toEdge = false) {
     constexpr double kCell = 4000.0; // 40 m
     const double column = std::floor(x / kCell), row = std::floor(y / kCell);
     const auto corner = [&](double c, double r) {
@@ -6364,7 +6482,11 @@ std::optional<double> coarse_height(RC::Unreal::UObject* context, double x, doub
     };
     const double a = corner(column, row), b = corner(column + 1, row);
     const double c = corner(column, row + 1), d = corner(column + 1, row + 1);
-    if (a == 0.0 || b == 0.0 || c == 0.0 || d == 0.0) return std::nullopt;
+    if (a == 0.0 || b == 0.0 || c == 0.0 || d == 0.0) {
+        const int known = (a != 0.0) + (b != 0.0) + (c != 0.0) + (d != 0.0);
+        if (!toEdge || known == 0) return std::nullopt;
+        return std::max({a, b, c, d}); // the highest, so the sky stays above the edge
+    }
     const double u = x / kCell - column, v = y / kCell - row;
     return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
 }
@@ -6384,6 +6506,24 @@ bool behind_terrain(RC::Unreal::UObject* context, const Vector3D& from, const Ve
     }
     return false;
 }
+
+// Where the park trails are on the map now, and which of their points are in sight.
+void update_area_sight(std::uintptr_t mapWidget) {
+    g_parkLines.clear();
+    std::uintptr_t layer = 0;
+    if (g_coveredLines != 1 || g_parkRecords.empty() ||
+        !read_at(mapWidget + kMapStrokeLayerOffset, layer) || !layer) return;
+    for (auto& path : read_stroke_paths(layer))
+        if (g_parkRecords.count(path.index))
+            g_parkLines.push_back({std::move(path.points), std::move(path.visible)});
+    static bool logged = false;
+    if (!logged && !g_parkLines.empty()) {
+        logged = true;
+        write_status("PARKS: " + std::to_string(g_parkRecords.size()) + " park trails, " +
+                     std::to_string(g_parkLines.size()) + " drawn");
+    }
+}
+
 constexpr double kRidgeMargin = 500.0; // 5 m, so that names do not flicker on a ridge
 // Areas count as seen from 20 m above the ground: their rooftops.
 Vector3D rooftops(const Vector3D& ground) { return {ground.x, ground.y, ground.z + 2000.0}; }
@@ -7160,6 +7300,319 @@ struct ClearSky {
     std::vector<std::pair<GroundObject, bool>> putAway; // and whether it is an actor
 } g_sky;
 
+// --- Painted distance -----------------------------------------------------------
+// Past the edge of the resort's terrain the world is empty: tilted up, the map
+// showed a dark blue band below the horizon. With the Painted look the game's
+// height fog becomes a haze the colour of a pale sky. It begins near the edge of
+// the terrain and soon hides everything beyond it, and it thins with height, so
+// the sky above stays the game's own blue.
+struct SkyHaze {
+    bool ready = false;
+    std::size_t fog = 0, component = 0; // offsets: controller.HeightFog, fog actor.Component
+    std::size_t brightest = 0, darkest = 0; // offsets: the controller's daytime exposure range
+    std::size_t density = 0, falloff = 0, start = 0, opacity = 0, cutoff = 0, colour = 0;
+    RC::Unreal::UFunction *setDensity = nullptr, *setFalloff = nullptr, *setStart = nullptr,
+                          *setOpacity = nullptr, *setCutoff = nullptr, *setColour = nullptr,
+                          *getLocation = nullptr;
+    GroundObject held;                       // the fog being changed
+    std::array<float, 5> original{};         // density, falloff, start, opacity, cutoff
+    std::array<float, 4> originalColour{};
+    double fogHeight = 0.0;                  // where the fog's density is measured from
+    double white = 0.0;                      // the brightness that shows as white
+    // Worked out from the map camera, and eased towards.
+    double edge = 0.0;
+    std::array<float, 5> wanted{};           // as original
+    std::array<float, 4> wantedColour{};
+    bool applying = false;
+    int countdown = 0, logs = 0;
+} g_haze;
+
+RC::Unreal::UObject* haze_fog(RC::Unreal::UObject** found = nullptr) {
+    auto* controller = RC::Unreal::UObjectGlobals::FindFirstOf(STR("ClayEnvironmentController"));
+    if (found) *found = controller;
+    std::uintptr_t actor = 0;
+    RC::Unreal::UObject* component = nullptr;
+    if (!controller || !read_at(reinterpret_cast<std::uintptr_t>(controller) + g_haze.fog, actor) || !actor ||
+        !read_at(actor + g_haze.component, component)) return nullptr;
+    return component;
+}
+
+void haze_set(RC::Unreal::UObject* fog, RC::Unreal::UFunction* setter, std::size_t field, float value) {
+    float now = 0.f;
+    if (read_at(reinterpret_cast<std::uintptr_t>(fog) + field, now) &&
+        std::abs(now - value) <= std::abs(value) * 1e-4f) return;
+    fog->ProcessEvent(setter, &value);
+}
+
+void haze_set_colour(RC::Unreal::UObject* fog, std::array<float, 4> colour) {
+    std::array<float, 4> now{};
+    if (read_at(reinterpret_cast<std::uintptr_t>(fog) + g_haze.colour, now) && now == colour) return;
+    fog->ProcessEvent(g_haze.setColour, colour.data());
+}
+
+void apply_haze() {
+    if (!g_haze.applying || !g_haze.held.object || !ground_object_alive(g_haze.held)) return;
+    auto* fog = g_haze.held.object;
+    haze_set(fog, g_haze.setStart, g_haze.start, g_haze.wanted[2]);
+    haze_set(fog, g_haze.setFalloff, g_haze.falloff, g_haze.wanted[1]);
+    haze_set(fog, g_haze.setDensity, g_haze.density, g_haze.wanted[0]);
+    haze_set(fog, g_haze.setOpacity, g_haze.opacity, g_haze.wanted[3]);
+    haze_set(fog, g_haze.setCutoff, g_haze.cutoff, g_haze.wanted[4]);
+    haze_set_colour(fog, g_haze.wantedColour);
+}
+
+void release_haze() {
+    g_haze.applying = false;
+    g_paintedSky.on = false;
+    if (!g_haze.held.object) return;
+    if (ground_object_alive(g_haze.held)) {
+        auto* fog = g_haze.held.object;
+        haze_set(fog, g_haze.setDensity, g_haze.density, g_haze.original[0]);
+        haze_set(fog, g_haze.setFalloff, g_haze.falloff, g_haze.original[1]);
+        haze_set(fog, g_haze.setStart, g_haze.start, g_haze.original[2]);
+        haze_set(fog, g_haze.setOpacity, g_haze.opacity, g_haze.original[3]);
+        haze_set(fog, g_haze.setCutoff, g_haze.cutoff, g_haze.original[4]);
+        haze_set_colour(fog, g_haze.originalColour);
+    }
+    g_haze.held = {};
+    g_haze.edge = 0.0;
+    write_status("HAZE: the game's fog put back");
+}
+
+// How far ahead, level with the camera, the resort's terrain ends.
+double terrain_edge_ahead(RC::Unreal::UObject* context, const MapCamera& camera) {
+    constexpr double kStep = 2000.0, kFarthest = 4.0e6; // 20 m steps, up to 40 km
+    const double length = std::hypot(camera.forward.x, camera.forward.y);
+    if (length < 1e-6) return 0.0;
+    const double dx = camera.forward.x / length, dy = camera.forward.y / length;
+    bool onTerrain = false;
+    for (double at = 0.0; at < kFarthest; at += kStep) {
+        const bool ground = coarse_height(context, camera.origin.x + dx * at, camera.origin.y + dy * at).has_value();
+        if (ground) onTerrain = true;
+        else if (onTerrain) return at;
+    }
+    return onTerrain ? kFarthest : 0.0;
+}
+
+// The skyline: for each strip of the view, the highest point of the terrain on
+// screen. The sky is painted above it, so it never covers the terrain.
+void update_painted_sky(std::uintptr_t mapWidget, const MapCamera& camera) {
+    auto& sky = g_paintedSky;
+    const auto view = map_viewport(mapWidget);
+    if (!view || !read_at(mapWidget + kMapStrokeLayerOffset, sky.layer) || !sky.layer) {
+        sky.on = false;
+        return;
+    }
+    const std::array<double, 8> key{camera.origin.x, camera.origin.y, camera.origin.z, camera.forward.x,
+                                    camera.forward.y, camera.forward.z, camera.scale.y, view->right};
+    if (sky.on && key == sky.key) return;
+    sky.key = key;
+
+    constexpr double kDegrees = 180.0 / 3.14159265358979323846;
+    constexpr int kStrips = 240, kRaysPerStrip = 1;
+    const auto started = std::chrono::steady_clock::now();
+    const double width = view->right - view->left;
+    const double pitch = std::asin(std::clamp(camera.forward.z, -1.0, 1.0));
+    const double horizon = camera.centre.y + camera.scale.y * std::tan(pitch);
+    // Down to the terrain, even below the horizon: past the terrain's edge is
+    // nothing but haze, which the sky covers.
+    std::vector<double> skyline(kStrips, view->bottom + 1.0);
+    auto* context = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
+    // Level rays fanning out from the camera. Seen from above, a level line
+    // leans across the view, so the fan reaches past both sides of the screen:
+    // otherwise the strips at the edges would find no terrain at all.
+    constexpr int kRays = kStrips * kRaysPerStrip * 3 / 2;
+    const double fanLeft = view->left - width * 0.25;
+    for (int ray = 0; ray < kRays; ++ray) {
+        const double across = (fanLeft + (ray + 0.5) * width * 1.5 / kRays - camera.centre.x) / camera.scale.x;
+        double dx = camera.forward.x + camera.right.x * across, dy = camera.forward.y + camera.right.y * across;
+        const double length = std::hypot(dx, dy);
+        if (length < 1e-9) continue;
+        dx /= length;
+        dy /= length;
+        const auto mark = [&](double at, double height) {
+            const Vector3D top{camera.origin.x + dx * at, camera.origin.y + dy * at, height};
+            if (camera.depth(top) < 100.0) return;
+            const auto screen = camera.project(top);
+            const int strip = static_cast<int>(std::floor((screen.x - view->left) / width * kStrips));
+            if (strip >= 0 && strip < kStrips) skyline[strip] = std::min(skyline[strip], screen.y);
+        };
+        bool onTerrain = false;
+        for (double at = 2000.0; at < 4.0e6; at += std::max(2000.0, at * 0.015)) {
+            // Heights reaching right to the edge of the terrain: the quick ones stop a
+            // square short of it, which gave the edge steps.
+            const auto ground = coarse_height(context, camera.origin.x + dx * at, camera.origin.y + dy * at, true);
+            if (!ground) {
+                if (onTerrain) break; // past the far edge
+                continue;
+            }
+            onTerrain = true;
+            mark(at, *ground);
+        }
+    }
+    // A strip that no ray happened to reach takes the higher skyline of its
+    // nearest neighbours that did, so the sky does not cover the terrain there.
+    {
+        const auto found = skyline;
+        for (int strip = 0; strip < kStrips; ++strip) {
+            if (found[strip] <= view->bottom) continue;
+            double best = view->bottom + 1.0;
+            for (int step = 1; step <= 4; ++step) {
+                double nearby = view->bottom + 1.0;
+                if (strip - step >= 0 && found[strip - step] <= view->bottom) nearby = found[strip - step];
+                if (strip + step < kStrips && found[strip + step] <= view->bottom)
+                    nearby = nearby > view->bottom ? found[strip + step] : std::min(nearby, found[strip + step]);
+                if (nearby <= view->bottom) { best = nearby; break; }
+            }
+            skyline[strip] = best;
+        }
+    }
+    // Corners between strips take the higher of the two, so the sky stays above both.
+    sky.pale = {};
+    sky.deep = {};
+    constexpr int kRows = 10;
+    std::vector<std::uint32_t> previous;
+    for (int edge = 0; edge <= kStrips; ++edge) {
+        const double x = view->left + edge * width / kStrips;
+        const double line = std::min(skyline[std::max(edge - 1, 0)], skyline[std::min(edge, kStrips - 1)]) - 0.5;
+        const double bottom = std::clamp(line, view->top, view->bottom);
+        std::vector<std::uint32_t> column;
+        for (int row = 0; row <= kRows; ++row) {
+            const double y = view->top + (bottom - view->top) * row / kRows;
+            // How high above the horizon this point of the sky is.
+            const double elevation = pitch * kDegrees + std::atan((camera.centre.y - y) / camera.scale.y) * kDegrees;
+            const float deep = static_cast<float>(std::pow(std::clamp((elevation - 2.0) / 28.0, 0.0, 1.0), 0.8));
+            column.push_back(sky.pale.add({x, y}, 1.f));
+            sky.deep.add({x, y}, deep);
+        }
+        if (!previous.empty())
+            for (int row = 0; row < kRows; ++row) {
+                const auto a = previous[row], b = previous[row + 1], c = column[row], d = column[row + 1];
+                sky.pale.triangle(a, b, c);
+                sky.pale.triangle(b, d, c);
+            }
+        previous = std::move(column);
+    }
+    sky.deep.indices = sky.pale.indices;
+    sky.on = true;
+    if (sky.logs < 8) {
+        ++sky.logs;
+        const auto highest = *std::min_element(skyline.begin(), skyline.end());
+        std::ostringstream log;
+        log << "SKY painted: horizon at " << horizon << ", skyline from " << highest << " to "
+            << *std::max_element(skyline.begin(), skyline.end()) << ", view " << view->right << "x" << view->bottom
+            << ", " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count()
+            << " ms";
+        write_status(log.str());
+    }
+}
+
+// Every frame of the Painted look.
+void update_haze(std::uintptr_t mapWidget, float deltaSeconds) {
+    if (!g_haze.ready) return;
+    RC::Unreal::UObject* controller = nullptr;
+    auto* fog = haze_fog(&controller);
+    if (!fog) return release_haze();
+    if (g_haze.held.object != fog || !ground_object_alive(g_haze.held)) {
+        g_haze.held = ground_object(fog);
+        const auto base = reinterpret_cast<std::uintptr_t>(fog);
+        const std::array<std::size_t, 5> fields{g_haze.density, g_haze.falloff, g_haze.start, g_haze.opacity,
+                                                g_haze.cutoff};
+        for (std::size_t i = 0; i < fields.size(); ++i) read_at(base + fields[i], g_haze.original[i]);
+        read_at(base + g_haze.colour, g_haze.originalColour);
+        Vector3D at{};
+        fog->ProcessEvent(g_haze.getLocation, &at);
+        g_haze.fogHeight = at.z;
+        // The game's fog has no colour of its own, so the haze's brightness comes
+        // from the camera's exposure: what shows as white on a clear day.
+        float low = 0.f, high = 0.f;
+        read_at(reinterpret_cast<std::uintptr_t>(controller) + g_haze.darkest, low);
+        read_at(reinterpret_cast<std::uintptr_t>(controller) + g_haze.brightest, high);
+        const double ev = std::clamp(static_cast<double>(high > low ? (low + high) / 2.f : high), -4.0, 20.0);
+        g_haze.white = 1.2 * std::exp2(ev);
+        std::ostringstream log;
+        log << "HAZE: game fog density=" << g_haze.original[0] << " falloff=" << g_haze.original[1]
+            << " start=" << g_haze.original[2] << " opacity=" << g_haze.original[3]
+            << " cutoff=" << g_haze.original[4] << " colour=" << g_haze.originalColour[0] << ","
+            << g_haze.originalColour[1] << "," << g_haze.originalColour[2] << " height=" << at.z
+            << " exposure EV100 " << low << " to " << high;
+        write_status(log.str());
+    }
+    const auto camera = map_camera(mapWidget);
+    if (!camera) return;
+    update_painted_sky(mapWidget, *camera);
+    // The edge is looked for a few times a second and eased towards.
+    auto* context = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
+    const float ease = std::clamp(deltaSeconds * 4.f, 0.f, 1.f);
+    if (--g_haze.countdown <= 0 || g_haze.edge <= 0.0) {
+        g_haze.countdown = 6;
+        const double edge = terrain_edge_ahead(context, *camera);
+        if (edge > 0.0) g_haze.edge = g_haze.edge > 0.0 ? g_haze.edge + (edge - g_haze.edge) * 0.5 : edge;
+    }
+    if (g_haze.edge <= 0.0) return;
+
+    // Thick enough that the light through 30% of the way to the edge beyond the
+    // start is an eighth, halving in density every 600 m higher up.
+    constexpr double kHalving = 60000.0; // cm
+    const double start = g_haze.edge * 0.85;
+    const double perCm = 3.0 / (g_haze.edge * 0.30) * look_strength();
+    const double falloff = 1.0 / kHalving;
+    const double power = std::clamp(falloff * (camera->origin.z - g_haze.fogHeight), -100.0, 100.0);
+    const double density = 1000.0 * perCm * std::exp2(power);
+    // The light blue that the printed maps fade distant mountains into: #8CBFE3.
+    // At the exposure's own white it came out almost white, so it is a little darker.
+    const auto white = static_cast<float>(g_haze.white) * 0.75f;
+    g_haze.wantedColour = {0.262f * white, 0.521f * white, 0.768f * white, 1.f};
+    g_haze.wanted = {static_cast<float>(std::min(density, 1e30)), static_cast<float>(falloff * 1000.0),
+                     static_cast<float>(start), 1.f, 0.f};
+    g_haze.applying = true;
+    apply_haze();
+    if (g_haze.logs < 6 && look_strength() >= 1.f) {
+        ++g_haze.logs;
+        std::ostringstream log;
+        log << "HAZE: edge=" << g_haze.edge / 100.0 << "m start=" << start / 100.0
+            << "m camera height=" << camera->origin.z / 100.0 << "m colour=" << g_haze.wantedColour[0] << ","
+            << g_haze.wantedColour[1] << "," << g_haze.wantedColour[2] << " density=" << density
+            << " falloff=" << falloff * 1000.0;
+        write_status(log.str());
+    }
+}
+
+bool resolve_haze() {
+    using RC::Unreal::UObjectGlobals::StaticFindObject;
+    const auto offset = [](const wchar_t* owner, const wchar_t* name, int size, std::size_t& out) {
+        auto* type = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, owner);
+        auto* property = type ? type->GetPropertyByNameInChain(name) : nullptr;
+        if (!property || property->GetSize() != size) return false;
+        out = static_cast<std::size_t>(property->GetOffset_Internal());
+        return true;
+    };
+    const auto function = [](const wchar_t* name, std::size_t size) -> RC::Unreal::UFunction* {
+        auto* found = StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, name);
+        return found && parameter_bytes(found) == size ? found : nullptr;
+    };
+    constexpr auto kFog = L"/Script/Engine.ExponentialHeightFogComponent";
+    g_haze.setDensity = function(L"/Script/Engine.ExponentialHeightFogComponent:SetFogDensity", 4);
+    g_haze.setFalloff = function(L"/Script/Engine.ExponentialHeightFogComponent:SetFogHeightFalloff", 4);
+    g_haze.setStart = function(L"/Script/Engine.ExponentialHeightFogComponent:SetStartDistance", 4);
+    g_haze.setOpacity = function(L"/Script/Engine.ExponentialHeightFogComponent:SetFogMaxOpacity", 4);
+    g_haze.setCutoff = function(L"/Script/Engine.ExponentialHeightFogComponent:SetFogCutoffDistance", 4);
+    g_haze.setColour = function(L"/Script/Engine.ExponentialHeightFogComponent:SetFogInscatteringColor", 16);
+    g_haze.getLocation = function(L"/Script/Engine.SceneComponent:K2_GetComponentLocation", 24);
+    g_haze.ready =
+        offset(L"/Script/SkiResortSimulator.ClayEnvironmentController", L"HeightFog", 8, g_haze.fog) &&
+        offset(L"/Script/Engine.ExponentialHeightFog", L"Component", 8, g_haze.component) &&
+        offset(L"/Script/SkiResortSimulator.ClayEnvironmentController", L"AutoExposureMinEV100", 4, g_haze.darkest) &&
+        offset(L"/Script/SkiResortSimulator.ClayEnvironmentController", L"AutoExposureMaxEV100", 4, g_haze.brightest) &&
+        offset(kFog, L"FogDensity", 4, g_haze.density) && offset(kFog, L"FogHeightFalloff", 4, g_haze.falloff) &&
+        offset(kFog, L"StartDistance", 4, g_haze.start) && offset(kFog, L"FogMaxOpacity", 4, g_haze.opacity) &&
+        offset(kFog, L"FogCutoffDistance", 4, g_haze.cutoff) &&
+        offset(kFog, L"FogInscatteringLuminance", 16, g_haze.colour) &&
+        g_haze.setDensity && g_haze.setFalloff && g_haze.setStart && g_haze.setOpacity && g_haze.setCutoff &&
+        g_haze.setColour && g_haze.getLocation && g_world.projectionReady;
+    return g_haze.ready;
+}
+
 // Holds a value of the game's for as long as it is in scope.
 template <typename T>
 struct Borrowed {
@@ -7196,6 +7649,7 @@ void __fastcall hooked_sky_tick(std::uintptr_t controller, float deltaSeconds) {
     const Borrowed<std::uintptr_t> moods(controller + kSkyMoods, 0);
     const Borrowed<std::uint64_t> pick(controller + kSkyMoodPick, ~std::uint64_t{0});
     g_originalSkyTick(controller, deltaSeconds);
+    apply_haze(); // in case the game set its fog again
 }
 
 void __fastcall hooked_weather_picture(std::uintptr_t weather) {
@@ -7268,6 +7722,7 @@ void end_clear_sky() {
     for (const auto& [effect, actor] : g_sky.putAway)
         if (ground_object_alive(effect)) show_weather_effect(effect, actor, true);
     g_sky.putAway.clear();
+    release_haze();
     write_status("SKY: real time and weather shown again");
 }
 
@@ -7477,6 +7932,148 @@ bool hold_look_camera(std::uintptr_t mapWidget) {
 }
 
 // Every frame while the map is open.
+// --- Map tilt --------------------------------------------------------------------
+// The map lets the camera pan and zoom but keeps the angle of the view it flew to.
+// Here keys tilt it. The camera keeps its own pitch, yaw and roll, which it turns
+// to in every frame, but they are not in the reflection data: they are found by
+// matching the camera's current angle, and only used once a small test tilt has
+// moved the view. Each view starts at the game's angle.
+std::string hex(std::size_t value) {
+    std::ostringstream text;
+    text << "0x" << std::hex << value;
+    return text.str();
+}
+
+void tilt_log(const std::string& line) {
+    if (g_tilt.logs++ < 30) write_status("TILT: " + line);
+}
+
+bool game_has_focus() {
+    DWORD process = 0;
+    if (HWND window = GetForegroundWindow()) GetWindowThreadProcessId(window, &process);
+    return process == GetCurrentProcessId();
+}
+
+double angle_gap(double a, double b) {
+    const double gap = std::fmod(std::abs(a - b), 360.0);
+    return std::min(gap, 360.0 - gap);
+}
+
+void update_map_tilt(std::uintptr_t mapWidget, float deltaSeconds) {
+    constexpr double kRate = 30.0;                   // degrees per second
+    constexpr double kMostUp = 20.0, kMostDown = 15.0;
+    constexpr double kFlattest = -5.0, kSteepest = -85.0;
+    constexpr double kTrial = 0.5;
+    struct Rotation { double pitch, yaw, roll; };
+    if (!g_tilt.ready || g_mapTilt != 1 || map_left_alone() || !mapWidget) return;
+    std::int32_t face = -1;
+    read_at(mapWidget + 0x5E0, face);
+    if (face != g_tilt.face) {
+        g_tilt.face = face;
+        g_tilt.offset = 0.0;
+    }
+    constexpr double kDegreesPerPixel = 0.12;
+    double input = 0.0; // degrees; more is flatter
+    const bool focused = game_has_focus();
+    const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+    if (focused) {
+        if (down('R') || down(VK_PRIOR)) input += kRate * deltaSeconds;
+        if (down('F') || down(VK_NEXT)) input -= kRate * deltaSeconds;
+    }
+    // Dragging with the right mouse button, as the game's camera does elsewhere.
+    POINT mouse{};
+    const bool dragging = focused && down(VK_RBUTTON) && GetCursorPos(&mouse);
+    if (dragging && g_tilt.dragging) input += (g_tilt.mouse.y - mouse.y) * kDegreesPerPixel;
+    g_tilt.dragging = dragging;
+    g_tilt.mouse = mouse;
+    // Without input nothing changes: the camera keeps the pitch it was given.
+    if (input == 0.0 && (g_tilt.confirmed || !g_tilt.field)) return;
+
+    auto* widget = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
+    RC::Unreal::UObject* player = nullptr;
+    widget->ProcessEvent(g_world.getOwningPlayer, &player);
+    CameraManagerParams manager{widget, 0, 0, nullptr};
+    g_world.gameplay->ProcessEvent(g_world.getCameraManager, &manager);
+    RC::Unreal::UObject* pawn = nullptr;
+    if (player) player->ProcessEvent(g_tilt.getPawn, &pawn);
+    if (!manager.result || !pawn || !pawn->IsA(g_tilt.pawnClass)) return;
+    Vector3D view{}; // pitch, yaw, roll
+    manager.result->ProcessEvent(g_world.getCameraRotation, &view);
+    const auto address = reinterpret_cast<std::uintptr_t>(pawn);
+    if (address != g_tilt.pawn) {
+        const auto logs = g_tilt.logs;
+        const auto keep = std::make_pair(g_tilt.getPawn, g_tilt.pawnClass);
+        g_tilt = {};
+        std::tie(g_tilt.getPawn, g_tilt.pawnClass) = keep;
+        g_tilt.ready = true;
+        g_tilt.logs = logs;
+        g_tilt.pawn = address;
+        g_tilt.face = face;
+    }
+    const auto write_pitch = [&](double pitch) {
+        return safe_copy(reinterpret_cast<void*>(address + g_tilt.field), &pitch, sizeof(pitch));
+    };
+
+    if (!g_tilt.field) {
+        if (input <= 0.0 || std::abs(view.x) < 1.0) return;
+        constexpr std::size_t kFrom = 0x300, kTo = 0xC00;
+        int matches = 0;
+        for (std::size_t at = kFrom; at + sizeof(Rotation) <= kTo; at += 8) {
+            Rotation r{};
+            if (g_tilt.rejected.count(at) || !read_at(address + at, r) ||
+                std::abs(r.pitch - view.x) > 0.02 || angle_gap(r.yaw, view.y) > 0.02 ||
+                std::abs(r.roll - view.z) > 0.02) continue;
+            if (!matches++) g_tilt.field = at;
+        }
+        if (!g_tilt.field) {
+            tilt_log("camera angle not found; pitch=" + std::to_string(view.x));
+            g_tilt.ready = false; // not again until the game restarts
+            return;
+        }
+        Rotation r{};
+        read_at(address + g_tilt.field, r);
+        g_tilt.trialFrom = r.pitch;
+        g_tilt.trialTo = r.pitch + kTrial;
+        g_tilt.trialFrames = 1;
+        write_pitch(g_tilt.trialTo);
+        tilt_log("testing +" + hex(g_tilt.field) + " of " + std::to_string(matches) +
+                 " matches, pitch=" + std::to_string(r.pitch));
+        return;
+    }
+    Rotation r{};
+    if (!read_at(address + g_tilt.field, r)) return;
+    if (!g_tilt.confirmed) {
+        if (std::abs(view.x - g_tilt.trialTo) < 0.05) {
+            g_tilt.confirmed = true;
+            g_tilt.base = g_tilt.trialFrom;
+            g_tilt.offset = kTrial;
+            g_tilt.written = r.pitch;
+            tilt_log("view follows +" + hex(g_tilt.field) + " after " +
+                     std::to_string(g_tilt.trialFrames) + " frames");
+        } else if (++g_tilt.trialFrames > 8) {
+            if (std::abs(r.pitch - g_tilt.trialTo) < 1e-9) write_pitch(g_tilt.trialFrom);
+            tilt_log("view does not follow +" + hex(g_tilt.field) + "; camera pitch=" +
+                     std::to_string(view.x) + " field pitch=" + std::to_string(r.pitch));
+            g_tilt.rejected.insert(g_tilt.field);
+            g_tilt.field = 0;
+            return;
+        } else {
+            return;
+        }
+    }
+    if (r.pitch != g_tilt.written) { // the game turned the camera itself: start again from there
+        if (g_tilt.offset != 0.0 && g_tilt.gameMoves++ < 10)
+            tilt_log("game changed pitch from " + std::to_string(g_tilt.written) + " to " +
+                     std::to_string(r.pitch) + " with tilt " + std::to_string(g_tilt.offset));
+        g_tilt.base = g_tilt.written = r.pitch;
+        g_tilt.offset = 0.0;
+        if (input == 0.0) return;
+    }
+    g_tilt.offset = std::clamp(g_tilt.offset + input, -kMostDown, kMostUp);
+    const double pitch = std::clamp(g_tilt.base + g_tilt.offset, kSteepest, kFlattest);
+    if (pitch != r.pitch && write_pitch(pitch)) g_tilt.written = pitch;
+}
+
 void update_map_look(std::uintptr_t mapWidget, float deltaSeconds) {
     if (!g_look.ready) return;
     const bool wanted = g_mapLook > 0;
@@ -7492,6 +8089,7 @@ void update_map_look(std::uintptr_t mapWidget, float deltaSeconds) {
         }
     }
     update_clear_sky(mapWidget);
+    if (g_sky.on) update_haze(mapWidget, deltaSeconds);
     const int style = wanted ? g_mapLook - 1 : g_look.style;
     const float step = std::clamp(deltaSeconds, 0.f, 0.1f) / 0.6f;
     const float level = std::clamp(g_look.level + (wanted ? step : -step), 0.f, 1.f);
@@ -8200,6 +8798,13 @@ public:
             return;
         }
         g_paintArea = reinterpret_cast<PaintAreaFn>(area);
+        // Terrain parks behind mountains. Optional.
+        if (MH_CreateHook(reinterpret_cast<void*>(area), reinterpret_cast<void*>(&hooked_paint_area),
+                          reinterpret_cast<void**>(&g_originalPaintArea)) == MH_OK) {
+            m_viewHooks.push_back(reinterpret_cast<void*>(area));
+            if (MH_EnableHook(reinterpret_cast<void*>(area)) != MH_OK) g_originalPaintArea = nullptr;
+        }
+        if (!g_originalPaintArea) write_status("WARNING: Terrain parks will show through mountains.");
         g_paintStrokeLayerAddress = reinterpret_cast<void*>(paint);
         m_layerHookCreated = MH_CreateHook(g_paintStrokeLayerAddress,
             reinterpret_cast<void*>(&hooked_paint_stroke_layer),
@@ -8420,6 +9025,9 @@ public:
                  reinterpret_cast<void**>(&g_originalWeatherPicture));
         write_status(g_sky.ready ? "Clear sky for the Painted look: ready"
                                  : "WARNING: The Painted look keeps the real time and weather.");
+        if (g_sky.ready)
+            write_status(resolve_haze() ? "Painted distance: ready"
+                                        : "WARNING: The Painted look leaves the game's fog alone.");
     }
 
     // Closing times, facility symbols and run totals. Each is optional.
