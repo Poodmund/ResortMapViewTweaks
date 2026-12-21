@@ -76,6 +76,8 @@ In most of the options under Custom, the value Default means the game's own look
 | Lift name position | Default, Along lift | Along lift |
 | Last lift time | Default, Shown | Shown |
 | Hub facility symbols | Default, Shown | Shown |
+| Hub signs | Default, Ticket offices | Ticket offices |
+| Altitude markers | Default, Hidden | Hidden |
 | Hub/lift names | Default, Always shown | Default |
 | Easiest way down | Default, Shown | Shown |
 | Lines behind hills | Default, Hidden | Hidden |
@@ -106,6 +108,8 @@ The options in more detail:
 - **Lift name position: Along lift** turns each lift's name plate onto the lift's line.
 - **Last lift time: Shown** adds each lift's closing time after its name, in the clock format chosen in the game's settings. Lifts that run day and night have none. Like the game's lift symbols, the times are left out when you zoom far out.
 - **Hub facility symbols: Shown** adds symbols after each hub's altitude for the buildings there: tickets, ski rental, ski school, ski patrol, food, après-ski, lodging and shops. A building counts even while it is closed. Like the game's lift symbols, they are left out when you zoom far out.
+- **Hub signs: Ticket offices** gives hubs with a ticket office a dark sign with light text, like those of lifts. Other hubs show their name, altitude and symbols as dark text with a light edge, so the places to start from stand out. If a lift ends there, on a summit or ridge, that text sits just above the hub, clear of the lifts and trails that start there. Signs and text use the same two colours as bowl names. Default keeps the game's brown sign for every hub.
+- **Altitude markers: Hidden** removes the game's small light altitude markers from peaks. Hubs still show their altitude.
 - **Hub/lift names: Always shown** shows hub and lift names from all sides of the resort. Default leaves the choice to the game, which only names those it lists for the current side, even if others are in plain view.
 - **Easiest way down: Shown** lights up the gentlest way to ski from a hub when you point at its name, and fades the other trails. It goes to a hub with a ticket office, or the lowest hub you can ski to if there is none. Open trails come before closed ones, and the hardest trails are avoided first, however much longer that makes the way. Nothing is lit for a hub that has a ticket office itself.
 - **Lines behind hills: Hidden** leaves out the parts of trails and lifts that are behind a mountain, and hides the names of trails, lifts and hubs there, also with Hub/lift names: Always shown. A terrain park's area goes when most of it is behind a mountain, and fades where a little of it is. Very short stretches stay faint, so that a small bump does not break a line. Default draws all of them faintly and keeps the names, as the game does.
@@ -164,6 +168,8 @@ Everything up to `map_tilt` can be changed in the game's settings; the last four
 | `lift_name_position` | `default`, `along lift` | `along lift` | Position of lift names. |
 | `last_lift_times` | `default`, `shown` | `shown` | Closing time beside each lift's name. |
 | `hub_facilities` | `default`, `shown` | `shown` | Symbols beside hub altitudes for what is there. |
+| `hub_signs` | `default`, `ticket offices` | `ticket offices` | Dark signs, only for hubs with a ticket office. |
+| `altitude_markers` | `default`, `hidden` | `hidden` | The game's small altitude markers on peaks. |
 | `hub_lift_names` | `default`, `always shown` | `default` | Which hub and lift names show. |
 | `easiest_way_down` | `default`, `shown` | `shown` | Light up the gentlest way down from the hub under the mouse. |
 | `covered_lines` | `default`, `hidden` | `hidden` | Parts of trails and lifts behind a mountain, names there, and terrain parks mostly behind one. |

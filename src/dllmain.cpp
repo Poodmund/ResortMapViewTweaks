@@ -3,6 +3,7 @@
 // Customises bowl centreline strokes and name labels in the Resort Map view.
 
 #include <Windows.h>
+#include <intrin.h>
 #include <MinHook.h>
 #include <Mod/CppUserModBase.hpp>
 #include <LuaMadeSimple/LuaMadeSimple.hpp>
@@ -750,6 +751,13 @@ last_lift_times = shown
 ; default, shown.
 hub_facilities = shown
 
+; The signs behind hub names: default (brown, for every hub), ticket offices (dark
+; like lift names, only for hubs with a ticket office; the others are plain text).
+hub_signs = ticket offices
+
+; The game's small altitude markers on peaks: default, hidden.
+altitude_markers = hidden
+
 ; Which hub and lift names show: default (the game's choice for each side of the
 ; resort), always shown (from all sides).
 hub_lift_names = default
@@ -887,6 +895,8 @@ std::atomic<int> g_ungroomedStyle{0};   // 1 = dotted
 std::atomic<int> g_nightStyle{1};       // 1 = glow
 std::atomic<int> g_liftTimes{1};        // 1 = shown
 std::atomic<int> g_areaFacilities{1};   // 1 = shown
+std::atomic<int> g_hubSigns{1};         // 1 = dark, only for hubs with a ticket office
+std::atomic<int> g_altitudeMarkers{1};  // 1 = hidden
 std::atomic<int> g_placeNames{0};       // hub and lift names: 1 = always shown
 std::atomic<int> g_mapLook{2};          // 1 = bright, 2 = painted
 std::atomic<int> g_easiestWay{1};       // 1 = shown for the hub under the mouse
@@ -908,6 +918,8 @@ const ChoiceSetting kChoiceSettings[] = {
     {"night_skiing", {"default", "glow"}, 1, &g_nightStyle},
     {"last_lift_times", {"default", "shown"}, 1, &g_liftTimes},
     {"hub_facilities", {"default", "shown"}, 1, &g_areaFacilities},
+    {"hub_signs", {"default", "ticket offices"}, 1, &g_hubSigns},
+    {"altitude_markers", {"default", "hidden"}, 1, &g_altitudeMarkers},
     {"hub_lift_names", {"default", "always shown"}, 0, &g_placeNames},
     {"easiest_way_down", {"default", "shown"}, 1, &g_easiestWay},
     {"covered_lines", {"default", "hidden"}, 1, &g_coveredLines},
@@ -1697,7 +1709,7 @@ bool apply_plain_dark_text(RC::Unreal::UObject* widget) {
     return true;
 }
 
-bool apply_outlined_map_text(std::uintptr_t ptr, bool inverted) {
+bool apply_outlined_map_text(std::uintptr_t ptr, bool inverted, std::int32_t leastOutline = 2) {
     if (!ptr || !g_textBlockClass || !g_setFontFn || !g_setColorFn) return false;
     auto* widget = reinterpret_cast<RC::Unreal::UObject*>(ptr);
     if (!widget->IsA(g_textBlockClass)) return false;
@@ -1707,7 +1719,7 @@ bool apply_outlined_map_text(std::uintptr_t ptr, bool inverted) {
     std::int32_t outlineSize = 0;
     std::memcpy(&outlineSize, font.data() + g_layout.fontOutlineSize, sizeof(outlineSize));
     if (outlineSize < 0 || outlineSize > 16) return false;
-    outlineSize = std::max(outlineSize, 2);
+    outlineSize = std::max(outlineSize, leastOutline);
     std::memcpy(font.data() + g_layout.fontOutlineSize, &outlineSize, sizeof(outlineSize));
     const auto& outline = inverted ? g_darkColor : g_lightColor;
     std::memcpy(font.data() + g_layout.fontOutlineColor, outline.data(), sizeof(float) * 4);
@@ -2070,8 +2082,14 @@ bool prime_box_text(RC::Unreal::UObject* textWidget) {
 // records identity or primes text styling before the canvas receives each label.
 // The callback never suppresses or replaces UWidgets: it leaves layout,
 // ownership and source-index-associated native placement with the game.
+std::uintptr_t g_peakMarkerReturn = 0; // where the game goes on after adding a peak's altitude
+void empty_peak_marker(RC::Unreal::UObject* marker);
+
 std::uintptr_t __fastcall hooked_add_map_label(std::uintptr_t panel,
                                                 std::uintptr_t child) {
+    if (child && g_altitudeMarkers == 1 && g_peakMarkerReturn &&
+        reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == g_peakMarkerReturn)
+        empty_peak_marker(reinterpret_cast<RC::Unreal::UObject*>(child));
     if (panel && child && g_captureMapAttachments.load(std::memory_order_relaxed) &&
         panel == g_activeLabelCanvas.load(std::memory_order_relaxed)) {
         std::lock_guard<std::mutex> lock(g_mapAttachmentMutex);
@@ -4333,8 +4351,9 @@ struct InformationApi {
 using Guid = std::array<std::uint64_t, 2>;
 std::map<Guid, float> g_liftClosing;             // by the lift's ID
 std::map<Guid, std::uint32_t> g_areaCapabilities; // by the area's ID
+bool g_facilitiesKnown = false;                  // an area not in that list has no facilities
 std::vector<std::byte> g_symbolFont;             // from the current map's lift labels
-int g_liftTimesAdded = 0, g_areasSeen = 0, g_areasMarked = 0;
+int g_liftTimesAdded = 0, g_areasSeen = 0, g_areasMarked = 0, g_signsRemoved = 0, g_peaksHidden = 0;
 std::atomic<unsigned int> g_informationPasses{0}, g_totalPasses{0};
 
 // Area records in the map's content: ID, then the corners of a bounding box.
@@ -4359,7 +4378,8 @@ void refresh_resort_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext
     g_liftClosing.clear();
     g_areaCapabilities.clear();
     g_symbolFont.clear();
-    g_liftTimesAdded = g_areasSeen = g_areasMarked = 0;
+    g_facilitiesKnown = false;
+    g_liftTimesAdded = g_areasSeen = g_areasMarked = g_signsRemoved = g_peaksHidden = 0;
     if (!mapWidget || !sourceContext || !(g_info.liftsReady || g_info.buildingsReady)) return;
     WorldSubsystemParams params{reinterpret_cast<RC::Unreal::UObject*>(mapWidget),
                                 g_info.registryClass, nullptr};
@@ -4389,7 +4409,8 @@ void refresh_resort_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext
     ArrayHeader areas{};
     struct Area { Guid id; Vector3D low, high; };
     std::vector<Area> known;
-    if (g_info.buildingsReady && (g_areaFacilities == 1 || g_easiestWay == 1) &&
+    if (g_info.buildingsReady &&
+        (g_areaFacilities == 1 || g_easiestWay == 1 || g_hubSigns == 1) &&
         read_at(sourceContext + kAreaRecordsOffset, areas) && areas.data &&
         areas.num > 0 && areas.num <= 1024 && areas.max >= areas.num) {
         for (std::int32_t i = 0; i < areas.num; ++i) {
@@ -4429,6 +4450,7 @@ void refresh_resort_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext
             g_areaCapabilities[nearest->id] |= capabilities;
             ++byPlace;
         });
+        g_facilitiesKnown = buildings > 0;
     }
     if (g_informationPasses.load() < 6)
         write_status("RESORT: lifts_with_closing_time=" + std::to_string(g_liftClosing.size()) +
@@ -4442,6 +4464,8 @@ void report_map_information() {
         write_status("INFORMATION: lift_times=" + std::to_string(g_liftTimesAdded) +
                      " areas=" + std::to_string(g_areasSeen) +
                      " areas_with_symbols=" + std::to_string(g_areasMarked) +
+                     " signs_removed=" + std::to_string(g_signsRemoved) +
+                     " altitude_markers_hidden=" + std::to_string(g_peaksHidden) +
                      " symbol_font=" + (g_symbolFont.empty() ? "missing" : "found"));
 }
 
@@ -4538,16 +4562,86 @@ std::uintptr_t __fastcall hooked_make_lift_label(std::uintptr_t mapWidget, std::
     return result;
 }
 
+// The altitude on a peak. The game still places it among the other labels, so
+// leave it without any size to keep it from pushing names aside.
+void empty_peak_marker(RC::Unreal::UObject* marker) {
+    if (!g_borderClass || !g_borderSetPaddingFn || !g_along.setVisibility ||
+        !marker->IsA(g_borderClass)) return;
+    if (auto* text = child_at(marker, 0)) set_widget_visibility(text, kCollapsed);
+    MarginParam none{};
+    marker->ProcessEvent(g_borderSetPaddingFn, &none);
+    set_widget_visibility(marker, kCollapsed);
+    ++g_peaksHidden;
+}
+
+// Without a sign the small texts need more weight: all but the name become larger.
+void outline_hub_texts(RC::Unreal::UObject* widget, const RC::Unreal::UObject* name, int depth = 0) {
+    constexpr float kLarger = 1.15f;
+    constexpr std::int32_t kOutline = 3;
+    if (!widget || depth > 6) return;
+    if (widget->IsA(g_textBlockClass)) {
+        std::vector<std::byte> font;
+        if (widget != name && copy_text_font(widget, font)) {
+            const float height = font_height(font) * kLarger;
+            std::memcpy(font.data() + g_info.fontHeight, &height, sizeof(height));
+            widget->ProcessEvent(g_setFontFn, font.data());
+        }
+        apply_outlined_map_text(reinterpret_cast<std::uintptr_t>(widget), false, kOutline);
+        return;
+    }
+    const auto count = std::min(child_count(widget), 16);
+    for (std::int32_t i = 0; i < count; ++i) outline_hub_texts(child_at(widget, i), name, depth + 1);
+}
+
+// Takes the sign from behind a hub's texts, which become dark with a light edge.
+void remove_hub_sign(RC::Unreal::UObject* label) {
+    if (!g_borderClass || !g_borderSetBrushFn || !g_layout.ready || !label->IsA(g_borderClass)) return;
+    const auto* original = label->GetValuePtrByPropertyNameInChain<void>(STR("Background"));
+    std::vector<std::byte> brush(g_layout.brushSize);
+    if (!original || !safe_copy(brush.data(), original, brush.size())) return;
+    brush[g_layout.brushDrawAs] = std::byte{0}; // ESlateBrushDrawType::NoDrawType
+    label->ProcessEvent(g_borderSetBrushFn, brush.data());
+    outline_hub_texts(label, find_text(label, false)); // the name comes first
+    ++g_signsRemoved;
+}
+
+void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& color, bool outline,
+                  int& changed, int depth = 0);
+
+// The sign in the dark colour with light texts, so that it goes with the lift names.
+void darken_hub_sign(RC::Unreal::UObject* label) {
+    if (!g_borderClass || !g_borderSetBrushFn || !g_layout.ready || !label->IsA(g_borderClass)) return;
+    const auto* original = label->GetValuePtrByPropertyNameInChain<void>(STR("Background"));
+    std::vector<std::byte> brush(g_layout.brushSize);
+    if (!original || !safe_copy(brush.data(), original, brush.size())) return;
+    std::memcpy(brush.data() + g_layout.brushTintColor, g_darkColor.data(), sizeof(float) * 4);
+    brush[g_layout.brushTintRule] = std::byte{0}; // ESlateColorStylingMode::UseColor_Specified
+    label->ProcessEvent(g_borderSetBrushFn, brush.data());
+    int changed = 0;
+    colour_texts(label, g_lightColor, false, changed);
+}
+
+void add_facility_symbols(RC::Unreal::UObject* label, const Guid& id, bool onSign);
+
 std::uintptr_t __fastcall hooked_make_area_label(std::uintptr_t mapWidget, std::uintptr_t area,
                                                  const RC::Unreal::FText* elevation) {
     const auto result = g_originalMakeAreaLabel(mapWidget, area, elevation);
     auto* label = reinterpret_cast<RC::Unreal::UObject*>(result);
     ++g_areasSeen;
     Guid id{};
-    if (g_areaFacilities != 1 || !label || !area || g_symbolFont.empty() || !read_at(area, id))
-        return result;
+    if (!label || !area || !read_at(area, id)) return result;
+    const auto found = g_areaCapabilities.find(id);
+    const bool onSign = g_hubSigns != 1 || !g_facilitiesKnown ||
+        (found != g_areaCapabilities.end() && (found->second & kTicketOffice));
+    if (g_areaFacilities == 1 && !g_symbolFont.empty()) add_facility_symbols(label, id, onSign);
+    if (!onSign) remove_hub_sign(label);
+    else if (g_hubSigns == 1) darken_hub_sign(label);
+    return result;
+}
+
+void add_facility_symbols(RC::Unreal::UObject* label, const Guid& id, bool onSign) {
     const auto capabilities = g_areaCapabilities.find(id);
-    if (capabilities == g_areaCapabilities.end()) return result;
+    if (capabilities == g_areaCapabilities.end()) return;
     std::vector<const wchar_t*> symbols;
     for (const auto& facility : kFacilitySymbols)
         if (capabilities->second & facility.capability) symbols.push_back(facility.symbol);
@@ -4555,11 +4649,12 @@ std::uintptr_t __fastcall hooked_make_area_label(std::uintptr_t mapWidget, std::
     auto* name = child_at(column, 0);
     auto* altitude = child_count(column) == 2 ? child_at(column, 1) : nullptr;
     auto* nameText = find_text(name, false);
-    if (symbols.empty() || !nameText) return result;
+    if (symbols.empty() || !nameText) return;
 
     // One row if it fits, otherwise two of about the same width. Widgets have no
     // size yet at this point, so count in symbols: the altitude is as wide as three.
-    constexpr float kHeight = 13.f, kSpacing = 4.f;
+    constexpr float kHeight = 13.f;
+    const float spacing = onSign ? 4.f : 6.f; // room for the light edges
     constexpr std::size_t kWidest = 7;
     const std::size_t lead = altitude ? 3 : 0;
     const std::size_t firstRow = symbols.size() + lead <= kWidest
@@ -4581,27 +4676,26 @@ std::uintptr_t __fastcall hooked_make_area_label(std::uintptr_t mapWidget, std::
         slot->ProcessEvent(g_info.padInRow, &margin);
     };
     auto* row = add_row();
-    if (!row) return result;
+    if (!row) return;
     if (altitude) {
-        // "2,100 m - " and then the symbols. Adding a widget to a box takes it
-        // out of the one it was in.
+        // "2,100 m - " and then the symbols; no dash without a sign. Adding a widget
+        // to a box takes it out of the one it was in.
         auto* altitudeText = find_text(altitude, false);
         std::vector<std::byte> font;
         CanvasAddChildParams move{altitude, nullptr};
         row->ProcessEvent(g_info.addChild, &move);
         place(move.result, 0.f);
-        if (altitudeText && copy_text_font(altitudeText, font)) {
+        if (onSign && altitudeText && copy_text_font(altitudeText, font)) {
             const float height = font_height(font);
-            place(add_text(row, altitudeText, std::move(font), height, 1.f, L"-"), kSpacing);
+            place(add_text(row, altitudeText, std::move(font), height, 1.f, L"-"), spacing);
         }
     }
     for (std::size_t i = 0; i < symbols.size(); ++i) {
         if (i == firstRow && !(row = add_row())) break;
-        const float left = child_count(row) ? kSpacing : 0.f;
+        const float left = child_count(row) ? spacing : 0.f;
         place(add_text(row, nameText, g_symbolFont, kHeight, 1.f, symbols[i]), left);
     }
     ++g_areasMarked;
-    return result;
 }
 
 // The game's legend has a row for each difficulty: a symbol and its name. Put
@@ -5164,7 +5258,7 @@ bool highlight_way_down(std::uintptr_t mapWidget) {
 
 // --- Trail names in their trail's colour --------------------------------------
 void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& color, bool outline,
-                  int& changed, int depth = 0) {
+                  int& changed, int depth) {
     if (!widget || depth > 6) return;
     if (widget->IsA(g_textBlockClass)) {
         std::vector<std::byte> font;
@@ -5671,6 +5765,7 @@ private:
 };
 void hide_covered_labels(std::uintptr_t mapWidget);
 void hide_covered_places(std::uintptr_t mapWidget);
+void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 
 void update_area_sight(std::uintptr_t mapWidget);
 
@@ -5719,6 +5814,7 @@ double __fastcall hooked_full_map_rebuild(std::uintptr_t mapWidget,
     report_map_information();
     update_legend_totals(mapWidget);
     update_legend_length(mapWidget, a2);
+    raise_summit_labels(mapWidget, a2);
     find_checked_labels(mapWidget, a2);
     hide_covered_labels(mapWidget);
     g_captureMapAttachments.store(false, std::memory_order_release);
@@ -6779,6 +6875,145 @@ void hide_covered_places(std::uintptr_t mapWidget) {
             behind_terrain(context, eye, item.anchor, kRidgeMargin))
             set_widget_visibility(label.widget, kHidden);
     });
+}
+
+// --- Hubs on summits ------------------------------------------------------------
+// The game centres a hub's label on the hub. On a summit or a ridge every line
+// runs down from there, so a label without a sign is clearer just above it. On a
+// slope, or where only trails pass, lines come from above as well: the label stays.
+struct HubGround { Vector3D centre{}; bool summit = false; };
+std::map<Guid, HubGround> g_hubGrounds; // by the hub's ID
+
+// On a summit or ridge the ground around is lower in most directions; on a
+// slope it is lower in about half of them.
+bool stands_on_summit(RC::Unreal::UObject* context, const Vector3D& centre, const std::string& name) {
+    constexpr int kDirections = 16;
+    constexpr double kDistances[] = {10000.0, 15000.0, 20000.0, 30000.0, 40000.0};
+    constexpr double kLevel = 0.03;       // a gentler slope than this counts as level
+    constexpr double kMostlyLower = 0.66; // share of the ground around that has to be lower
+    const double here = ground_height(context, centre.x, centre.y);
+    if (here == 0.0) return false;
+    double lower = 0.0, known = 0.0;
+    std::string profile;
+    for (const double distance : kDistances) {
+        profile += " | " + std::to_string(static_cast<int>(distance / 100.0)) + "m:";
+        for (int i = 0; i < kDirections; ++i) {
+            const double angle = i * 2.0 * 3.14159265358979323846 / kDirections;
+            const double height = ground_height(context, centre.x + distance * std::cos(angle),
+                                                centre.y + distance * std::sin(angle));
+            if (height == 0.0) { profile += " -"; continue; } // no terrain there
+            const double rise = height - here;
+            known += 1.0;
+            lower += rise < -kLevel * distance ? 1.0 : rise <= kLevel * distance ? 0.5 : 0.0;
+            profile += " " + std::to_string(static_cast<int>(std::lround(rise / 100.0)));
+        }
+    }
+    const double share = known > 0.0 ? lower / known : 0.0;
+    const bool summit = share >= kMostlyLower;
+    write_status("SUMMIT " + std::string(summit ? "yes " : "no  ") + name + " lower=" +
+                 std::to_string(static_cast<int>(std::lround(share * 100.0))) + "%" + profile);
+    return summit;
+}
+
+// Runs right after the game has placed the labels. It keeps each label's box and
+// its distance from the hub, and uses those when the camera moves and to find the
+// name under the mouse, so change them along with the widget.
+void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
+    constexpr std::uintptr_t kTopOffset = 0x10, kBottomOffset = 0x20, kDistanceOffset = 0x50;
+    constexpr double kClearance = 5.0; // above the hub: room for the station's symbol
+    ArrayHeader areas{}, records{}, items{};
+    std::vector<PlacedLabel> placed;
+    RC::Unreal::UObject* canvas = nullptr;
+    if (g_hubSigns != 1 || !g_facilitiesKnown || !g_along.ready || !g_ground.terrain ||
+        !g_ground.height || !mapWidget || !sourceContext ||
+        !read_at(sourceContext + kAreaRecordsOffset, areas) || !areas.data || areas.num < 1 ||
+        areas.num > 1024 || areas.max < areas.num ||
+        !read_at(sourceContext + 0x70, items) || !items.data || items.num < 1 ||
+        items.num > kMaxSourceRecords || items.max < items.num || !read_placed_labels(mapWidget, placed) ||
+        !read_at(mapWidget + kMapPlacedLabelsOffset, records) ||
+        records.num != static_cast<std::int32_t>(placed.size()) ||
+        !read_at(mapWidget + kMapLabelCanvasOffset, canvas) || !canvas ||
+        !canvas->IsA(g_panelWidgetClass)) return;
+    auto* context = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
+    const auto children = canvas_children(canvas);
+    const auto viewport = map_viewport(mapWidget);
+    const auto is_lift = [&](std::int32_t index) {
+        std::uint8_t shape = 0xFF;
+        return index >= 0 && index < items.num &&
+               read_at(items.data + static_cast<std::uintptr_t>(index) * kSourceRecordBytes, shape) && shape == 1;
+    };
+    std::vector<Vector3D> stations; // both ends of every lift
+    for (std::int32_t i = 0; i < items.num; ++i) {
+        ArrayHeader points{};
+        Vector3D first{}, last{};
+        if (!is_lift(i) ||
+            !read_at(items.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes + 24, points) ||
+            !points.data || points.num < 2 || points.num > 16384 || !read_at(points.data, first) ||
+            !read_at(points.data + static_cast<std::uintptr_t>(points.num - 1) * sizeof(Vector3D), last)) continue;
+        stations.push_back(first);
+        stations.push_back(last);
+    }
+    const auto has_station = [&](std::uintptr_t area) {
+        constexpr double kMargin = 2000.0; // 20 m around the hub's box
+        Vector3D low{}, high{};
+        return read_at(area + kAreaBoxOffset, low) &&
+               read_at(area + kAreaBoxOffset + sizeof(Vector3D), high) &&
+               std::any_of(stations.begin(), stations.end(), [&](const Vector3D& p) {
+                   return p.x >= low.x - kMargin && p.x <= high.x + kMargin &&
+                          p.y >= low.y - kMargin && p.y <= high.y + kMargin; });
+    };
+    std::string raised, kept;
+    for (std::size_t i = 0; i < placed.size(); ++i) {
+        auto& item = placed[i];
+        if (item.category != kAreaLabel || item.index < 0 || item.index >= areas.num) continue;
+        const auto area = areas.data + static_cast<std::uintptr_t>(item.index) * kAreaRecordBytes;
+        Guid id{};
+        if (!read_at(area, id)) continue;
+        std::string name;
+        for (const wchar_t c : ftext_to_label_name(reinterpret_cast<const RC::Unreal::FText*>(area + 0x78)))
+            name.push_back(c < 128 ? static_cast<char>(c) : '?');
+        auto& ground = g_hubGrounds[id];
+        if (ground.centre.x != item.anchor.x || ground.centre.y != item.anchor.y)
+            ground = {item.anchor, stands_on_summit(context, item.anchor, name)};
+        const auto facilities = g_areaCapabilities.find(id);
+        if (!ground.summit ||
+            (facilities != g_areaCapabilities.end() && (facilities->second & kTicketOffice))) continue;
+        if (!has_station(area)) { kept += " [" + name + ": no lift]"; continue; }
+
+        const auto record = records.data + static_cast<std::uintptr_t>(i) * 104;
+        Vector2D distance{}; // from the hub to the label's top left corner
+        const double width = item.box.right - item.box.left, height = item.box.bottom - item.box.top;
+        if (!read_at(record + kDistanceOffset, distance) || !(width > 1.0) || !(height > 1.0)) continue;
+        // Leave it if the game had to put it beside or below the hub.
+        double up = distance.y + height + kClearance;
+        if (viewport) up = std::min(up, item.box.top - viewport->top - 2.0); // stay on the screen
+        if (!(up > 0.0) || up > height || distance.x > 0.0 || distance.x + width < 0.0) continue;
+        LabelBox box = item.box;
+        box.top -= up;
+        box.bottom -= up;
+        if (std::any_of(placed.begin(), placed.end(), [&](const PlacedLabel& other) {
+                return &other != &item && (other.category == kAreaLabel || is_lift(other.index)) &&
+                       box.left < other.box.right && other.box.left < box.right &&
+                       box.top < other.box.bottom && other.box.top < box.bottom; })) {
+            kept += " [" + name + ": no room]";
+            continue;
+        }
+        const auto child = children.find(static_cast<std::uint32_t>(item.handle));
+        RC::Unreal::UObject* slot = nullptr;
+        if (child == children.end() ||
+            !read_at(reinterpret_cast<std::uintptr_t>(child->second) + g_layout.widgetSlot, slot) ||
+            !slot || !slot->IsA(g_canvasSlotClass)) continue;
+        distance.y -= up;
+        safe_copy(reinterpret_cast<void*>(record + kTopOffset), &box.top, sizeof(box.top));
+        safe_copy(reinterpret_cast<void*>(record + kBottomOffset), &box.bottom, sizeof(box.bottom));
+        safe_copy(reinterpret_cast<void*>(record + kDistanceOffset), &distance, sizeof(distance));
+        Vector2D corner{box.left, box.top};
+        slot->ProcessEvent(g_along.setPosition, &corner);
+        item.box = box;
+        raised += " [" + name + " " + std::to_string(static_cast<int>(up)) + "]";
+    }
+    static std::atomic<unsigned int> reports{0};
+    if (reports.fetch_add(1) < 12) write_status("SUMMIT raised:" + raised + (kept.empty() ? "" : " left:" + kept));
 }
 
 // A bowl's area as a sheet of squares that follows the terrain and stays above
@@ -9045,6 +9280,16 @@ public:
                 "41 D1 F8 41 F7 E8 C1 FA 02",
                 g_codeSpans, g_moduleBase, hour))
             g_hourText = reinterpret_cast<HourTextFn>(hour);
+        // The call that adds a peak's altitude to the map, after its text was made.
+        std::uintptr_t peak = 0;
+        constexpr std::uintptr_t kAfterPeakCall = 0x61;
+        if (resolve_unique_signature("peak_marker_attachment",
+                "41 B8 0B 00 00 00 48 8D 85 90 00 00 00 4C 89 BD 90 00 00 00 48 89 44 24 28 "
+                "48 8B 8F C0 02 00 00 F3 44 0F 11 6C 24 20 0F 29 85 80 00 00 00 E8 ?? ?? ?? ?? "
+                "48 8B D0 49 8B CC E8 ?? ?? ?? ?? 4D 85 E4 0F 84 ?? ?? ?? ?? 83 7C 24 58 00 "
+                "0F 84 ?? ?? ?? ?? 48 8B 8F 20 05 00 00 49 8B D4 E8 ?? ?? ?? ?? 49 8B CC E8",
+                g_codeSpans, g_moduleBase, peak))
+            g_peakMarkerReturn = peak + kAfterPeakCall;
         // Area symbols need the lift hook too: it finds the game's symbol font.
         if (resolve_unique_signature("lift_label_maker",
                 "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 B8 48 81 EC 48 01 00 00 "
@@ -9072,7 +9317,8 @@ public:
         const auto state = [](bool ok) { return ok ? "ready" : "unavailable"; };
         write_status(std::string("Map information: lift times=") +
                      state(m_liftLabelHooked && g_hourText && g_info.liftsReady) +
-                     ", hub symbols=" + state(m_areaLabelHooked && g_info.buildingsReady) +
+                     ", hub symbols and signs=" + state(m_areaLabelHooked && g_info.buildingsReady) +
+                     ", altitude markers=" + state(g_peakMarkerReturn != 0) +
                      ", run totals=" + state(g_distanceText && g_info.legendRows));
     }
 
