@@ -944,6 +944,20 @@ constexpr const char* kPresetNames[] = {"painted map", "default", "custom"};
 std::atomic<int> g_preset{kPresetPainted};
 bool map_left_alone() { return g_preset == kPresetDefault; }
 
+// The distance slider: map features fade out over `width`, from `start` on. Distances
+// are level ones in the direction of the view, so that a limit does not depend on
+// where the camera is.
+struct FarLimit {
+    bool on = false;
+    double dx = 0.0, dy = 0.0, start = 0.0, width = 1.0;
+    std::uint64_t version = 0;
+    double shown(double x, double y) const { // 1 before the limit, 0 past it
+        if (!on) return 1.0;
+        const double t = std::clamp((x * dx + y * dy - start) / width, 0.0, 1.0);
+        return 1.0 - t * t * (3.0 - 2.0 * t);
+    }
+} g_farLimit;
+
 // The options that can change while the game runs, as this mod uses them.
 struct VisualSettings {
     int preset = kPresetPainted;
@@ -2172,6 +2186,23 @@ bool read_stroke_path(std::uintptr_t record, StrokePath& path) {
                    std::abs(p.x) <= 1e9 && std::abs(p.y) <= 1e9; });
 }
 
+// How strongly to draw each line of a map layer, in the order of the layer's lines.
+// Two things count, both in steps down from full: trails on slopes that face away from
+// the camera fade, and so does everything near the limit of the distance slider.
+struct LineFacing {
+    std::int32_t index = -1;
+    std::vector<Vector2D> points;       // the line's own, and more where it crosses the limit
+    std::vector<std::uint8_t> visible;  // 0 behind terrain
+    std::vector<std::uint8_t> inserted; // 1 for the added points
+    std::vector<std::uint8_t> steps;    // facing + kFacingCodes * limit
+};
+constexpr int kFacingSteps = 4, kFacingCodes = kFacingSteps + 1, kLimitSteps = 8;
+constexpr float kFacingFaintest = 0.35f;
+std::vector<LineFacing> g_lineFacing;
+std::uintptr_t g_lineFacingLayer = 0;
+void update_line_facing(std::uintptr_t mapWidget);
+
+// Past the limit of the slider a line counts as out of sight.
 std::vector<StrokePath> read_stroke_paths(std::uintptr_t layer) {
     std::vector<StrokePath> result;
     ArrayHeader strokes{};
@@ -2179,24 +2210,32 @@ std::vector<StrokePath> read_stroke_paths(std::uintptr_t layer) {
         strokes.num > 16384 || strokes.max < strokes.num) return result;
     for (int i = 0; i < strokes.num; ++i) {
         StrokePath path;
-        if (read_stroke_path(strokes.data + static_cast<std::uintptr_t>(i) * 72, path))
-            result.push_back(std::move(path));
+        if (!read_stroke_path(strokes.data + static_cast<std::uintptr_t>(i) * 72, path)) continue;
+        if (g_farLimit.on && layer == g_lineFacingLayer) {
+            if (g_coveredLines != 1) path.visible.assign(path.points.size(), 1);
+            if (g_lineFacing.size() == static_cast<std::size_t>(strokes.num)) {
+                const auto& line = g_lineFacing[static_cast<std::size_t>(i)];
+                if (line.index == path.index && !line.points.empty()) {
+                    path.points = line.points;
+                    path.visible.assign(line.points.size(), 1);
+                    for (std::size_t k = 0; k < line.points.size(); ++k)
+                        path.visible[k] = (g_coveredLines != 1 || line.visible[k]) &&
+                                          line.steps[k] / kFacingCodes * 2 < kLimitSteps;
+                }
+            }
+        }
+        result.push_back(std::move(path));
     }
     return result;
 }
 
-// How strongly to draw each line of a map layer, in steps down from full: trails on
-// slopes that face away from the camera fade. In the order of the layer's lines.
-struct LineFacing { std::int32_t index = -1; std::vector<std::uint8_t> steps; }; // one per point
-constexpr int kFacingSteps = 4;
-constexpr float kFacingFaintest = 0.35f;
-std::vector<LineFacing> g_lineFacing;
-std::uintptr_t g_lineFacingLayer = 0;
-void update_line_facing(std::uintptr_t mapWidget);
-
 // Bowl lines blanked by the hidden, soft shaded and hatched modes. Names along trails still
 // follow them.
 std::vector<StrokePath> g_hiddenBowlPaths;
+std::vector<StrokePath> g_limitedBowlPaths; // the same, out of sight past the slider's limit
+const std::vector<StrokePath>& bowl_name_paths() {
+    return g_farLimit.on ? g_limitedBowlPaths : g_hiddenBowlPaths;
+}
 
 void update_shaded_bowls(std::uintptr_t mapWidget, std::uintptr_t layer,
                          const std::vector<StrokePath>& paths);
@@ -2208,7 +2247,7 @@ std::uintptr_t __fastcall hooked_install_map_strokes(std::uintptr_t mapWidget,
     if (!mapWidget) return result;
     g_strokesInstalled = true;
     g_hiddenBowlPaths.clear();
-    update_line_facing(mapWidget);
+    g_lineFacing.clear(); // of the lines before these
 
     // The installer runs after label creation and transfers its native-owned
     // 72-byte stroke records to StrokeLayer (stroke array at +0x328).
@@ -2240,6 +2279,7 @@ std::uintptr_t __fastcall hooked_install_map_strokes(std::uintptr_t mapWidget,
         }
     }
 
+    update_line_facing(mapWidget);
     apply_map_label_style_pass(mapWidget, "stroke-install");
     return result;
 }
@@ -2620,18 +2660,17 @@ std::optional<LabelBox> map_viewport(std::uintptr_t mapWidget) {
     return LabelBox{0.0, 0.0, size.result.x / scale.result, size.result.y / scale.result};
 }
 
-// The legend panel's area in label-canvas units, if it is showing.
-std::optional<LabelBox> legend_area(std::uintptr_t mapWidget, RC::Unreal::UObject* canvas) {
+// The area of a panel on the map in label-canvas units, if it is showing.
+std::optional<LabelBox> panel_area(RC::Unreal::UObject* panel, RC::Unreal::UObject* canvas) {
     const std::size_t bytes = g_along.geometryBytes;
-    RC::Unreal::UObject* legend = nullptr;
     std::uint8_t visibility = kCollapsed;
-    if (!bytes || !canvas || !read_at(mapWidget + g_along.legendOffset, legend) || !legend ||
-        !read_at(reinterpret_cast<std::uintptr_t>(legend) + g_along.visibilityOffset, visibility) ||
+    if (!bytes || !canvas || !panel ||
+        !read_at(reinterpret_cast<std::uintptr_t>(panel) + g_along.visibilityOffset, visibility) ||
         visibility == kCollapsed || visibility == kHidden) return std::nullopt;
     // Parameters: FGeometry, then a point (if any), then the returned point.
     using Buffer = std::array<std::byte, 0x100>;
-    alignas(16) Buffer legendGeometry{}, canvasGeometry{};
-    legend->ProcessEvent(g_along.getGeometry, legendGeometry.data());
+    alignas(16) Buffer panelGeometry{}, canvasGeometry{};
+    panel->ProcessEvent(g_along.getGeometry, panelGeometry.data());
     canvas->ProcessEvent(g_along.getGeometry, canvasGeometry.data());
     const auto call = [&](RC::Unreal::UFunction* fn, const Buffer& geometry, const Vector2D* point) {
         alignas(16) Buffer params{};
@@ -2643,10 +2682,10 @@ std::optional<LabelBox> legend_area(std::uintptr_t mapWidget, RC::Unreal::UObjec
         return result;
     };
     const auto to_canvas = [&](const Vector2D& local) {
-        const Vector2D absolute = call(g_along.localToAbsolute, legendGeometry, &local);
+        const Vector2D absolute = call(g_along.localToAbsolute, panelGeometry, &local);
         return call(g_along.absoluteToLocal, canvasGeometry, &absolute);
     };
-    const Vector2D size = call(g_along.getLocalSize, legendGeometry, nullptr);
+    const Vector2D size = call(g_along.getLocalSize, panelGeometry, nullptr);
     const Vector2D canvasSize = call(g_along.getLocalSize, canvasGeometry, nullptr);
     // Not laid out yet: there is no position to avoid until the next update.
     if (!(size.x > 1.0 && size.y > 1.0 && canvasSize.x > 1.0 && canvasSize.y > 1.0))
@@ -2655,6 +2694,14 @@ std::optional<LabelBox> legend_area(std::uintptr_t mapWidget, RC::Unreal::UObjec
     if (!(b.x > a.x && b.y > a.y)) return std::nullopt; // also rejects NaN
     return LabelBox{a.x, a.y, b.x, b.y};
 }
+
+std::optional<LabelBox> legend_area(std::uintptr_t mapWidget, RC::Unreal::UObject* canvas) {
+    RC::Unreal::UObject* legend = nullptr;
+    if (!read_at(mapWidget + g_along.legendOffset, legend)) return std::nullopt;
+    return panel_area(legend, canvas);
+}
+
+RC::Unreal::UObject* distance_slider_panel(std::uintptr_t mapWidget); // null without one
 
 constexpr double kNameEndMargin = 5.0; // line-free space at each end of a name
 
@@ -2913,7 +2960,7 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
             if (!visible[i]) ++covered;
         }
         // Not where the line itself is left out.
-        if (g_coveredLines == 1 && covered * 4 > inside) return std::nullopt;
+        if ((g_coveredLines == 1 || g_farLimit.on) && covered * 4 > inside) return std::nullopt;
         const double bend = high - low;
         if (bend > size.y * kMaximumBend) return std::nullopt;
         const double shift = (low + high) / 2;
@@ -2981,7 +3028,7 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
             ++inside;
             if (!visible[i]) ++covered;
         }
-        if (off > size.y * kFurthestOff || (g_coveredLines == 1 && covered * 4 > inside))
+        if (off > size.y * kFurthestOff || ((g_coveredLines == 1 || g_farLimit.on) && covered * 4 > inside))
             return std::nullopt;
         const double lineEnd = std::min(s - half, length - s - half);
         const double score = 1.6 * sharpest + 0.25 * turned + 0.5 * off / size.y
@@ -3543,7 +3590,7 @@ PaintAreaFn g_originalPaintArea = nullptr;
 void __fastcall hooked_paint_area(std::uintptr_t elementList, std::int32_t layerId,
                                   std::uintptr_t geometry, const MapArea* area, float opacity) {
     const auto original = [&] { g_originalPaintArea(elementList, layerId, geometry, area, opacity); };
-    if (t_pendingMesh || !area || g_coveredLines != 1) return original();
+    if (t_pendingMesh || !area || (g_coveredLines != 1 && !g_farLimit.on)) return original();
     if (g_parkLines.empty() || area->num < 1 || area->num > 4096) return original();
     std::vector<Vector2D> corners(static_cast<std::size_t>(area->num));
     if (!safe_copy(corners.data(), reinterpret_cast<const void*>(area->points), corners.size() * sizeof(Vector2D)))
@@ -3966,11 +4013,11 @@ class LinesInSight {
 public:
     explicit LinesInSight(std::uintptr_t layer) {
         const bool way = g_wayDown.active && layer == g_wayDown.layer;
-        if ((g_coveredLines != 1 && !way) || !layer || !read_at(layer + 0x328, m_original) ||
+        if ((g_coveredLines != 1 && !way && !g_farLimit.on) || !layer || !read_at(layer + 0x328, m_original) ||
             !m_original.data || m_original.num < 1 || m_original.num > 16384 ||
             m_original.max < m_original.num) return;
         bool changed = false;
-        const bool faces = g_coveredLines == 1 && layer == g_lineFacingLayer &&
+        const bool faces = layer == g_lineFacingLayer &&
                            g_lineFacing.size() == static_cast<std::size_t>(m_original.num);
         const auto lit = faces ? highlighted_trails(layer) : std::nullopt;
         for (std::int32_t i = 0; i < m_original.num; ++i) {
@@ -3986,11 +4033,11 @@ public:
                     continue;
                 }
             }
-            if (readable && faces && !(lit && lit->count(path.index))) {
+            if (readable && faces) {
                 const auto& facing = g_lineFacing[static_cast<std::size_t>(i)];
-                if (facing.index == path.index && facing.steps.size() == path.points.size()) {
+                if (facing.index == path.index && !facing.points.empty()) {
                     changed = true;
-                    add_facing(record, path, facing.steps);
+                    add_facing(record, path, facing, lit && lit->count(path.index));
                     continue;
                 }
             }
@@ -4082,23 +4129,37 @@ private:
         return true;
     }
 
-    // Each stretch of the same step is a line of its own.
-    void add_facing(const Record& record, const StrokePath& path, const std::vector<std::uint8_t>& steps) {
-        const std::size_t last = path.points.size() - 1;
+    // Each stretch of the same step is a line of its own. A highlighted trail only
+    // fades at the slider's limit.
+    void add_facing(const Record& record, const StrokePath& path, const LineFacing& line, bool lit) {
+        const auto step = [&](std::size_t i) {
+            return lit ? line.steps[i] / kFacingCodes * kFacingCodes : static_cast<int>(line.steps[i]);
+        };
+        const std::size_t last = line.points.size() - 1;
         for (std::size_t from = 0; from < last;) {
             std::size_t to = from + 1;
-            while (to < last && steps[to] == steps[from]) ++to;
-            StrokePath piece = path;
-            piece.points.assign(path.points.begin() + from, path.points.begin() + to + 1);
-            piece.visible.assign(path.visible.begin() + from, path.visible.begin() + to + 1);
-            Record own = record;
-            if (from > 0) own[0x34] = std::byte{0};
-            if (to < last) own[0x35] = std::byte{0};
-            m_strength = 1.f - (1.f - kFacingFaintest) * steps[from] / kFacingSteps;
-            if (std::any_of(piece.visible.begin(), piece.visible.end(), [](auto v) { return v == 0; }))
-                add_parts(own, piece);
-            else
-                add(own, piece.points, {piece.visible.begin(), piece.visible.end()}, {}, true, true);
+            while (to < last && step(to) == step(from)) ++to;
+            const int facing = step(from) % kFacingCodes, limit = step(from) / kFacingCodes;
+            if (limit < kLimitSteps) {
+                StrokePath piece = path;
+                piece.points.clear();
+                piece.visible.clear();
+                for (std::size_t i = from; i <= to; ++i) {
+                    if (line.inserted[i] && i != from && i != to) continue;
+                    piece.points.push_back(line.points[i]);
+                    piece.visible.push_back(line.visible[i]);
+                }
+                Record own = record;
+                if (from > 0) own[0x34] = std::byte{0};
+                if (to < last) own[0x35] = std::byte{0};
+                m_strength = (1.f - (1.f - kFacingFaintest) * facing / kFacingSteps) *
+                             (1.f - static_cast<float>(limit) / kLimitSteps);
+                if (g_coveredLines == 1 &&
+                    std::any_of(piece.visible.begin(), piece.visible.end(), [](auto v) { return v == 0; }))
+                    add_parts(own, piece);
+                else
+                    add(own, piece.points, {piece.visible.begin(), piece.visible.end()}, {}, true, true);
+            }
             from = to;
         }
         m_strength = 1.f;
@@ -4203,6 +4264,31 @@ struct PaintedSky {
 constexpr std::array<float, 4> kSkyPale{0.624f, 0.716f, 0.753f, 1.f}; // #CFDCE1, as the haze shows
 constexpr std::array<float, 4> kSkyDeep{0.069f, 0.275f, 0.658f, 1.f}; // #4A8FD4
 
+// The small triangles on peaks: 2-D positions that the painter draws after the lines.
+// While this exists, the map layer only holds those before the slider's limit.
+std::vector<Vector2D> g_shownPeaks;
+std::int32_t g_peaksInstalled = -1; // how many there are in all; -1 = leave them alone
+constexpr std::uintptr_t kLayerPeaksOffset = 0x348;
+class PeaksInReach {
+public:
+    explicit PeaksInReach(std::uintptr_t layer) {
+        if (!g_farLimit.on || !layer || layer != g_lineFacingLayer || g_peaksInstalled < 1 ||
+            !read_at(layer + kLayerPeaksOffset, m_original) || m_original.num != g_peaksInstalled) return;
+        m_address = layer + kLayerPeaksOffset;
+        const auto size = static_cast<std::int32_t>(g_shownPeaks.size());
+        const ArrayHeader mine{size ? reinterpret_cast<std::uintptr_t>(g_shownPeaks.data()) : 0, size, size};
+        std::memcpy(reinterpret_cast<void*>(m_address), &mine, sizeof(mine));
+    }
+    ~PeaksInReach() {
+        if (m_address) std::memcpy(reinterpret_cast<void*>(m_address), &m_original, sizeof(m_original));
+    }
+    PeaksInReach(const PeaksInReach&) = delete;
+    PeaksInReach& operator=(const PeaksInReach&) = delete;
+private:
+    std::uintptr_t m_address = 0;
+    ArrayHeader m_original{};
+};
+
 std::int32_t __fastcall hooked_paint_stroke_layer(std::uintptr_t layer, std::uintptr_t args,
         std::uintptr_t geometry, std::uintptr_t culling, std::uintptr_t elementList,
         std::int32_t layerId, std::uintptr_t style, bool parentEnabled) {
@@ -4223,6 +4309,7 @@ std::int32_t __fastcall hooked_paint_stroke_layer(std::uintptr_t layer, std::uin
         paint_legend_sample(sample->second, geometry, elementList, layerId, opacity);
     }
     const LinesInSight lines(layer);
+    const PeaksInReach peaks(layer);
     return g_originalPaintStrokeLayer(layer, args, geometry, culling, elementList, layerId,
                                       style, parentEnabled);
 }
@@ -5526,11 +5613,12 @@ void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult)
     read_at(mapWidget + kMapLabelCanvasOffset, canvas);
     const auto legend = legend_area(mapWidget, canvas);
     if (legend) fixedBoxes.push_back(*legend);
+    if (const auto slider = panel_area(distance_slider_panel(mapWidget), canvas)) fixedBoxes.push_back(*slider);
 
     // A trail split into several strokes uses the one with the most points.
     const auto strokes = read_stroke_paths(layer);
     std::unordered_map<std::int32_t, const StrokePath*> strokeByIndex;
-    for (const auto* source : {&strokes, &std::as_const(g_hiddenBowlPaths)}) {
+    for (const auto* source : {&strokes, &bowl_name_paths()}) {
         for (const auto& stroke : *source) {
             auto& best = strokeByIndex[stroke.index];
             if (!best || stroke.points.size() > best->points.size()) best = &stroke;
@@ -5813,6 +5901,8 @@ void hide_covered_labels(std::uintptr_t mapWidget);
 void hide_covered_places(std::uintptr_t mapWidget);
 void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 void read_resort_ground(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
+bool update_distance_slider(std::uintptr_t mapWidget);
+void put_back_labels(std::uintptr_t mapWidget);
 
 void update_area_sight(std::uintptr_t mapWidget);
 
@@ -5822,10 +5912,16 @@ void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSe
     project_way_down(mapWidget);
     update_map_look(mapWidget, deltaSeconds);
     update_map_tilt(mapWidget);
+    const bool slid = update_distance_slider(mapWidget);
+    if (slid) {
+        update_line_facing(mapWidget);
+        // The game only does this when the camera moves.
+        if (!g_strokesInstalled) put_back_labels(mapWidget);
+    }
     update_area_sight(mapWidget);
     update_ground_shading(mapWidget);
-    if (!g_strokesInstalled && (g_alongLabels.empty() || mapWidget != g_alongMapWidget)) return;
-    const bool moved = g_strokesInstalled;
+    const bool moved = g_strokesInstalled || slid;
+    if (!moved && (g_alongLabels.empty() || mapWidget != g_alongMapWidget)) return;
     if (moved) hide_covered_labels(mapWidget);
     if (!g_alongLabels.empty() && mapWidget == g_alongMapWidget) {
         std::uintptr_t canvas = 0;
@@ -6525,6 +6621,7 @@ struct GroundBowl {
     std::uint64_t view = 0; // the view its stripes were last cut for
     std::array<float, 4> color{};
     float lit = 1.f, opacity = 0.f;
+    std::uint64_t limit = 0; // the distance limit it was last drawn for
     bool done = false;
 };
 struct GroundShading {
@@ -6670,7 +6767,7 @@ bool behind_terrain(RC::Unreal::UObject* context, const Vector3D& from, const Ve
 void update_area_sight(std::uintptr_t mapWidget) {
     g_parkLines.clear();
     std::uintptr_t layer = 0;
-    if (g_coveredLines != 1 || g_parkRecords.empty() ||
+    if ((g_coveredLines != 1 && !g_farLimit.on) || g_parkRecords.empty() ||
         !read_at(mapWidget + kMapStrokeLayerOffset, layer) || !layer) return;
     for (auto& path : read_stroke_paths(layer))
         if (g_parkRecords.count(path.index))
@@ -6898,7 +6995,7 @@ void find_checked_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
     std::vector<PlacedLabel> placed;
     ArrayHeader items{}, areas{};
     RC::Unreal::UObject* canvas = nullptr;
-    if ((!hides_covered() && g_raisedSummits.empty()) || !g_along.ready || !g_ground.terrain || !g_ground.height || !mapWidget ||
+    if ((!hides_covered() && g_raisedSummits.empty() && map_left_alone()) || !g_along.ready || !g_ground.terrain || !g_ground.height || !mapWidget ||
         !sourceContext || !read_at(sourceContext + 0x70, items) || !read_placed_labels(mapWidget, placed) ||
         !read_at(mapWidget + kMapLabelCanvasOffset, canvas) || !canvas ||
         !canvas->IsA(g_panelWidgetClass)) return;
@@ -6953,7 +7050,7 @@ void hide_covered_labels(std::uintptr_t mapWidget) {
     if (!g_checkedLabels.empty() &&
         read_at(mapWidget + kMapStrokeLayerOffset, layer) && layer) {
         const auto strokes = read_stroke_paths(layer);
-        for (const auto* source : {&strokes, &std::as_const(g_hiddenBowlPaths)})
+        for (const auto* source : {&strokes, &bowl_name_paths()})
             for (const auto& stroke : *source) {
                 auto& [seen, all] = lengths[stroke.index];
                 for (std::size_t i = 1; i < stroke.points.size(); ++i) {
@@ -6972,8 +7069,9 @@ void hide_covered_labels(std::uintptr_t mapWidget) {
         });
     };
     const auto check = [&](const PlacedLabel& item, const CheckedLabel& label, const Vector3D& eye) {
-        bool covered = false;
-        if (!hides_covered()) {
+        bool covered = label.kind == LabelKind::Area &&
+                       g_farLimit.shown(item.anchor.x, item.anchor.y) < 0.5;
+        if (covered || (!hides_covered() && (!g_farLimit.on || label.kind == LabelKind::Area))) {
             // Only make room for the summits.
         } else if (label.kind == LabelKind::Area) {
             const bool before = g_coveredLabels.count(item.handle) != 0;
@@ -7014,7 +7112,7 @@ void hide_covered_places(std::uintptr_t mapWidget) {
                                       const Vector3D& eye) {
         if (label.kind != LabelKind::Area && !g_nameGaps.count(item.index) &&
             !g_coveredLabels.count(item.handle) &&
-            (under_summit(item.box) ||
+            (under_summit(item.box) || g_farLimit.shown(item.anchor.x, item.anchor.y) < 0.5 ||
              (hides_covered() && behind_terrain(context, eye, item.anchor, kRidgeMargin))))
             set_widget_visibility(label.widget, kHidden);
     });
@@ -7029,12 +7127,14 @@ struct GroundPoint { Vector3D place{}; double slopeX = 0.0, slopeY = 0.0; };
 struct TrailGround { int points = 0; Vector3D first{}, last{}; std::vector<GroundPoint> line; };
 std::unordered_map<std::int32_t, TrailGround> g_trailGround; // by source-record index
 std::vector<Vector3D> g_resortPoints; // spread over all trails and lifts
+std::unordered_map<std::int32_t, std::vector<Vector3D>> g_itemLines; // a point every 25 m at most
 std::atomic<unsigned int> g_facingLogs{0};
 
 // Before the map is built: the slope of the ground along every trail.
 void read_resort_ground(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
     constexpr double kStep = 2500.0, kReach = 6000.0; // a point every 25 m, slopes over 120 m
     g_resortPoints.clear();
+    g_itemLines.clear();
     ArrayHeader items{};
     if (map_left_alone() || !g_ground.terrain || !g_ground.height || !mapWidget || !sourceContext ||
         !read_at(sourceContext + 0x70, items) || !items.data || items.num < 1 ||
@@ -7053,6 +7153,17 @@ void read_resort_ground(std::uintptr_t mapWidget, std::uintptr_t sourceContext) 
                        line.size() * sizeof(Vector3D))) continue;
         for (std::size_t k = 0; k < line.size(); k += 8) g_resortPoints.push_back(line[k]);
         g_resortPoints.push_back(line.back());
+        auto& along = g_itemLines[i];
+        for (std::size_t k = 0; k < line.size(); ++k) {
+            const auto &a = line[k], &b = line[(k + 1) % line.size()];
+            along.push_back(a);
+            if (k + 1 == line.size() && !ringed) break;
+            const int parts = std::clamp(static_cast<int>(std::hypot(b.x - a.x, b.y - a.y) / kStep) + 1, 1, 400);
+            for (int n = 1; n < parts; ++n) {
+                const double t = static_cast<double>(n) / parts;
+                along.push_back({a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t});
+            }
+        }
         if (shape != 0 || ringed || index_is_replaced_bowl(i)) continue;
         TrailGround trail;
         if (const auto known = g_trailGround.find(i); known != g_trailGround.end() &&
@@ -7098,19 +7209,388 @@ double turned_away(const GroundPoint& ground, const Vector3D& eye) {
     return smooth(0.07, 0.25, away) * (1.0 - smooth(0.20, 0.50, seen));
 }
 
+// --- Distance slider --------------------------------------------------------------
+// A slider in the top right corner of the map, made with the engine's own widgets and
+// the look of the legend. Moving it left hides the map's features from the far side of
+// the resort forwards.
+struct DistanceSlider {
+    bool clicks = false;      // the map lets it have the mouse
+    std::uintptr_t map = 0;
+    GroundObject panel;
+    RC::Unreal::UObject *slider = nullptr, *text = nullptr; // inside the panel
+    float value = 1.f;        // 1 = everything
+    int idleTicks = 1000, tries = 0;
+    bool collapsed = false;
+} g_slider;
+
+RC::Unreal::UObject* distance_slider_panel(std::uintptr_t mapWidget) {
+    return mapWidget == g_slider.map && ground_object_alive(g_slider.panel) ? g_slider.panel.object : nullptr;
+}
+
+using MapMousePressFn = std::uintptr_t(__fastcall*)(std::uintptr_t mapWidget, std::uintptr_t reply,
+                                                    std::uintptr_t geometry, std::uintptr_t event);
+MapMousePressFn g_originalMapMousePress = nullptr;
+
+RC::Unreal::UFunction* slider_function(const wchar_t* path, std::size_t bytes) {
+    auto* found = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, path);
+    return found && parameter_bytes(found) == bytes ? found : nullptr;
+}
+
+// Runs before the widgets on the map get a click. With this byte off the map passes it on.
+std::uintptr_t __fastcall hooked_map_mouse_press(std::uintptr_t mapWidget, std::uintptr_t reply,
+                                                 std::uintptr_t geometry, std::uintptr_t event) {
+    static auto* isHovered = slider_function(L"/Script/UMG.Widget:IsHovered", 1);
+    std::uint8_t hovered = 0, takes = 0;
+    if (isHovered && mapWidget == g_slider.map && !g_slider.collapsed && ground_object_alive(g_slider.panel))
+        g_slider.panel.object->ProcessEvent(isHovered, &hovered);
+    if (!hovered || !read_at(mapWidget + 0x530, takes) || takes != 1)
+        return g_originalMapMousePress(mapWidget, reply, geometry, event);
+    auto* flag = reinterpret_cast<std::uint8_t*>(mapWidget + 0x530);
+    *flag = 0;
+    const auto result = g_originalMapMousePress(mapWidget, reply, geometry, event);
+    *flag = 1;
+    return result;
+}
+
+// Plain round shapes in the map's colours for the bar and the handle. Only values of
+// a new slider that has not been drawn yet are changed.
+void style_slider(RC::Unreal::UObject* slider) {
+    using RC::Unreal::UObjectGlobals::StaticFindObject;
+    auto* style = slider->GetValuePtrByPropertyNameInChain<std::byte>(STR("WidgetStyle"));
+    auto* styleType = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, STR("/Script/SlateCore.SliderStyle"));
+    auto* brushType = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, STR("/Script/SlateCore.SlateBrush"));
+    if (!style || !styleType || !brushType) return;
+    auto* size = brushType->GetPropertyByNameInChain(STR("ImageSize"));
+    auto* resource = brushType->GetPropertyByNameInChain(STR("ResourceName"));
+    auto* thickness = styleType->GetPropertyByNameInChain(STR("BarThickness"));
+    if (!size || size->GetSize() != 8 || !resource || resource->GetSize() != 8 ||
+        !thickness || thickness->GetSize() != 4) return;
+    const auto shape = [&](const wchar_t* name, float side, float strength) {
+        auto* property = styleType->GetPropertyByNameInChain(name);
+        if (!property || static_cast<std::size_t>(property->GetSize()) != g_layout.brushSize) return;
+        auto* brush = style + property->GetOffset_Internal();
+        const std::array<float, 2> image{side, side};
+        const LinearColorParam tint{g_darkColor[0], g_darkColor[1], g_darkColor[2], strength};
+        const float none = 0.f;
+        brush[g_layout.brushDrawAs] = std::byte{4}; // ESlateBrushDrawType::RoundedBox
+        std::memcpy(brush + size->GetOffset_Internal(), &image, sizeof(image));
+        std::memset(brush + resource->GetOffset_Internal(), 0, 8); // no picture
+        std::memcpy(brush + g_layout.brushTintColor, &tint, sizeof(tint));
+        brush[g_layout.brushTintRule] = std::byte{0};
+        std::memcpy(brush + g_layout.brushOutlineWidth, &none, sizeof(none));
+        for (std::size_t i = 0; i < 4; ++i) {
+            const double wide = side / 2;
+            const float narrow = side / 2;
+            if (g_layout.brushCornerRadiiSize == 32)
+                std::memcpy(brush + g_layout.brushCornerRadii + i * 8, &wide, 8);
+            else if (g_layout.brushCornerRadiiSize == 16)
+                std::memcpy(brush + g_layout.brushCornerRadii + i * 4, &narrow, 4);
+        }
+    };
+    for (const wchar_t* name : {STR("NormalBarImage"), STR("HoveredBarImage")}) shape(name, 4.f, 0.35f);
+    for (const wchar_t* name : {STR("NormalThumbImage"), STR("HoveredThumbImage")}) shape(name, 16.f, 1.f);
+    const float bar = 4.f;
+    std::memcpy(style + thickness->GetOffset_Internal(), &bar, sizeof(bar));
+}
+
+std::wstring slider_caption() {
+    return g_slider.value >= 1.f ? std::wstring(L"Distance shown: All")
+        : L"Distance shown: " + std::to_wstring(static_cast<int>(std::lround(g_slider.value * 100.f))) + L"%";
+}
+
+bool create_distance_slider(std::uintptr_t mapWidget) {
+    using RC::Unreal::UObjectGlobals::StaticFindObject;
+    auto* widget = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
+    const auto part = [&](const wchar_t* name) -> RC::Unreal::UObject* {
+        auto* held = widget->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(name);
+        return held ? *held : nullptr;
+    };
+    auto *canvas = part(STR("RootCanvas")), *legend = part(STR("LegendPanel")), *stats = part(STR("LegendStats"));
+    if (!canvas || !canvas->IsA(g_panelWidgetClass) || !legend || !legend->IsA(g_borderClass) || !stats) return false;
+    auto* like = find_text(stats, false); // there once the legend is filled
+    std::vector<std::byte> font;
+    const auto* brush = legend->GetValuePtrByPropertyNameInChain<void>(STR("Background"));
+    auto* sliderClass = StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, STR("/Script/UMG.Slider"));
+    auto* setValue = slider_function(L"/Script/UMG.Slider:SetValue", 4);
+    auto* setLeast = slider_function(L"/Script/UMG.Slider:SetMinValue", 4);
+    auto* anchors = slider_function(L"/Script/UMG.CanvasPanelSlot:SetAnchors", 32);
+    auto* alignment = slider_function(L"/Script/UMG.CanvasPanelSlot:SetAlignment", 16);
+    auto* size = slider_function(L"/Script/UMG.CanvasPanelSlot:SetSize", 16);
+    auto* order = slider_function(L"/Script/UMG.CanvasPanelSlot:SetZOrder", 4);
+    if (!like || !copy_text_font(like, font) || !brush || !sliderClass || !setValue || !setLeast || !anchors ||
+        !alignment || !size || !order || !g_info.textReady || !g_borderSetContentFn || !g_borderSetBrushFn ||
+        !g_borderSetPaddingFn) return false;
+
+    auto* panel = create_plate_widget(g_borderClass, widget);
+    auto* column = panel ? create_plate_widget(g_info.columnClass, panel) : nullptr;
+    auto* slider = column ? create_plate_widget(sliderClass, column) : nullptr;
+    if (!slider) return false;
+    std::vector<std::byte> look(g_layout.brushSize);
+    if (!safe_copy(look.data(), brush, look.size())) return false;
+    panel->ProcessEvent(g_borderSetBrushFn, look.data());
+    MarginParam padding{10.f, 6.f, 10.f, 6.f};
+    panel->ProcessEvent(g_borderSetPaddingFn, &padding);
+    g_slider.value = 1.f;
+    const float height = font_height(font);
+    if (!add_text(column, like, std::move(font), height, 1.f, slider_caption())) return false;
+    style_slider(slider);
+    // Clicking it must not take the keyboard away from the map.
+    if (auto* focus = ground_flag(slider, STR("IsFocusable")))
+        focus->SetPropertyValueInContainer(slider, false);
+    float least = 0.05f, all = 1.f;
+    slider->ProcessEvent(setLeast, &least);
+    slider->ProcessEvent(setValue, &all);
+    CanvasAddChildParams child{slider, nullptr};
+    column->ProcessEvent(g_info.addChild, &child);
+    if (!child.result || !set_content_checked(panel, g_borderSetContentFn, column)) return false;
+
+    CanvasAddChildParams add{panel, nullptr};
+    canvas->ProcessEvent(g_info.addChild, &add);
+    if (!add.result || !add.result->IsA(g_canvasSlotClass)) return false;
+    std::array<double, 4> corner{1.0, 0.0, 1.0, 0.0}; // the top right
+    Vector2D by{1.0, 0.0}, position{-24.0, 24.0}, area{200.0, 54.0};
+    std::int32_t above = 5;
+    add.result->ProcessEvent(anchors, corner.data());
+    add.result->ProcessEvent(alignment, &by);
+    add.result->ProcessEvent(g_along.setPosition, &position);
+    add.result->ProcessEvent(size, &area);
+    add.result->ProcessEvent(order, &above);
+    g_slider.map = mapWidget;
+    g_slider.panel = ground_object(panel);
+    g_slider.slider = slider;
+    g_slider.text = child_at(column, 0);
+    g_slider.collapsed = false;
+    write_status("SLIDER: added to the map");
+    return true;
+}
+
+// Every frame while the map is open. True if the limit has to be worked out again.
+bool update_distance_slider(std::uintptr_t mapWidget) {
+    static auto* getValue = slider_function(L"/Script/UMG.Slider:GetValue", 4);
+    static auto* setValue = slider_function(L"/Script/UMG.Slider:SetValue", 4);
+    const bool opened = g_slider.idleTicks >= 11;
+    g_slider.idleTicks = 0;
+    const float before = g_slider.value;
+    const bool exists = mapWidget == g_slider.map && ground_object_alive(g_slider.panel);
+    if (map_left_alone() || !g_slider.clicks || !getValue || !setValue) {
+        if (exists && !g_slider.collapsed) {
+            set_widget_visibility(g_slider.panel.object, kCollapsed);
+            g_slider.collapsed = true;
+        }
+        g_slider.value = 1.f;
+        return before != 1.f;
+    }
+    if (!exists) {
+        g_slider.value = 1.f;
+        if (mapWidget != g_slider.map) g_slider.tries = 0;
+        g_slider.map = mapWidget;
+        g_slider.panel = {};
+        if (g_slider.tries < 200 && !create_distance_slider(mapWidget) && ++g_slider.tries == 200)
+            write_status("WARNING: The distance slider could not be added to the map.");
+        return before != 1.f;
+    }
+    if (g_slider.collapsed) {
+        set_widget_visibility(g_slider.panel.object, 0); // visible, and takes the mouse
+        g_slider.collapsed = false;
+    }
+    float value = 1.f;
+    if (opened || g_slider.value > 1.f) g_slider.slider->ProcessEvent(setValue, &value); // start with everything
+    g_slider.slider->ProcessEvent(getValue, &value);
+    if (!std::isfinite(value) || value > 0.99f) value = 1.f;
+    value = std::round(std::max(value, 0.05f) * 200.f) / 200.f;
+    if (value == g_slider.value) return false;
+    g_slider.value = value;
+    if (g_slider.text) set_text(g_slider.text, slider_caption());
+    return true;
+}
+
+// Work the limit out for the slider and the side the resort is seen from.
+void update_far_limit(const MapCamera& camera) {
+    constexpr double kFade = 0.06; // of the resort's depth
+    FarLimit limit;
+    limit.version = g_farLimit.version;
+    const double length = std::hypot(camera.forward.x, camera.forward.y);
+    if (g_slider.value < 1.f && !g_resortPoints.empty() && length > 1e-6) {
+        limit.dx = camera.forward.x / length;
+        limit.dy = camera.forward.y / length;
+        double nearest = std::numeric_limits<double>::infinity(), furthest = -nearest;
+        for (const auto& p : g_resortPoints) {
+            const double at = p.x * limit.dx + p.y * limit.dy;
+            nearest = std::min(nearest, at);
+            furthest = std::max(furthest, at);
+        }
+        const double depth = furthest - nearest;
+        if (depth > 1.0) {
+            limit.on = true;
+            limit.width = depth * kFade;
+            limit.start = nearest + depth * (1.0 + kFade) * g_slider.value - limit.width;
+        }
+    }
+    if (limit.on != g_farLimit.on ||
+        (limit.on && (std::abs(limit.start - g_farLimit.start) > 100.0 ||
+                      std::abs(limit.width - g_farLimit.width) > 100.0 ||
+                      std::abs(limit.dx - g_farLimit.dx) + std::abs(limit.dy - g_farLimit.dy) > 1e-4))) {
+        ++limit.version;
+        g_farLimit = limit;
+    }
+}
+
+// Finds where lines on the map are in the resort, and so how much of them to show.
+class LimitedLines {
+public:
+    explicit LimitedLines(const MapCamera& camera) : m_camera(camera) {}
+
+    // For each point of a line: 0 = shown, up to kLimitSteps = past the limit.
+    std::vector<std::uint8_t> steps(std::int32_t index, const std::vector<Vector2D>& points) {
+        const auto& line = known(index);
+        std::vector<std::uint8_t> result(points.size(), line.crosses ? 0 : line.all);
+        if (line.crosses)
+            for (std::size_t p = 0; p < points.size(); ++p) {
+                double best = std::numeric_limits<double>::infinity();
+                for (const auto& [at, step] : line.places) {
+                    const double x = at.x - points[p].x, y = at.y - points[p].y, d = x * x + y * y;
+                    if (d < best) { best = d; result[p] = step; }
+                }
+            }
+        return result;
+    }
+
+    void apply(LineFacing& line) {
+        // A line's own points can be far apart, those of a lift most of all.
+        constexpr double kLongest = 12.0;
+        if (known(line.index).crosses) {
+            LineFacing fine;
+            fine.index = line.index;
+            for (std::size_t i = 0; i < line.points.size(); ++i) {
+                const auto add = [&](const Vector2D& p, std::uint8_t visible, std::uint8_t inserted) {
+                    fine.points.push_back(p);
+                    fine.visible.push_back(visible);
+                    fine.inserted.push_back(inserted);
+                    fine.steps.push_back(line.steps[i]);
+                };
+                add(line.points[i], line.visible[i], 0);
+                if (i + 1 == line.points.size()) break;
+                const auto &a = line.points[i], &b = line.points[i + 1];
+                const int parts = std::clamp(static_cast<int>(std::hypot(b.x - a.x, b.y - a.y) / kLongest) + 1, 1, 300);
+                for (int n = 1; n < parts; ++n) {
+                    const double t = static_cast<double>(n) / parts;
+                    add({a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t}, line.visible[i] && line.visible[i + 1], 1);
+                }
+            }
+            line = std::move(fine);
+        }
+        const auto limits = steps(line.index, line.points);
+        for (std::size_t i = 0; i < limits.size(); ++i)
+            line.steps[i] = static_cast<std::uint8_t>(line.steps[i] + kFacingCodes * limits[i]);
+    }
+
+private:
+    struct Line {
+        bool crosses = false;
+        std::uint8_t all = 0; // if it does not cross the limit
+        std::vector<std::pair<Vector2D, std::uint8_t>> places;
+    };
+    const Line& known(std::int32_t index) {
+        const auto [entry, added] = m_lines.try_emplace(index);
+        auto& line = entry->second;
+        const auto item = g_itemLines.find(index);
+        if (!added || item == g_itemLines.end()) return line;
+        std::uint8_t least = kLimitSteps, most = 0;
+        for (const auto& p : item->second) {
+            const auto step = static_cast<std::uint8_t>(std::lround((1.0 - g_farLimit.shown(p.x, p.y)) * kLimitSteps));
+            least = std::min(least, step);
+            most = std::max(most, step);
+            if (m_camera.depth(p) > 1.0) line.places.emplace_back(m_camera.project(p), step);
+        }
+        line.crosses = least != most && !line.places.empty();
+        line.all = least;
+        return line;
+    }
+    const MapCamera& m_camera;
+    std::unordered_map<std::int32_t, Line> m_lines;
+};
+
+// Peaks only come as places on the screen: each goes with the trail or lift next to it.
+void limit_peaks(std::uintptr_t layer, const MapCamera& camera) {
+    ArrayHeader peaks{};
+    if (!read_at(layer + kLayerPeaksOffset, peaks) || !peaks.data || peaks.num < 1 || peaks.num > 1024 ||
+        peaks.max < peaks.num) return;
+    std::vector<std::pair<Vector2D, bool>> places;
+    for (const auto& p : g_resortPoints)
+        if (camera.depth(p) > 1.0) places.emplace_back(camera.project(p), g_farLimit.shown(p.x, p.y) >= 0.5);
+    for (std::int32_t i = 0; i < peaks.num; ++i) {
+        Vector2D peak{};
+        if (!read_at(peaks.data + static_cast<std::uintptr_t>(i) * sizeof(Vector2D), peak)) return;
+        double best = std::numeric_limits<double>::infinity();
+        bool shown = true;
+        for (const auto& [at, near_] : places) {
+            const double d = std::hypot(at.x - peak.x, at.y - peak.y);
+            if (d < best) { best = d; shown = near_; }
+        }
+        if (shown) g_shownPeaks.push_back(peak);
+    }
+    g_peaksInstalled = peaks.num;
+}
+
+// Put the labels back where the game had them, as it does itself when the camera
+// moves, before working out again which ones to hide or to move.
+void put_back_labels(std::uintptr_t mapWidget) {
+    constexpr std::uintptr_t kInViewOffset = 0x60;
+    ArrayHeader records{};
+    std::vector<PlacedLabel> placed;
+    if (mapWidget != g_checkedMapWidget || !read_placed_labels(mapWidget, placed) ||
+        !read_at(mapWidget + kMapPlacedLabelsOffset, records) ||
+        records.num != static_cast<std::int32_t>(placed.size())) return;
+    std::unordered_map<std::uint64_t, RC::Unreal::UObject*> known;
+    for (const auto& label : g_checkedLabels) known[label.handle] = label.widget;
+    for (std::size_t i = 0; i < placed.size(); ++i) {
+        const auto found = known.find(placed[i].handle);
+        std::uint8_t inView = 0;
+        RC::Unreal::UObject* slot = nullptr;
+        if (found == known.end() ||
+            !read_at(records.data + static_cast<std::uintptr_t>(i) * 104 + kInViewOffset, inView)) continue;
+        set_widget_visibility(found->second, inView ? kHitTestInvisible : kHidden);
+        if (!inView || !read_at(reinterpret_cast<std::uintptr_t>(found->second) + g_layout.widgetSlot, slot) ||
+            !slot || !slot->IsA(g_canvasSlotClass)) continue;
+        Vector2D corner{placed[i].box.left, placed[i].box.top};
+        slot->ProcessEvent(g_along.setPosition, &corner);
+    }
+}
+
 // Runs whenever the game has projected its lines, so also while the camera moves.
 void update_line_facing(std::uintptr_t mapWidget) {
     constexpr double kShortest = 60.0; // on screen: a shorter stretch joins the one beside it
     g_lineFacing.clear();
     g_lineFacingLayer = 0;
+    g_limitedBowlPaths.clear();
+    g_shownPeaks.clear();
+    g_peaksInstalled = -1;
     std::uintptr_t layer = 0;
     ArrayHeader strokes{};
-    if (g_coveredLines != 1 || g_trailGround.empty() ||
+    const auto camera = map_camera(mapWidget);
+    if (!camera) {
+        g_farLimit.on = false;
+        return;
+    }
+    update_far_limit(*camera);
+    if ((g_coveredLines != 1 && !g_farLimit.on) || g_trailGround.empty() ||
         !read_at(mapWidget + kMapStrokeLayerOffset, layer) || !layer ||
         !read_at(layer + 0x328, strokes) || !strokes.data || strokes.num < 1 ||
-        strokes.num > 16384 || strokes.max < strokes.num) return;
-    const auto camera = map_camera(mapWidget);
-    if (!camera) return;
+        strokes.num > 16384 || strokes.max < strokes.num) {
+        g_farLimit.on = false;
+        return;
+    }
+    LimitedLines limited(*camera);
+    if (g_farLimit.on) {
+        for (auto path : g_hiddenBowlPaths) {
+            if (g_coveredLines != 1) path.visible.assign(path.points.size(), 1);
+            const auto limits = limited.steps(path.index, path.points);
+            for (std::size_t k = 0; k < limits.size(); ++k)
+                if (limits[k] * 2 >= kLimitSteps) path.visible[k] = 0;
+            g_limitedBowlPaths.push_back(std::move(path));
+        }
+        limit_peaks(layer, *camera);
+    }
     struct Seen { Vector2D at; double away; };
     std::unordered_map<std::int32_t, std::vector<Seen>> trails;
     int faded = 0;
@@ -7119,56 +7599,60 @@ void update_line_facing(std::uintptr_t mapWidget) {
     for (std::int32_t i = 0; i < strokes.num; ++i) {
         StrokePath path;
         if (!read_stroke_path(strokes.data + static_cast<std::uintptr_t>(i) * 72, path)) continue;
-        const auto ground = g_trailGround.find(path.index);
-        if (ground == g_trailGround.end()) continue;
-        const auto [entry, added] = trails.try_emplace(path.index);
-        auto& seen = entry->second;
-        if (added) {
-            const auto& line = ground->second.line;
-            std::vector<double> away;
-            for (const auto& point : line) away.push_back(turned_away(point, camera->origin));
-            for (std::size_t k = 0; k < line.size(); ++k) {
-                if (!(camera->depth(line[k].place) > 1.0)) continue;
-                // The average of about 150 m, so that small bumps do not matter.
-                const std::size_t from = k >= 3 ? k - 3 : 0, to = std::min(k + 3, line.size() - 1);
-                double sum = 0.0;
-                for (std::size_t n = from; n <= to; ++n) sum += away[n];
-                seen.push_back({camera->project(line[k].place), sum / static_cast<double>(to - from + 1)});
-            }
-        }
-        if (seen.empty()) continue;
         const std::size_t count = path.points.size();
         std::vector<std::uint8_t> steps(count, 0);
-        for (std::size_t p = 0; p < count; ++p) {
-            double best = std::numeric_limits<double>::infinity(), away = 0.0;
-            for (const auto& point : seen) {
-                const double x = point.at.x - path.points[p].x, y = point.at.y - path.points[p].y;
-                const double d = x * x + y * y;
-                if (d < best) { best = d; away = point.away; }
+        const auto ground = g_trailGround.find(path.index);
+        const auto face = [&] {
+            const auto [entry, added] = trails.try_emplace(path.index);
+            auto& seen = entry->second;
+            if (added) {
+                const auto& line = ground->second.line;
+                std::vector<double> away;
+                for (const auto& point : line) away.push_back(turned_away(point, camera->origin));
+                for (std::size_t k = 0; k < line.size(); ++k) {
+                    if (!(camera->depth(line[k].place) > 1.0)) continue;
+                    // The average of about 150 m, so that small bumps do not matter.
+                    const std::size_t from = k >= 3 ? k - 3 : 0, to = std::min(k + 3, line.size() - 1);
+                    double sum = 0.0;
+                    for (std::size_t n = from; n <= to; ++n) sum += away[n];
+                    seen.push_back({camera->project(line[k].place), sum / static_cast<double>(to - from + 1)});
+                }
             }
-            steps[p] = static_cast<std::uint8_t>(std::lround(away * kFacingSteps));
-        }
-        // Stretch by stretch: one that is too short takes the step before it.
-        for (std::size_t from = 0; from + 1 < count;) {
-            std::size_t to = from + 1;
-            double length = 0.0;
-            for (;; ++to) {
-                length += std::hypot(path.points[to].x - path.points[to - 1].x,
-                                     path.points[to].y - path.points[to - 1].y);
-                if (to + 1 >= count || steps[to] != steps[from]) break;
+            if (seen.empty()) return;
+            for (std::size_t p = 0; p < count; ++p) {
+                double best = std::numeric_limits<double>::infinity(), away = 0.0;
+                for (const auto& point : seen) {
+                    const double x = point.at.x - path.points[p].x, y = point.at.y - path.points[p].y;
+                    const double d = x * x + y * y;
+                    if (d < best) { best = d; away = point.away; }
+                }
+                steps[p] = static_cast<std::uint8_t>(std::lround(away * kFacingSteps));
             }
-            if (length < kShortest) {
-                const auto step = from > 0 ? steps[from - 1] : steps[to];
-                for (std::size_t p = from; p < to; ++p) steps[p] = step;
+            // Stretch by stretch: one that is too short takes the step before it.
+            for (std::size_t from = 0; from + 1 < count;) {
+                std::size_t to = from + 1;
+                double length = 0.0;
+                for (;; ++to) {
+                    length += std::hypot(path.points[to].x - path.points[to - 1].x,
+                                         path.points[to].y - path.points[to - 1].y);
+                    if (to + 1 >= count || steps[to] != steps[from]) break;
+                }
+                if (length < kShortest) {
+                    const auto step = from > 0 ? steps[from - 1] : steps[to];
+                    for (std::size_t p = from; p < to; ++p) steps[p] = step;
+                }
+                from = to;
             }
-            from = to;
-        }
-        if (count > 1) steps[count - 1] = steps[count - 2];
-        if (std::all_of(steps.begin(), steps.end(), [](auto v) { return v == 0; })) continue;
+            if (count > 1) steps[count - 1] = steps[count - 2];
+        };
+        if (g_coveredLines == 1 && ground != g_trailGround.end()) face();
+        LineFacing line{path.index, path.points, path.visible, std::vector<std::uint8_t>(count, 0), steps};
+        if (g_farLimit.on) limited.apply(line);
+        if (std::all_of(line.steps.begin(), line.steps.end(), [](auto v) { return v == 0; })) continue;
         ++faded;
         names += " " + std::to_string(path.index) + ":" +
-                 std::to_string(*std::max_element(steps.begin(), steps.end()));
-        g_lineFacing[static_cast<std::size_t>(i)] = {path.index, std::move(steps)};
+                 std::to_string(*std::max_element(line.steps.begin(), line.steps.end()));
+        g_lineFacing[static_cast<std::size_t>(i)] = std::move(line);
     }
     g_lineFacingLayer = layer;
     if (g_facingLogs.fetch_add(1) % 200 == 0 && g_facingLogs < 4000)
@@ -7656,12 +8140,30 @@ bool draw_ground_bowl(GroundBowl& bowl) {
     const bool hatched = g_strokeStyle == StrokeStyle::Hatched;
     bowl.view = g_groundView.version;
     bowl.opacity = ground_opacity();
+    bowl.limit = g_farLimit.version;
+    GroundMesh limited; // fading at the limit of the distance slider
+    if (g_farLimit.on) {
+        limited = bowl.mesh;
+        for (std::size_t i = 0; i < limited.points.size(); ++i)
+            limited.strength[i] *= static_cast<float>(g_farLimit.shown(limited.points[i].x, limited.points[i].y));
+    }
+    const auto& mesh = g_farLimit.on ? limited : bowl.mesh;
     if (!hatched) {
-        set_ground_section(bowl.surface, 0, bowl.mesh, bowl.opacity * bowl.lit);
+        set_ground_section(bowl.surface, 0, mesh, bowl.opacity * bowl.lit);
         return true;
     }
-    const auto stripes = cut_straight_stripes(bowl.mesh, g_groundView);
-    if (stripes.triangles.empty()) return false;
+    const auto stripes = cut_straight_stripes(mesh, g_groundView);
+    if (stripes.triangles.empty()) {
+        // All of it is past the limit: take away the stripes it had.
+        if (g_farLimit.on && bowl.material && bowl.mesh.points.size() >= 3) {
+            GroundMesh nothing;
+            nothing.points.assign(bowl.mesh.points.begin(), bowl.mesh.points.begin() + 3);
+            nothing.strength.assign(3, 0.f);
+            nothing.triangles = {0, 1, 2};
+            set_ground_section(bowl.surface, 0, nothing, 0.f);
+        }
+        return false;
+    }
     set_ground_section(bowl.surface, 0, stripes, bowl.opacity * bowl.lit);
     return true;
 }
@@ -7758,7 +8260,7 @@ void update_ground_shading(std::uintptr_t mapWidget) {
         const bool onScreen = g_groundView.bowls.contains(bowl.index);
         // Between updates the stripes stay where they are on the ground.
         const bool redraw = !bowl.material || lit != bowl.lit ||
-                            bowl.opacity != ground_opacity() ||
+                            bowl.opacity != ground_opacity() || bowl.limit != g_farLimit.version ||
                             (hatched && bowl.view != g_groundView.version);
         if (redraw && (onScreen || (!hatched && !bowl.done)) && (!bowl.done || bowl.surface)) {
             if (cuts && elapsed() > kGroundBudget) {
@@ -7805,6 +8307,7 @@ void update_ground_shading(std::uintptr_t mapWidget) {
 
 // Called for every engine frame; the map stops updating when it is closed.
 void ground_engine_tick() {
+    if (g_slider.idleTicks < 1000) ++g_slider.idleTicks;
     if (g_ground.idleTicks < 1000) ++g_ground.idleTicks;
     if (g_ground.idleTicks == 11) remove_ground_shading("map closed");
 }
@@ -9382,6 +9885,7 @@ public:
         install_legend_hook();
         install_information_hooks();
         install_view_hooks();
+        install_slider_hook();
         // Optional: without it, difficulty symbols may show under a name.
         if (!resolve_unique_signature("map_symbol_painter",
                 "48 8B C4 48 89 58 10 48 89 78 18 55 48 8D A8 B8 FE FF FF 48 81 EC 40 02 00 00 "
@@ -9561,6 +10065,30 @@ public:
             reinterpret_cast<void**>(&g_originalBuildLegend)) == MH_OK;
         m_legendHooked = m_legendHookCreated && MH_EnableHook(g_buildLegendAddress) == MH_OK;
         write_status(std::string("Legend hook ") + (m_legendHooked ? "enabled." : "failed."));
+    }
+
+    // The map takes every click for itself, so that dragging moves it, except on its
+    // own button. Leave out the distance slider as well. Without this, no slider.
+    void install_slider_hook() {
+        std::uintptr_t press = 0;
+        std::array<std::uint8_t, 7> first{}, second{};
+        if (!resolve_unique_signature("map_mouse_press",
+                "48 89 5C 24 18 48 89 6C 24 20 56 57 41 54 41 55 41 56 48 83 EC 30 33 F6 "
+                "4C 89 7C 24 68 89 74 24 60 48 8B D9 48 8B 89 D8 04 00 00 4D 8B F1 4D 8B E8 48 8B EA",
+                g_codeSpans, g_moduleBase, press) ||
+            // Both of its uses of the byte that says whether the map takes clicks.
+            !read_at(press + 0x8D, first) || !read_at(press + 0x13F, second) ||
+            first != std::array<std::uint8_t, 7>{0x40, 0x38, 0xB3, 0x30, 0x05, 0x00, 0x00} ||
+            second != std::array<std::uint8_t, 7>{0x80, 0xBB, 0x30, 0x05, 0x00, 0x00, 0x00}) {
+            write_status("WARNING: Map clicks not recognised; the distance slider is unavailable.");
+            return;
+        }
+        auto* target = reinterpret_cast<void*>(press);
+        if (MH_CreateHook(target, reinterpret_cast<void*>(&hooked_map_mouse_press),
+                          reinterpret_cast<void**>(&g_originalMapMousePress)) != MH_OK) return;
+        m_viewHooks.push_back(target);
+        g_slider.clicks = MH_EnableHook(target) == MH_OK;
+        write_status(std::string("Distance slider ") + (g_slider.clicks ? "available." : "unavailable."));
     }
 
     // All four map views, and keys that go round them. Optional.
