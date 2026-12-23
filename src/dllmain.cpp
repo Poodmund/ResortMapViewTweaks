@@ -773,7 +773,7 @@ covered_lines = hidden
 
 ; How the landscape looks while the map is open: default (as in the game), bright
 ; (whiter snow, paler shadows), painted (like a printed piste map, and always
-; under a clear late-morning sky, with a painted sky and distant haze; the real
+; under a clear daytime sky, with a painted sky and distant haze; the real
 ; time and weather do not change).
 map_look = painted
 
@@ -7218,6 +7218,9 @@ struct DistanceSlider {
     std::uintptr_t map = 0;
     GroundObject panel;
     RC::Unreal::UObject *slider = nullptr, *text = nullptr; // inside the panel
+    RC::Unreal::UObject *sun = nullptr, *sunText = nullptr; // the button, if there is one
+    bool sunShown = true;
+    bool afternoon = false;   // the sun of the Painted look; kept until the game is closed
     float value = 1.f;        // 1 = everything
     int idleTicks = 1000, tries = 0;
     bool collapsed = false;
@@ -7252,43 +7255,49 @@ std::uintptr_t __fastcall hooked_map_mouse_press(std::uintptr_t mapWidget, std::
     return result;
 }
 
-// Plain round shapes in the map's colours for the bar and the handle. Only values of
-// a new slider that has not been drawn yet are changed.
+// A plain round shape in the map's dark colour for one part of a widget's style.
+// False if the engine's types are not as expected.
+bool shape_style(std::byte* style, RC::Unreal::UStruct* styleType, const wchar_t* name, float side, float strength) {
+    auto* brushType = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UStruct*>(
+        nullptr, nullptr, STR("/Script/SlateCore.SlateBrush"));
+    if (!style || !styleType || !brushType) return false;
+    auto* size = brushType->GetPropertyByNameInChain(STR("ImageSize"));
+    auto* resource = brushType->GetPropertyByNameInChain(STR("ResourceName"));
+    auto* property = styleType->GetPropertyByNameInChain(name);
+    if (!size || size->GetSize() != 8 || !resource || resource->GetSize() != 8 ||
+        !property || static_cast<std::size_t>(property->GetSize()) != g_layout.brushSize) return false;
+    auto* brush = style + property->GetOffset_Internal();
+    const std::array<float, 2> image{side, side};
+    const LinearColorParam tint{g_darkColor[0], g_darkColor[1], g_darkColor[2], strength};
+    const float none = 0.f;
+    brush[g_layout.brushDrawAs] = std::byte{4}; // ESlateBrushDrawType::RoundedBox
+    std::memcpy(brush + size->GetOffset_Internal(), &image, sizeof(image));
+    std::memset(brush + resource->GetOffset_Internal(), 0, 8); // no picture
+    std::memcpy(brush + g_layout.brushTintColor, &tint, sizeof(tint));
+    brush[g_layout.brushTintRule] = std::byte{0};
+    std::memcpy(brush + g_layout.brushOutlineWidth, &none, sizeof(none));
+    for (std::size_t i = 0; i < 4; ++i) {
+        const double wide = side / 2;
+        const float narrow = side / 2;
+        if (g_layout.brushCornerRadiiSize == 32)
+            std::memcpy(brush + g_layout.brushCornerRadii + i * 8, &wide, 8);
+        else if (g_layout.brushCornerRadiiSize == 16)
+            std::memcpy(brush + g_layout.brushCornerRadii + i * 4, &narrow, 4);
+    }
+    return true;
+}
+
+// Only values of a new widget that has not been drawn yet are changed, here and below.
 void style_slider(RC::Unreal::UObject* slider) {
     using RC::Unreal::UObjectGlobals::StaticFindObject;
     auto* style = slider->GetValuePtrByPropertyNameInChain<std::byte>(STR("WidgetStyle"));
     auto* styleType = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, STR("/Script/SlateCore.SliderStyle"));
-    auto* brushType = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, STR("/Script/SlateCore.SlateBrush"));
-    if (!style || !styleType || !brushType) return;
-    auto* size = brushType->GetPropertyByNameInChain(STR("ImageSize"));
-    auto* resource = brushType->GetPropertyByNameInChain(STR("ResourceName"));
-    auto* thickness = styleType->GetPropertyByNameInChain(STR("BarThickness"));
-    if (!size || size->GetSize() != 8 || !resource || resource->GetSize() != 8 ||
-        !thickness || thickness->GetSize() != 4) return;
-    const auto shape = [&](const wchar_t* name, float side, float strength) {
-        auto* property = styleType->GetPropertyByNameInChain(name);
-        if (!property || static_cast<std::size_t>(property->GetSize()) != g_layout.brushSize) return;
-        auto* brush = style + property->GetOffset_Internal();
-        const std::array<float, 2> image{side, side};
-        const LinearColorParam tint{g_darkColor[0], g_darkColor[1], g_darkColor[2], strength};
-        const float none = 0.f;
-        brush[g_layout.brushDrawAs] = std::byte{4}; // ESlateBrushDrawType::RoundedBox
-        std::memcpy(brush + size->GetOffset_Internal(), &image, sizeof(image));
-        std::memset(brush + resource->GetOffset_Internal(), 0, 8); // no picture
-        std::memcpy(brush + g_layout.brushTintColor, &tint, sizeof(tint));
-        brush[g_layout.brushTintRule] = std::byte{0};
-        std::memcpy(brush + g_layout.brushOutlineWidth, &none, sizeof(none));
-        for (std::size_t i = 0; i < 4; ++i) {
-            const double wide = side / 2;
-            const float narrow = side / 2;
-            if (g_layout.brushCornerRadiiSize == 32)
-                std::memcpy(brush + g_layout.brushCornerRadii + i * 8, &wide, 8);
-            else if (g_layout.brushCornerRadiiSize == 16)
-                std::memcpy(brush + g_layout.brushCornerRadii + i * 4, &narrow, 4);
-        }
-    };
-    for (const wchar_t* name : {STR("NormalBarImage"), STR("HoveredBarImage")}) shape(name, 4.f, 0.35f);
-    for (const wchar_t* name : {STR("NormalThumbImage"), STR("HoveredThumbImage")}) shape(name, 16.f, 1.f);
+    auto* thickness = styleType ? styleType->GetPropertyByNameInChain(STR("BarThickness")) : nullptr;
+    if (!style || !thickness || thickness->GetSize() != 4) return;
+    for (const wchar_t* name : {STR("NormalBarImage"), STR("HoveredBarImage")})
+        shape_style(style, styleType, name, 4.f, 0.35f);
+    for (const wchar_t* name : {STR("NormalThumbImage"), STR("HoveredThumbImage")})
+        shape_style(style, styleType, name, 16.f, 1.f);
     const float bar = 4.f;
     std::memcpy(style + thickness->GetOffset_Internal(), &bar, sizeof(bar));
 }
@@ -7296,6 +7305,77 @@ void style_slider(RC::Unreal::UObject* slider) {
 std::wstring slider_caption() {
     return g_slider.value >= 1.f ? std::wstring(L"Distance shown: All")
         : L"Distance shown: " + std::to_wstring(static_cast<int>(std::lround(g_slider.value * 100.f))) + L"%";
+}
+
+const wchar_t* sun_caption() { return g_slider.afternoon ? L"Sun: Afternoon" : L"Sun: Morning"; }
+
+// A button that changes the sun of the Painted look between morning and afternoon. It
+// is a tick box that looks like a button, as that remembers being clicked. The map
+// works without it, so nothing is lost if it cannot be made.
+RC::Unreal::UObject* add_sun_button(RC::Unreal::UObject* column, RC::Unreal::UObject* like,
+                                    const std::vector<std::byte>& font) {
+    using RC::Unreal::UObjectGlobals::StaticFindObject;
+    auto* styleType = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, STR("/Script/SlateCore.CheckBoxStyle"));
+    auto* kind = styleType ? styleType->GetPropertyByNameInChain(STR("CheckBoxType")) : nullptr;
+    auto* inside = styleType ? styleType->GetPropertyByNameInChain(STR("Padding")) : nullptr;
+    auto* setChecked = slider_function(L"/Script/UMG.CheckBox:SetIsChecked", 1);
+    auto* setPadding = slider_function(L"/Script/UMG.VerticalBoxSlot:SetPadding", sizeof(MarginParam));
+    if (!kind || kind->GetSize() != 1 || !inside || inside->GetSize() != sizeof(MarginParam) || !setChecked ||
+        !setPadding || !slider_function(L"/Script/UMG.CheckBox:IsChecked", 1)) return nullptr;
+    auto* button = create_plate_widget(
+        StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, STR("/Script/UMG.CheckBox")), column);
+    auto* style = button ? button->GetValuePtrByPropertyNameInChain<std::byte>(STR("WidgetStyle")) : nullptr;
+    auto* across = button ? button->GetValuePtrByPropertyNameInChain<std::uint8_t>(STR("HorizontalAlignment")) : nullptr;
+    if (!style || !across) return nullptr;
+    const std::pair<const wchar_t*, float> looks[] = {
+        {STR("UncheckedImage"), 1.f}, {STR("UncheckedHoveredImage"), 0.85f}, {STR("UncheckedPressedImage"), 0.7f},
+        {STR("CheckedImage"), 1.f}, {STR("CheckedHoveredImage"), 0.85f}, {STR("CheckedPressedImage"), 0.7f}};
+    for (const auto& [name, strength] : looks)
+        if (!shape_style(style, styleType, name, 8.f, strength)) return nullptr;
+    const MarginParam room{8.f, 2.f, 8.f, 2.f};
+    std::memcpy(style + inside->GetOffset_Internal(), &room, sizeof(room));
+    style[kind->GetOffset_Internal()] = std::byte{1}; // ESlateCheckBoxType::ToggleButton
+    *across = kAlignCentre;
+    // Clicking it must not take the keyboard away from the map.
+    if (auto* focus = ground_flag(button, STR("IsFocusable"))) focus->SetPropertyValueInContainer(button, false);
+    bool checked = g_slider.afternoon;
+    button->ProcessEvent(setChecked, &checked);
+
+    if (!add_text(button, like, font, font_height(font), 1.f, sun_caption())) return nullptr;
+    auto* text = child_at(button, 0);
+    const auto* colour = text ? text->GetValuePtrByPropertyNameInChain<void>(STR("ColorAndOpacity")) : nullptr;
+    SlateColorParam tint{};
+    if (!colour || !safe_copy(&tint, colour, sizeof(tint))) return nullptr;
+    tint.r = g_lightColor[0]; tint.g = g_lightColor[1]; tint.b = g_lightColor[2]; tint.a = 1.f;
+    text->ProcessEvent(g_setColorFn, &tint);
+    CanvasAddChildParams child{button, nullptr};
+    column->ProcessEvent(g_info.addChild, &child);
+    if (!child.result) return nullptr;
+    MarginParam above{0.f, 6.f, 0.f, 0.f};
+    child.result->ProcessEvent(setPadding, &above);
+    return button;
+}
+
+// The button is only for the Painted look, which has a sun of its own.
+void update_sun_button() {
+    static auto* isChecked = slider_function(L"/Script/UMG.CheckBox:IsChecked", 1);
+    static auto* size = slider_function(L"/Script/UMG.CanvasPanelSlot:SetSize", 16);
+    if (!g_slider.sun || !isChecked || !size) return;
+    if (const bool show = g_mapLook == 2; show != g_slider.sunShown) {
+        RC::Unreal::UObject* slot = nullptr;
+        if (!read_at(reinterpret_cast<std::uintptr_t>(g_slider.panel.object) + g_layout.widgetSlot, slot) ||
+            !slot || !slot->IsA(g_canvasSlotClass)) return;
+        Vector2D area{200.0, show ? 88.0 : 54.0};
+        slot->ProcessEvent(size, &area);
+        set_widget_visibility(g_slider.sun, show ? std::uint8_t{0} : kCollapsed);
+        g_slider.sunShown = show;
+    }
+    if (!g_slider.sunShown) return;
+    bool checked = g_slider.afternoon;
+    g_slider.sun->ProcessEvent(isChecked, &checked);
+    if (checked == g_slider.afternoon) return;
+    g_slider.afternoon = checked;
+    if (g_slider.sunText) set_text(g_slider.sunText, sun_caption());
 }
 
 bool create_distance_slider(std::uintptr_t mapWidget) {
@@ -7332,7 +7412,7 @@ bool create_distance_slider(std::uintptr_t mapWidget) {
     panel->ProcessEvent(g_borderSetPaddingFn, &padding);
     g_slider.value = 1.f;
     const float height = font_height(font);
-    if (!add_text(column, like, std::move(font), height, 1.f, slider_caption())) return false;
+    if (!add_text(column, like, font, height, 1.f, slider_caption())) return false;
     style_slider(slider);
     // Clicking it must not take the keyboard away from the map.
     if (auto* focus = ground_flag(slider, STR("IsFocusable")))
@@ -7342,13 +7422,16 @@ bool create_distance_slider(std::uintptr_t mapWidget) {
     slider->ProcessEvent(setValue, &all);
     CanvasAddChildParams child{slider, nullptr};
     column->ProcessEvent(g_info.addChild, &child);
-    if (!child.result || !set_content_checked(panel, g_borderSetContentFn, column)) return false;
+    if (!child.result) return false;
+    auto* sun = add_sun_button(column, like, font);
+    if (!sun) write_status("WARNING: The sun button could not be added to the map.");
+    if (!set_content_checked(panel, g_borderSetContentFn, column)) return false;
 
     CanvasAddChildParams add{panel, nullptr};
     canvas->ProcessEvent(g_info.addChild, &add);
     if (!add.result || !add.result->IsA(g_canvasSlotClass)) return false;
     std::array<double, 4> corner{1.0, 0.0, 1.0, 0.0}; // the top right
-    Vector2D by{1.0, 0.0}, position{-24.0, 24.0}, area{200.0, 54.0};
+    Vector2D by{1.0, 0.0}, position{-24.0, 24.0}, area{200.0, sun ? 88.0 : 54.0};
     std::int32_t above = 5;
     add.result->ProcessEvent(anchors, corner.data());
     add.result->ProcessEvent(alignment, &by);
@@ -7359,6 +7442,9 @@ bool create_distance_slider(std::uintptr_t mapWidget) {
     g_slider.panel = ground_object(panel);
     g_slider.slider = slider;
     g_slider.text = child_at(column, 0);
+    g_slider.sun = sun;
+    g_slider.sunText = sun ? child_at(sun, 0) : nullptr;
+    g_slider.sunShown = true;
     g_slider.collapsed = false;
     write_status("SLIDER: added to the map");
     return true;
@@ -7393,6 +7479,7 @@ bool update_distance_slider(std::uintptr_t mapWidget) {
         set_widget_visibility(g_slider.panel.object, 0); // visible, and takes the mouse
         g_slider.collapsed = false;
     }
+    update_sun_button();
     float value = 1.f;
     if (opened || g_slider.value > 1.f) g_slider.slider->ProcessEvent(setValue, &value); // start with everything
     g_slider.slider->ProcessEvent(getValue, &value);
@@ -8357,25 +8444,26 @@ void resolve_ground_functions() {
 // weight and materials are left alone: tilt-shift and the colour-vision filter
 // use those.
 enum LookField { kLookSaturation, kLookContrast, kLookGain, kLookHighlightGain, kLookShadowGain,
-                 kLookHighlights, kLookShadows, kLookDetail, kLookShadowRange, kLookFields };
+                 kLookShadowSaturation, kLookHighlights, kLookShadows, kLookDetail, kLookShadowRange, kLookFields };
 struct LookValue { std::array<double, 4> v{1.0, 1.0, 1.0, 1.0}; }; // red, green, blue, all
 struct LookStyle { std::array<LookValue, kLookFields> fields; };
 constexpr const wchar_t* kLookNames[kLookFields] = {
     L"ColorSaturation", L"ColorContrast", L"ColorGain", L"ColorGainHighlights",
-    L"ColorGainShadows",
+    L"ColorGainShadows", L"ColorSaturationShadows",
     L"LocalExposureHighlightContrastScale", L"LocalExposureShadowContrastScale",
     L"LocalExposureDetailStrength", L"ColorCorrectionShadowsMax"};
-constexpr bool look_is_colour(int field) { return field <= kLookShadowGain; }
+constexpr bool look_is_colour(int field) { return field <= kLookShadowSaturation; }
 // The engine's values where the game sets none.
 constexpr double look_default(int field) { return field == kLookShadowRange ? 0.09 : 1.0; }
 
 // Brighter snow with less blue in it, and paler shadows. Painted also keeps the
-// darkest tones, which are the forests, dark and turns them from purple to green.
+// darkest tones, which are the forests and rock, dark. It takes most of the colour out
+// of those, as rock in the shade is a deep blue, and tints them green.
 const LookStyle kLookStyles[] = {
     {{{{{1, 1, 1, 0.90}}, {{1, 1, 1, 1.0}}, {{1.10, 1.00, 0.84, 1.9}}, {{1, 1, 1, 0.80}},
-       {{1, 1, 1, 1}}, {{0.80}}, {{0.60}}, {{1.0}}, {{0.09}}}}},  // bright
+       {{1, 1, 1, 1}}, {{1, 1, 1, 1}}, {{0.80}}, {{0.60}}, {{1.0}}, {{0.09}}}}},  // bright
     {{{{{1, 1, 1, 1.15}}, {{1, 1, 1, 1.15}}, {{1.14, 1.03, 0.82, 3.0}}, {{1, 1, 1, 0.75}},
-       {{0.43, 0.58, 0.43, 1}}, {{0.70}}, {{0.45}}, {{0.80}}, {{0.24}}}}}, // painted
+       {{0.41, 0.585, 0.50, 1.35}}, {{1, 1, 1, 0.25}}, {{0.70}}, {{0.45}}, {{0.80}}, {{0.24}}}}}, // painted
 };
 
 struct MapLook {
@@ -8403,8 +8491,9 @@ float look_strength() { return g_look.held.object ? g_look.level : 0.f; }
 
 // --- Clear sky -----------------------------------------------------------------
 // A printed piste map is always drawn on a sunny day, so the Painted look lights
-// the map as at 11 am under a clear sky. Only the picture changes: the game's own
-// lighting and weather-effect updates are given a clear late morning to work from,
+// the map as at 10 am under a clear sky, or 2 pm with the button on the map. Only the
+// picture changes: the game's own lighting and weather-effect updates are given a clear
+// day to work from,
 // and the real time and weather are put back before they return.
 using SkyTickFn = void(__fastcall*)(std::uintptr_t controller, float deltaSeconds);
 using WeatherPictureFn = void(__fastcall*)(std::uintptr_t weather);
@@ -8429,6 +8518,7 @@ struct ClearSky {
     RC::Unreal::UFunction *setVisible = nullptr, *setHidden = nullptr;
     RC::Unreal::FBoolProperty *visible = nullptr, *hidden = nullptr;
     float realPhase = -1.f, clearPhase = 0.f;  // how far through the month
+    float clearHour = 0.f;                     // the time of day that is
     float hurry = 0.f;                         // seconds of quick exposure still to go
     std::vector<std::pair<GroundObject, bool>> putAway; // and whether it is an actor
 } g_sky;
@@ -8825,13 +8915,14 @@ RC::Unreal::UObject* look_subsystem(std::uintptr_t mapWidget, RC::Unreal::UClass
     return params.result;
 }
 
-// Where 11 am today is in the month. False if the sums do not agree with the game's clock.
+// Where the hour to show today is in the month. False if the sums do not agree with the game's clock.
 bool find_clear_phase(std::uintptr_t mapWidget) {
     auto* time = look_subsystem(mapWidget, g_look.timeClass);
     float phase = 0.f, hour = -1.f;
     std::int32_t days = 0;
     if (!time || !read_at(reinterpret_cast<std::uintptr_t>(time) + g_sky.monthPhase, phase)) return false;
-    if (phase == g_sky.realPhase) return true;
+    const float show = g_slider.afternoon ? 14.f : 10.f; // as far from midday
+    if (phase == g_sky.realPhase && show == g_sky.clearHour) return true;
     time->ProcessEvent(g_sky.getDays, &days);
     time->ProcessEvent(g_sky.getHour, &hour);
     if (days < 1 || days > 366 || !std::isfinite(phase) || phase < 0.f || phase > 1.f) return false;
@@ -8839,8 +8930,13 @@ bool find_clear_phase(std::uintptr_t mapWidget) {
     const float apart = std::fabs((date - std::floor(date)) * 24.f - hour);
     if (std::min(apart, 24.f - apart) > 0.1f) return false;
     g_sky.realPhase = phase;
-    g_sky.clearPhase = (std::min(std::floor(date), static_cast<float>(days - 1)) + 11.f / 24.f) /
+    g_sky.clearPhase = (std::min(std::floor(date), static_cast<float>(days - 1)) + show / 24.f) /
                        static_cast<float>(days);
+    if (show != g_sky.clearHour && g_sky.on) {
+        g_sky.hurry = 1.f;
+        write_status("SKY: shown as at " + std::to_string(static_cast<int>(show)) + ":00");
+    }
+    g_sky.clearHour = show;
     return true;
 }
 
@@ -9224,10 +9320,76 @@ void update_map_tilt(std::uintptr_t mapWidget) {
     if (pitch != r.pitch && write_pitch(pitch)) g_tilt.written = pitch;
 }
 
+// --- Rock on the ground ----------------------------------------------------------
+// The terrain turns from snow to rock over a wide range of slopes, and the thin snow
+// between is a strong blue. Painted lets the rock begin just before the slope where
+// it is complete, which leaves plain snow up to a clear edge. The value is only used
+// for the picture; the game's own is put back with its other colours.
+struct RockEdge {
+    bool on = false, failed = false;
+    float original = 0.f;
+} g_rockEdge;
+
+void set_rock_edge(bool on) {
+    using namespace RC::Unreal;
+    if (on == g_rockEdge.on || g_rockEdge.failed || !g_look.held.object) return;
+    g_rockEdge.on = on; // also without its world: the value goes with that
+    if (!ground_object_alive(g_look.held)) return;
+    const auto function = [](const wchar_t* path) {
+        return UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, path); };
+    auto* library = UObjectGlobals::StaticFindObject<UObject*>(
+        nullptr, nullptr, STR("/Script/Engine.Default__KismetMaterialLibrary"));
+    auto* values = UObjectGlobals::StaticFindObject<UObject*>(
+        nullptr, nullptr, STR("/Game/Materials/MPC_TerrainSurface.MPC_TerrainSurface"));
+    auto* get = function(STR("/Script/Engine.KismetMaterialLibrary:GetScalarParameterValue"));
+    auto* set = function(STR("/Script/Engine.KismetMaterialLibrary:SetScalarParameterValue"));
+    struct Params { UObject *context, *collection; FName name; float value; };
+    static_assert(offsetof(Params, value) == 24);
+    if (!library || !values || !get || !set || parameter_bytes(get) != 28 || parameter_bytes(set) != 28) {
+        g_rockEdge = {false, true};
+        write_status("WARNING: The slopes of rock were not found; Painted keeps the game's rock edges.");
+        return;
+    }
+    const auto read = [&](const wchar_t* name) {
+        Params params{g_look.held.object, values, FName(name), 0.f};
+        library->ProcessEvent(get, &params);
+        return params.value;
+    };
+    float start = g_rockEdge.original;
+    if (on) {
+        g_rockEdge.original = read(STR("RockSlopeStartDeg"));
+        const float full = read(STR("RockSlopeFullDeg"));
+        if (!(g_rockEdge.original > 0.f) || !(full > g_rockEdge.original) || !(full < 90.f)) {
+            g_rockEdge = {false, true};
+            write_status("WARNING: The slopes of rock are not as expected; Painted keeps the game's rock edges.");
+            return;
+        }
+        start = full - (full - g_rockEdge.original) * 0.2f;
+    }
+    Params params{g_look.held.object, values, FName(STR("RockSlopeStartDeg")), start};
+    library->ProcessEvent(set, &params);
+
+    // The ground may be kept as a finished picture: have it drawn again.
+    auto* redraw = function(STR("/Script/Engine.RuntimeVirtualTextureComponent:Invalidate"));
+    std::vector<UObject*> pictures;
+    UObjectGlobals::FindAllOf(STR("RuntimeVirtualTextureComponent"), pictures);
+    if (redraw && parameter_bytes(redraw) <= 0x40)
+        for (auto* picture : pictures) {
+            struct { Vector3D origin, extent; double radius; std::uint8_t priority[8]; } everything{
+                {0.0, 0.0, 0.0}, {1.0e6, 1.0e6, 1.0e6}, 1.8e6, {}};
+            picture->ProcessEvent(redraw, &everything);
+        }
+    write_status("LOOK: rock starts at " + std::to_string(start) + " degrees, ground pictures=" +
+                 std::to_string(pictures.size()));
+}
+
 void update_map_look(std::uintptr_t mapWidget, float deltaSeconds) {
     if (!g_look.ready) return;
     const bool wanted = g_mapLook > 0;
-    if (g_look.held.object && !ground_object_alive(g_look.held)) g_look.held = {};
+    if (g_look.held.object && !ground_object_alive(g_look.held)) {
+        g_look.held = {};
+        g_rockEdge.on = false; // that went with its world
+    }
     if (!g_look.held.object) {
         g_look.level = 0.f;
         if (!wanted) return;
@@ -9253,6 +9415,7 @@ void update_map_look(std::uintptr_t mapWidget, float deltaSeconds) {
     if (level == g_look.level && style == g_look.style && g_look.night == before && level > 0.f) return;
     g_look.level = level;
     g_look.style = style;
+    set_rock_edge(g_mapLook == 2);
     if (!wanted && level <= 0.f) release_look();
     else write_look();
     for (const auto& bowl : g_ground.bowls)
@@ -9265,6 +9428,7 @@ void look_engine_tick(float deltaSeconds) {
     if (g_look.idleTicks < 4) return;
     end_clear_sky();
     if (!g_look.held.object) return;
+    set_rock_edge(false);
     g_look.level -= std::clamp(deltaSeconds, 0.001f, 0.1f) / 0.5f;
     if (g_look.level <= 0.f || !ground_object_alive(g_look.held)) release_look();
     else write_look();
