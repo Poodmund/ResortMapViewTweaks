@@ -751,17 +751,6 @@ last_lift_times = shown
 ; default, shown.
 hub_facilities = shown
 
-; The signs behind hub names: default (brown, for every hub), ticket offices (dark
-; like lift names, only for hubs with a ticket office; the others are plain text).
-hub_signs = ticket offices
-
-; The game's small altitude markers on peaks: default, hidden.
-altitude_markers = hidden
-
-; Which hub and lift names show: default (the game's choice for each side of the
-; resort), always shown (from all sides).
-hub_lift_names = default
-
 ; The easiest way down from the hub under the mouse: default, shown.
 ; shown: lights up the gentlest way from there to a hub with a ticket office.
 easiest_way_down = shown
@@ -891,9 +880,6 @@ std::atomic<int> g_ungroomedStyle{0};   // 1 = dotted
 std::atomic<int> g_nightStyle{1};       // 1 = glow
 std::atomic<int> g_liftTimes{1};        // 1 = shown
 std::atomic<int> g_areaFacilities{1};   // 1 = shown
-std::atomic<int> g_hubSigns{1};         // 1 = dark, only for hubs with a ticket office
-std::atomic<int> g_altitudeMarkers{1};  // 1 = hidden
-std::atomic<int> g_placeNames{0};       // hub and lift names: 1 = always shown
 std::atomic<int> g_mapLook{2};          // 1 = bright, 2 = painted
 std::atomic<int> g_easiestWay{1};       // 1 = shown for the hub under the mouse
 std::atomic<int> g_coveredLines{1};     // 1 = hidden
@@ -913,9 +899,6 @@ const ChoiceSetting kChoiceSettings[] = {
     {"night_skiing", {"default", "glow"}, 1, &g_nightStyle},
     {"last_lift_times", {"default", "shown"}, 1, &g_liftTimes},
     {"hub_facilities", {"default", "shown"}, 1, &g_areaFacilities},
-    {"hub_signs", {"default", "ticket offices"}, 1, &g_hubSigns},
-    {"altitude_markers", {"default", "hidden"}, 1, &g_altitudeMarkers},
-    {"hub_lift_names", {"default", "always shown"}, 0, &g_placeNames},
     {"easiest_way_down", {"default", "shown"}, 1, &g_easiestWay},
     {"covered_lines", {"default", "hidden"}, 1, &g_coveredLines},
     {"map_look", {"default", "bright", "painted"}, 2, &g_mapLook},
@@ -2095,7 +2078,7 @@ void empty_peak_marker(RC::Unreal::UObject* marker);
 
 std::uintptr_t __fastcall hooked_add_map_label(std::uintptr_t panel,
                                                 std::uintptr_t child) {
-    if (child && g_altitudeMarkers == 1 && g_peakMarkerReturn &&
+    if (child && !map_left_alone() && g_peakMarkerReturn &&
         reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == g_peakMarkerReturn)
         empty_peak_marker(reinterpret_cast<RC::Unreal::UObject*>(child));
     if (panel && child && g_captureMapAttachments.load(std::memory_order_relaxed) &&
@@ -4564,7 +4547,7 @@ void refresh_resort_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext
     struct Area { Guid id; Vector3D low, high; };
     std::vector<Area> known;
     if (g_info.buildingsReady &&
-        (g_areaFacilities == 1 || g_easiestWay == 1 || g_hubSigns == 1) &&
+        (g_areaFacilities == 1 || g_easiestWay == 1 || !map_left_alone()) &&
         read_at(sourceContext + kAreaRecordsOffset, areas) && areas.data &&
         areas.num > 0 && areas.num <= 1024 && areas.max >= areas.num) {
         for (std::int32_t i = 0; i < areas.num; ++i) {
@@ -4786,11 +4769,11 @@ std::uintptr_t __fastcall hooked_make_area_label(std::uintptr_t mapWidget, std::
     Guid id{};
     if (!label || !area || !read_at(area, id)) return result;
     const auto found = g_areaCapabilities.find(id);
-    const bool onSign = g_hubSigns != 1 || !g_facilitiesKnown ||
+    const bool onSign = map_left_alone() || !g_facilitiesKnown ||
         (found != g_areaCapabilities.end() && (found->second & kTicketOffice));
     if (g_areaFacilities == 1 && !g_symbolFont.empty()) add_facility_symbols(label, id, onSign);
     if (!onSign) remove_hub_sign(label);
-    else if (g_hubSigns == 1) darken_hub_sign(label);
+    else if (!map_left_alone()) darken_hub_sign(label);
     return result;
 }
 
@@ -6882,20 +6865,20 @@ std::optional<std::vector<std::int32_t>> read_face_list(const ArrayHeader& list,
     return result;
 }
 
-// Log what was covered and what the game would have left out, when that changes.
+// Log what was covered, when that changes.
 struct SightReport {
     const char* title;
-    std::string last, covered, added;
+    std::string last, covered;
     int lines = 0;
-    void begin() { covered.clear(); added.clear(); }
-    void note(std::string& list, std::uintptr_t nameText) {
-        if (!list.empty()) list += ", ";
+    void begin() { covered.clear(); }
+    void note(std::uintptr_t nameText) {
+        if (!covered.empty()) covered += ", ";
         for (const wchar_t c : ftext_to_label_name(reinterpret_cast<const RC::Unreal::FText*>(nameText)))
-            list += c < 128 ? static_cast<char>(c) : '?';
+            covered += c < 128 ? static_cast<char>(c) : '?';
     }
     void end(std::int32_t face) {
         const std::string line = std::string(title) + ": face=" + std::to_string(face) +
-            " behind_terrain=[" + covered + "] other_faces=[" + added + "]";
+            " behind_terrain=[" + covered + "]";
         if (line != last && lines++ < 40) write_status(line);
         last = line;
     }
@@ -6915,10 +6898,9 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
     static SightReport areaReport{"HUBS"}, liftReport{"LIFTS"};
     g_terrainHeights.clear(); // the terrain may have been reshaped
     g_edgeHeights.clear();
-    const bool everyFace = g_placeNames == 1, hideCovered = hides_covered();
     ArrayHeader faces{};
     std::int32_t face = -1;
-    if (!(everyFace || hideCovered) || !g_faceListsKnown || !g_ground.terrain ||
+    if (!hides_covered() || !g_faceListsKnown || !g_ground.terrain ||
         !g_ground.height || !mapWidget || !sourceContext ||
         !read_at(sourceContext + kFacesOffset, faces) ||
         !read_at(sourceContext + kCurrentFaceOffset, face) || !faces.data || faces.num < 1 ||
@@ -6945,7 +6927,7 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
         bool readable = true;
         areaReport.begin();
         for (std::int32_t i = 0; i < areas.num && readable; ++i) {
-            if (!everyFace && !before.count(i)) continue;
+            if (!before.count(i)) continue;
             const auto record = areas.data + static_cast<std::uintptr_t>(i) * kAreaRecordBytes;
             Vector3D low{}, high{};
             readable = read_at(record + kAreaBoxOffset, low) &&
@@ -6954,16 +6936,15 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
             Vector3D place{(low.x + high.x) / 2, (low.y + high.y) / 2, 0.0};
             place.z = ground_height(context, place.x, place.y);
             const bool ticketOffice = has_ticket_office(record);
-            const bool hidden = hideCovered &&
+            const bool hidden =
                 hub_covered(context, camera->origin, place, low, high, ticketOffice, false);
-            if (static std::atomic<unsigned int> reports{0}; ticketOffice && hideCovered && reports.fetch_add(1) < 400)
+            if (static std::atomic<unsigned int> reports{0}; ticketOffice && reports.fetch_add(1) < 400)
                 write_status("HUB " + std::to_string(i) + " in sight: " + std::to_string(static_cast<int>(
                     100.0 * hub_in_sight(context, camera->origin, low, high))) + "% of " +
                     std::to_string(static_cast<int>((high.x - low.x) / 100.0)) + "x" +
                     std::to_string(static_cast<int>((high.y - low.y) / 100.0)) + "m" + (hidden ? ", hidden" : ""));
-            if (!hidden) m_areas.indices.push_back(i);
-            if (hidden) areaReport.note(areaReport.covered, record + kAreaNameOffset);
-            else if (!before.count(i)) areaReport.note(areaReport.added, record + kAreaNameOffset);
+            if (hidden) areaReport.note(record + kAreaNameOffset);
+            else m_areas.indices.push_back(i);
         }
         if (readable) {
             areaReport.end(face);
@@ -6971,7 +6952,7 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
         }
     }
 
-    // Trails and lifts share a list. Trails stay on their own face.
+    // Trails and lifts share a list.
     ArrayHeader items{}, listedItems{};
     before.clear();
     if (!read_lists(0x70, kFaceItemsOffset, kMaxSourceRecords, items, listedItems, before))
@@ -6979,7 +6960,7 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
     liftReport.begin();
     for (std::int32_t i = 0; i < items.num; ++i) {
         const auto record = items.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes;
-        const bool listed = before.count(i) != 0;
+        if (!before.count(i)) continue;
         std::uint8_t shape = 0xFF; // 0 = trail or bowl, 1 = lift
         ArrayHeader points{};
         std::vector<Vector3D> path;
@@ -6990,15 +6971,9 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
                            path.size() * sizeof(Vector3D))) path.clear();
         }
         const bool lift = shape == 1;
-        if (path.empty() || (!listed && !(lift && everyFace))) {
-            if (listed) m_items.indices.push_back(i);
-            continue;
-        }
-        const bool seen = !hideCovered ||
-            line_in_sight(context, camera->origin, path, lift ? 2 : 1);
+        const bool seen = path.empty() || line_in_sight(context, camera->origin, path, lift ? 2 : 1);
         if (seen) m_items.indices.push_back(i);
-        if (lift && !seen) liftReport.note(liftReport.covered, record + kSourceRecordNameOffset);
-        else if (lift && !listed) liftReport.note(liftReport.added, record + kSourceRecordNameOffset);
+        if (lift && !seen) liftReport.note(record + kSourceRecordNameOffset);
     }
     liftReport.end(face);
     replace(m_items, faceAddress + kFaceItemsOffset, listedItems);
@@ -7829,7 +7804,7 @@ void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
     ArrayHeader areas{}, records{}, items{};
     std::vector<PlacedLabel> placed;
     RC::Unreal::UObject* canvas = nullptr;
-    if (g_hubSigns != 1 || !g_facilitiesKnown || !g_along.ready || !g_ground.terrain ||
+    if (map_left_alone() || !g_facilitiesKnown || !g_along.ready || !g_ground.terrain ||
         !g_ground.height || !mapWidget || !sourceContext ||
         !read_at(sourceContext + kAreaRecordsOffset, areas) || !areas.data || areas.num < 1 ||
         areas.num > 1024 || areas.max < areas.num ||
