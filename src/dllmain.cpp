@@ -3170,8 +3170,19 @@ struct WayDown {
     bool active = false;
     std::uintptr_t mapWidget = 0, layer = 0;
     std::int32_t start = -1, goal = -1; // hubs
+    std::wstring goalName;
+    double length = 0.0;                // centimetres
+    int hardest = 0;                    // 0 green, 1 blue, 2 red, 3 black
+    bool closed = false;                // some of it is
+    std::size_t choice = 0, choices = 1; // there may be a way to several hubs
     std::unordered_map<std::int32_t, WayDownPart> parts; // by source-record index
 } g_wayDown;
+// Which of the ways from a hub is shown. They take turns while the mouse is on it.
+struct WayTurn {
+    std::int32_t start = -1;
+    std::size_t choice = 0;
+    std::chrono::steady_clock::time_point since{};
+} g_wayTurn;
 
 // The player camera as a simple perspective projection into map units.
 struct MapCamera {
@@ -3905,8 +3916,11 @@ void __fastcall hooked_highlight_legend(std::uintptr_t mapWidget) {
         ? g_legendRows.find(hovered) : g_legendRows.end();
     if (row != g_legendRows.end())
         highlight_records(mapWidget, [&](std::int32_t i) { return legend_row_covers(row->second, i); });
-    else if (!highlight_way_down(mapWidget))
+    else if (highlight_way_down(mapWidget))
+        return;
+    else
         g_originalHighlightLegend(mapWidget);
+    g_wayTurn = {};
 }
 
 // A small piece of shaded bowl: one soft patch, or a few stripes. With several
@@ -5032,7 +5046,7 @@ struct TrailNetwork {
         std::vector<double> along;
         std::vector<Link> links; // sorted from top to bottom
     };
-    struct Hub { Guid id{}; Vector3D low{}, high{}; std::string name; };
+    struct Hub { Guid id{}; Vector3D low{}, high{}; std::string name; std::wstring shownName; };
     bool built = false;
     std::vector<Trail> trails;
     std::vector<Hub> hubs;       // the first places; the junctions follow
@@ -5098,6 +5112,7 @@ void build_trail_network(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
         if (!read_at(record, hub.id) || !read_at(record + kAreaBoxOffset, hub.low) ||
             !read_at(record + kAreaBoxOffset + sizeof(Vector3D), hub.high)) return;
         hub.name = narrow(ftext_to_label_name(reinterpret_cast<const RC::Unreal::FText*>(record + 0x78)));
+        hub.shownName = ftext_to_string(reinterpret_cast<const RC::Unreal::FText*>(record + 0x78));
         network.hubs.push_back(std::move(hub));
     }
     const auto inside = [&](const TrailNetwork::Hub& hub, const Vector3D& p) {
@@ -5221,8 +5236,9 @@ void build_trail_network(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
 // of a higher one, and a closed trail is worst of all.
 using WayCost = std::array<double, 5>; // closed, black, red, blue, green: centimetres
 
-// Find the way from a hub and put it in g_wayDown. Returns false if there is none.
-bool find_way_down(std::size_t start) {
+// Find the ways from a hub and put one of them in g_wayDown: the gentlest to each hub
+// with a ticket office, the gentlest of all first. Returns false if there is none.
+bool find_way_down(std::size_t start, std::size_t choice) {
     const auto& network = g_network;
     if (start >= network.hubs.size()) return false;
     const auto is_base = [&](std::size_t hub) {
@@ -5254,13 +5270,17 @@ bool find_way_down(std::size_t start) {
         queue.push({c, vertex});
     };
     reach(start, WayCost{}, count);
-    std::size_t goal = count;
+    std::vector<std::size_t> goals;
     while (!queue.empty()) {
         const auto [c, vertex] = queue.top();
         queue.pop();
         if (done[vertex]) continue;
         done[vertex] = true;
-        if (vertex < network.hubs.size() && is_base(vertex)) { goal = vertex; break; }
+        if (vertex < network.hubs.size() && is_base(vertex)) {
+            // Closed trails only count if there is no other way down at all.
+            if (goals.empty() || !(c[0] > 0.0)) goals.push_back(vertex);
+            continue;
+        }
         if (trailOf[vertex] < 0) {
             for (const auto& link : network.places[vertex])
                 reach(offset[static_cast<std::size_t>(link.trail)] + link.link, c, vertex);
@@ -5269,7 +5289,9 @@ bool find_way_down(std::size_t start) {
         const auto t = static_cast<std::size_t>(trailOf[vertex]);
         const auto& trail = network.trails[t];
         const std::size_t i = vertex - offset[t];
-        reach(static_cast<std::size_t>(trail.links[i].place), c, vertex);
+        const auto place = static_cast<std::size_t>(trail.links[i].place);
+        reach(place, c, vertex);
+        if (place < network.hubs.size() && is_base(place)) continue; // the way ends here
         if (i + 1 < trail.links.size()) {
             WayCost next = c;
             const double length = trail.links[i + 1].at - trail.links[i].at;
@@ -5278,6 +5300,7 @@ bool find_way_down(std::size_t start) {
             reach(vertex + 1, next, vertex);
         }
     }
+    std::size_t goal = goals.empty() ? count : goals[choice % goals.size()];
     if (goal == count) {
         // No base below: go to the lowest hub that can be reached.
         double lowest = network.hubs[start].low.z;
@@ -5309,6 +5332,17 @@ bool find_way_down(std::size_t start) {
     if (g_wayDown.parts.empty()) return false;
     g_wayDown.start = static_cast<std::int32_t>(start);
     g_wayDown.goal = static_cast<std::int32_t>(goal);
+    g_wayDown.choices = std::max<std::size_t>(goals.size(), 1);
+    g_wayDown.choice = choice % g_wayDown.choices;
+    g_wayDown.goalName = network.hubs[goal].shownName;
+    g_wayDown.closed = cost[goal][0] > 0.0;
+    g_wayDown.length = 0.0;
+    g_wayDown.hardest = 0;
+    for (int level = 0; level < 4; ++level) {
+        const double length = cost[goal][static_cast<std::size_t>(4 - level)];
+        g_wayDown.length += length;
+        if (length > 0.0) g_wayDown.hardest = level;
+    }
     static std::atomic<unsigned int> reports{0};
     if (reports.fetch_add(1) < 80) {
         std::string way;
@@ -5317,7 +5351,8 @@ bool find_way_down(std::size_t start) {
         const auto metres = [](double v) { return std::to_string(static_cast<int>(v / 100.0)); };
         write_status("WAY DOWN: " + network.hubs[start].name + " -> " + network.hubs[goal].name +
                      " green=" + metres(c[4]) + " blue=" + metres(c[3]) + " red=" + metres(c[2]) +
-                     " black=" + metres(c[1]) + " closed=" + metres(c[0]) + " trails(index:level)=" + way);
+                     " black=" + metres(c[1]) + " closed=" + metres(c[0]) + " way=" + std::to_string(g_wayDown.choice + 1) + "/" +
+                     std::to_string(g_wayDown.choices) + " trails(index:level)=" + way);
     }
     return true;
 }
@@ -5349,7 +5384,8 @@ bool highlight_way_down(std::uintptr_t mapWidget) {
     const auto source = g_resolveWeakObject(mapWidget + kLegendSourceOffset);
     if (!source) return false;
     if (!g_network.built) build_trail_network(mapWidget, source);
-    if (!g_network.built || !find_way_down(static_cast<std::size_t>(hub))) {
+    if (hub != g_wayTurn.start) g_wayTurn = {hub, 0, std::chrono::steady_clock::now()};
+    if (!g_network.built || !find_way_down(static_cast<std::size_t>(hub), g_wayTurn.choice)) {
         g_wayDown = {};
         return false;
     }
@@ -5907,6 +5943,7 @@ void hide_covered_places(std::uintptr_t mapWidget);
 void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 void read_resort_ground(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 bool update_distance_slider(std::uintptr_t mapWidget);
+void update_way_panel(std::uintptr_t mapWidget);
 void put_back_labels(std::uintptr_t mapWidget);
 
 void update_area_sight(std::uintptr_t mapWidget);
@@ -5918,6 +5955,7 @@ void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSe
     update_map_look(mapWidget, deltaSeconds);
     update_map_tilt(mapWidget);
     const bool slid = update_distance_slider(mapWidget);
+    update_way_panel(mapWidget);
     if (slid) {
         update_line_facing(mapWidget);
         // The game only does this when the camera moves.
@@ -5952,6 +5990,7 @@ double __fastcall hooked_full_map_rebuild(std::uintptr_t mapWidget,
     }
     g_captureMapAttachments.store(g_idLabelStyleEnabled, std::memory_order_release);
     g_wayDown = {};
+    g_wayTurn = {};
     g_network = {};
     refresh_trail_facts(mapWidget, a2);
     refresh_resort_facts(mapWidget, a2);
@@ -7487,6 +7526,142 @@ bool update_distance_slider(std::uintptr_t mapWidget) {
     g_slider.value = value;
     if (g_slider.text) set_text(g_slider.text, slider_caption());
     return true;
+}
+
+// While an easiest way down is lit, a panel below the slider says where it goes, how
+// long it is and what its hardest trail is. It is not in the legend, which would jump
+// each time as it grows from the bottom of the screen.
+struct WayPanel {
+    std::uintptr_t map = 0;
+    GroundObject panel;
+    std::array<RC::Unreal::UObject*, 3> texts{}; // inside the panel
+    std::int32_t start = -1, goal = -1;          // the way it tells of, if it shows
+    int tries = 0;
+} g_wayPanel;
+
+bool create_way_panel(std::uintptr_t mapWidget) {
+    auto* widget = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
+    const auto part = [&](const wchar_t* name) -> RC::Unreal::UObject* {
+        auto* held = widget->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(name);
+        return held ? *held : nullptr;
+    };
+    auto *canvas = part(STR("RootCanvas")), *legend = part(STR("LegendPanel")), *stats = part(STR("LegendStats"));
+    if (!canvas || !canvas->IsA(g_panelWidgetClass) || !legend || !legend->IsA(g_borderClass) || !stats) return false;
+    auto* like = find_text(stats, false);
+    std::vector<std::byte> font, look(g_layout.brushSize);
+    const auto* brush = legend->GetValuePtrByPropertyNameInChain<void>(STR("Background"));
+    auto* anchors = slider_function(L"/Script/UMG.CanvasPanelSlot:SetAnchors", 32);
+    auto* alignment = slider_function(L"/Script/UMG.CanvasPanelSlot:SetAlignment", 16);
+    auto* order = slider_function(L"/Script/UMG.CanvasPanelSlot:SetZOrder", 4);
+    auto* leastWidth = slider_function(L"/Script/UMG.TextBlock:SetMinDesiredWidth", 4);
+    auto* justify = slider_function(L"/Script/UMG.TextLayoutWidget:SetJustification", 1);
+    if (!like || !copy_text_font(like, font) || !brush || !safe_copy(look.data(), brush, look.size()) || !anchors ||
+        !alignment || !order || !g_canvasSlotSetAutoSizeFn || !g_info.textReady || !g_borderSetContentFn ||
+        !g_borderSetBrushFn || !g_borderSetPaddingFn) return false;
+    auto* panel = create_plate_widget(g_borderClass, widget);
+    auto* column = panel ? create_plate_widget(g_info.columnClass, panel) : nullptr;
+    if (!column) return false;
+    panel->ProcessEvent(g_borderSetBrushFn, look.data());
+    MarginParam padding{10.f, 6.f, 10.f, 6.f};
+    panel->ProcessEvent(g_borderSetPaddingFn, &padding);
+    std::array<RC::Unreal::UObject*, 3> texts{};
+    for (std::int32_t i = 0; i < 3; ++i) {
+        const bool title = i == 0;
+        if (!add_text(column, like, font, font_height(font), title ? 0.75f : 1.f, title ? L"Easiest way down" : L"") ||
+            !(texts[static_cast<std::size_t>(i)] = child_at(column, i))) return false;
+        // The panel grows to the left: on the right the texts stay where they are.
+        std::uint8_t right = 2; // ETextJustify::Right
+        if (justify) texts[static_cast<std::size_t>(i)]->ProcessEvent(justify, &right);
+    }
+    float width = 180.f; // as wide as the slider's panel, or wider for a long name
+    if (leastWidth) texts[0]->ProcessEvent(leastWidth, &width);
+    if (!set_content_checked(panel, g_borderSetContentFn, column)) return false;
+    set_widget_visibility(panel, kCollapsed);
+    CanvasAddChildParams add{panel, nullptr};
+    canvas->ProcessEvent(g_info.addChild, &add);
+    if (!add.result || !add.result->IsA(g_canvasSlotClass)) return false;
+    std::array<double, 4> corner{1.0, 0.0, 1.0, 0.0}; // the top right
+    Vector2D by{1.0, 0.0};
+    std::int32_t above = 5;
+    std::uint8_t fits = 1;
+    add.result->ProcessEvent(anchors, corner.data());
+    add.result->ProcessEvent(alignment, &by);
+    add.result->ProcessEvent(g_canvasSlotSetAutoSizeFn, &fits);
+    add.result->ProcessEvent(order, &above);
+    g_wayPanel = {mapWidget, ground_object(panel), texts};
+    write_status("WAY DOWN panel: added to the map");
+    return true;
+}
+
+// A difficulty by the game's own name for it, which its legend has.
+std::wstring difficulty_name(std::uintptr_t mapWidget, int level) {
+    ArrayHeader rows{};
+    RC::Unreal::UObject* list = nullptr;
+    if (g_info.legendRows && read_at(mapWidget + kLegendRowCountOffset - 8, rows) && rows.data && rows.num > 0 &&
+        rows.num <= 64 && rows.max >= rows.num && read_at(mapWidget + g_info.legendRows, list) && list &&
+        child_count(list) >= rows.num)
+        for (std::int32_t i = 0; i < rows.num; ++i) {
+            // 12-byte records: weak pointer to the row, kind (0 = difficulty), difficulty.
+            const auto record = rows.data + static_cast<std::uintptr_t>(i) * 12;
+            std::uint8_t kind = 0xFF, difficulty = 0xFF;
+            if (!read_at(record + 8, kind) || !read_at(record + 9, difficulty) || kind != 0 ||
+                difficulty != level) continue;
+            auto* row = child_at(list, i);
+            auto* text = child_count(row) >= 2 ? find_text(child_at(row, 1), false) : nullptr;
+            const auto* value = text
+                ? text->GetValuePtrByPropertyNameInChain<RC::Unreal::FText>(STR("Text")) : nullptr;
+            if (const auto name = value ? value->ToString() : std::wstring{}; !name.empty()) return name;
+        }
+    constexpr const wchar_t* kNames[] = {L"Green", L"Blue", L"Red", L"Black"};
+    return kNames[std::clamp(level, 0, 3)];
+}
+
+// Every frame while the map is open.
+void update_way_panel(std::uintptr_t mapWidget) {
+    constexpr auto kTurn = std::chrono::seconds(4); // to read the panel and follow the line
+    if (g_wayDown.active && g_wayDown.mapWidget == mapWidget && g_wayDown.choices > 1 &&
+        g_wayTurn.start == g_wayDown.start && std::chrono::steady_clock::now() - g_wayTurn.since >= kTurn) {
+        g_wayTurn.choice = (g_wayDown.choice + 1) % g_wayDown.choices;
+        g_wayTurn.since = std::chrono::steady_clock::now();
+        hooked_highlight_legend(mapWidget); // as if the mouse had just come to the hub
+    }
+    const bool exists = mapWidget == g_wayPanel.map && ground_object_alive(g_wayPanel.panel);
+    if (!g_wayDown.active || g_wayDown.mapWidget != mapWidget || g_wayDown.goalName.empty() ||
+        !g_distanceText || map_left_alone()) {
+        if (exists && g_wayPanel.start >= 0) set_widget_visibility(g_wayPanel.panel.object, kCollapsed);
+        g_wayPanel.start = g_wayPanel.goal = -1;
+        return;
+    }
+    if (!exists) {
+        if (mapWidget != g_wayPanel.map) g_wayPanel = {mapWidget};
+        if (g_wayPanel.tries >= 20) return;
+        const int tries = g_wayPanel.tries + 1;
+        if (!create_way_panel(mapWidget)) {
+            g_wayPanel = {mapWidget};
+            g_wayPanel.tries = tries;
+            if (tries == 20) write_status("WARNING: The panel for the easiest way down could not be added to the map.");
+            return;
+        }
+    }
+    if (g_wayPanel.start == g_wayDown.start && g_wayPanel.goal == g_wayDown.goal) return;
+    RC::Unreal::FText distance;
+    g_distanceText(&distance, g_wayDown.length);
+    set_text(g_wayPanel.texts[0], g_wayDown.choices < 2 ? std::wstring(L"Easiest way down")
+        : L"Easiest way down \u00B7 " + std::to_wstring(g_wayDown.choice + 1) + L" of " +
+          std::to_wstring(g_wayDown.choices));
+    set_text(g_wayPanel.texts[1], L"To " + g_wayDown.goalName);
+    set_text(g_wayPanel.texts[2], distance.ToString() + L" \u00B7 Hardest: " +
+                                  difficulty_name(mapWidget, g_wayDown.hardest) +
+                                  (g_wayDown.closed ? L" \u00B7 Part closed" : L""));
+    RC::Unreal::UObject* slot = nullptr;
+    if (read_at(reinterpret_cast<std::uintptr_t>(g_wayPanel.panel.object) + g_layout.widgetSlot, slot) && slot) {
+        const bool slider = distance_slider_panel(mapWidget) && !g_slider.collapsed;
+        Vector2D position{-24.0, 24.0 + (!slider ? 0.0 : g_slider.sun && g_slider.sunShown ? 96.0 : 62.0)};
+        slot->ProcessEvent(g_along.setPosition, &position);
+    }
+    set_widget_visibility(g_wayPanel.panel.object, kHitTestInvisible);
+    g_wayPanel.start = g_wayDown.start;
+    g_wayPanel.goal = g_wayDown.goal;
 }
 
 // Work the limit out for the slider and the side the resort is seen from.
