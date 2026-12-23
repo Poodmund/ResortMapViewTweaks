@@ -103,9 +103,9 @@ enum class TextStyle { Default, Inverted, WhitePlate };
 std::atomic<TextStyle> g_textStyle{TextStyle::Default};
 // These FLinearColor values correspond to gamma-corrected sRGB values.
 // The user-facing INI uses ordinary #RRGGBB hex RGB, NOT linear floats.
-std::array<float, 4> g_lightColor{0.863157f, 0.799103f, 0.658375f, 1.f}; // #EFE7D4
+std::array<float, 4> g_lightColor{1.f, 1.f, 1.f, 1.f}; // #FFFFFF, as the game's lift names
 std::array<float, 4> g_darkColor{0.019382f, 0.019382f, 0.024158f, 1.f}; // #26262B
-std::string g_lightHex = "#EFE7D4";
+std::string g_lightHex = "#FFFFFF";
 std::string g_darkHex = "#26262B";
 std::filesystem::path g_modDirectory;
 std::atomic<bool> g_debugEnabled{false}; // Never write logs unless INI debug=true.
@@ -777,12 +777,8 @@ covered_lines = hidden
 ; time and weather do not change).
 map_look = painted
 
-; Tilt the map camera by dragging with the right mouse button: default (the game's
-; angle only), mouse.
-map_tilt = mouse
-
 ; Label colours as sRGB hexadecimal values (#RRGGBB).
-light_color = #EFE7D4
+light_color = #FFFFFF
 dark_color = #26262B
 )INI";
 
@@ -901,7 +897,6 @@ std::atomic<int> g_placeNames{0};       // hub and lift names: 1 = always shown
 std::atomic<int> g_mapLook{2};          // 1 = bright, 2 = painted
 std::atomic<int> g_easiestWay{1};       // 1 = shown for the hub under the mouse
 std::atomic<int> g_coveredLines{1};     // 1 = hidden
-std::atomic<int> g_mapTilt{1};          // 1 = tilted with the mouse
 std::atomic<int> g_areaColour{0};       // index into kAreaColours, or one past it: match difficulty
 struct ChoiceSetting {
     const char* key;
@@ -924,7 +919,6 @@ const ChoiceSetting kChoiceSettings[] = {
     {"easiest_way_down", {"default", "shown"}, 1, &g_easiestWay},
     {"covered_lines", {"default", "hidden"}, 1, &g_coveredLines},
     {"map_look", {"default", "bright", "painted"}, 2, &g_mapLook},
-    {"map_tilt", {"default", "mouse"}, 1, &g_mapTilt},
     {"bowl_area_colour", {"lemon", "sand", "violet", "pink", "teal", "white",
                           "match difficulty"}, 0, &g_areaColour},
 };
@@ -1041,9 +1035,9 @@ constexpr double kDashMin = 3.0, kDashMax = 30.0, kGapMin = 4.0, kGapMax = 60.0;
 void load_mod_settings() {
     VisualSettings visual;
     use_visual_settings(visual);
-    g_lightColor = {0.863157f, 0.799103f, 0.658375f, 1.f};
+    g_lightColor = {1.f, 1.f, 1.f, 1.f};
     g_darkColor = {0.019382f, 0.019382f, 0.024158f, 1.f};
-    g_lightHex = "#EFE7D4";
+    g_lightHex = "#FFFFFF";
     g_darkHex = "#26262B";
     g_debugEnabled.store(false, std::memory_order_relaxed);
     g_idLabelStyleEnabled = true;
@@ -2702,6 +2696,34 @@ std::optional<LabelBox> legend_area(std::uintptr_t mapWidget, RC::Unreal::UObjec
 }
 
 RC::Unreal::UObject* distance_slider_panel(std::uintptr_t mapWidget); // null without one
+
+std::int32_t child_count(RC::Unreal::UObject* panel);
+RC::Unreal::UObject* child_at(RC::Unreal::UObject* panel, std::int32_t index);
+// The game draws its labels over the legend, which shows once they are moved.
+void keep_legend_on_top(std::uintptr_t mapWidget) {
+    RC::Unreal::UObject* legend = nullptr;
+    auto* held = reinterpret_cast<RC::Unreal::UObject*>(mapWidget)
+        ->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(STR("RootCanvas"));
+    auto* root = held ? *held : nullptr;
+    if (map_left_alone() || !root || !root->IsA(g_panelWidgetClass) || !g_canvasSlotSetZOrderFn ||
+        !read_at(mapWidget + g_along.legendOffset, legend) || !legend) return;
+    RC::Unreal::UObject* legendSlot = nullptr;
+    std::int32_t own = 0, highest = std::numeric_limits<std::int32_t>::min();
+    for (std::int32_t i = 0; i < child_count(root); ++i) {
+        auto* child = child_at(root, i);
+        RC::Unreal::UObject* slot = nullptr;
+        std::int32_t order = 0;
+        if (!child || !read_at(reinterpret_cast<std::uintptr_t>(child) + g_layout.widgetSlot, slot) || !slot ||
+            !slot->IsA(g_canvasSlotClass) ||
+            !read_at(reinterpret_cast<std::uintptr_t>(slot) + g_layout.slotZOrder, order)) continue;
+        if (child == legend) { legendSlot = slot; own = order; }
+        else highest = std::max(highest, order);
+    }
+    if (!legendSlot || own > highest || highest > 100000) return;
+    std::int32_t above = highest + 1;
+    legendSlot->ProcessEvent(g_canvasSlotSetZOrderFn, &above);
+    write_status("LEGEND: moved from layer " + std::to_string(own) + " to " + std::to_string(above));
+}
 
 constexpr double kNameEndMargin = 5.0; // line-free space at each end of a name
 
@@ -5957,6 +5979,7 @@ double __fastcall hooked_full_map_rebuild(std::uintptr_t mapWidget,
     }();
     report_map_information();
     update_legend_totals(mapWidget);
+    keep_legend_on_top(mapWidget);
     update_legend_length(mapWidget, a2);
     raise_summit_labels(mapWidget, a2);
     find_checked_labels(mapWidget, a2);
@@ -9217,7 +9240,7 @@ void update_map_tilt(std::uintptr_t mapWidget) {
     constexpr double kFlattest = -5.0, kSteepest = -85.0;
     constexpr double kTrial = 0.5;
     struct Rotation { double pitch, yaw, roll; };
-    if (!g_tilt.ready || g_mapTilt != 1 || map_left_alone() || !mapWidget) return;
+    if (!g_tilt.ready || map_left_alone() || !mapWidget) return;
     std::int32_t face = -1;
     read_at(mapWidget + 0x5E0, face);
     if (face != g_tilt.face) {

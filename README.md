@@ -84,7 +84,6 @@ In most of the options under Custom, the value Default means the game's own look
 | Easiest way down | Default, Shown | Shown |
 | Lines behind hills | Default, Hidden | Hidden |
 | Map look | Default, Bright, Painted | Painted |
-| Map tilt | Default, Mouse | Mouse |
 
 The dash controls are disabled unless the bowl style is Dashed, and the bowl area colour unless it is Soft shaded or Hatched. The mod's controls behave like the game's own settings: changing one enables Apply, and pressing Apply saves all of the options to the INI, dims the Apply button and shows the game's applied confirmation. Pressing Back with unapplied changes shows the game's "unapplied settings" prompt; Apply & Exit saves the mod's options too, and Discard reverts them. If the Resort Map is open, close and reopen it to see the changes.
 
@@ -116,7 +115,8 @@ The options in more detail:
 - **Easiest way down: Shown** lights up the gentlest way to ski from a hub when you point at its name, and fades the other trails. It goes to a hub with a ticket office, or the lowest hub you can ski to if there is none. Open trails come before closed ones, and the hardest trails are avoided first, however much longer that makes the way. Nothing is lit for a hub that has a ticket office itself.
 - **Lines behind hills: Hidden** leaves out the parts of trails and lifts that are behind a mountain, and hides the names of trails, lifts and hubs there, also with Hub/lift names: Always shown. The sign of a hub with a ticket office goes when most of the hub is out of sight. A terrain park's area goes when most of it is behind a mountain, and fades where a little of it is. Very short stretches stay faint, so that a small bump does not break a line. Trails you can only just see over a ridge, on a slope that faces away from you, fade so that they do not look like part of the near side. Default draws all of them faintly and keeps the names, as the game does.
 - **Map look: Painted** gives the landscape the colours of a printed piste map while the map is open: white snow, pale shadows, grey-green forests and grey rock with clear edges, always under a clear sky whatever the real time and weather. The sun is where it is at 10 am, or at 2 pm if you click the **Sun** button under the distance slider; it is back to Morning when you restart the game. Behind the land, a painted sky runs from pale at the horizon to deep blue overhead, and the distance fades into a light blue haze, so a tilted view shows sky rather than the empty space around the map. Your resort's clock and weather are not changed. **Bright** only makes the colours lighter, and Default leaves the map as it is in the game: both still show the night and the weather. The rest of the game keeps its own colours.
-- **Map tilt: Mouse** lets you tilt the map camera by dragging with the right mouse button: up to look flatter, towards the tops of the slopes, and down to look more steeply down. Each view starts at the game's angle, and the tilt goes back to it when you change view.
+
+Except with the Default preset, you can tilt the map camera by dragging with the right mouse button: up to look flatter, towards the tops of the slopes, and down to look more steeply down. Each view starts at the game's angle, and the tilt goes back to it when you change view.
 
 Except with the Default preset, there is a distance slider in the top right corner of the map. Move it left to hide trails, lifts, bowls, terrain parks and names from the far side of the resort forwards; lines and areas fade out where the limit is. It goes by how deep into the resort something is, seen from the current side, so zooming and moving the map do not change what shows. It is back at All each time you open the map.
 
@@ -154,11 +154,11 @@ The repository holds the mod's own source. It does not include the game, the RE-
 
 ## Configuration
 
-Everything up to `map_tilt` can be changed in the game's settings; the last four options are only here. To edit them, close the game and open `mods/ResortMapBowlTweaks/ResortMapViewTweaks.ini`. An option that is missing, for example because the INI is from an older version, uses its default.
+Everything up to `map_look` can be changed in the game's settings; the last four options are only here. To edit them, close the game and open `mods/ResortMapBowlTweaks/ResortMapViewTweaks.ini`. An option that is missing, for example because the INI is from an older version, uses its default.
 
 | Option | Values | Default | Effect |
 | --- | --- | --- | --- |
-| `preset` | `painted map`, `default`, `custom` | `painted map` | The options from here to `map_tilt` only count with `custom`. If there is no `preset`, it is `custom` when any of those options differs from its default, and `painted map` otherwise. |
+| `preset` | `painted map`, `default`, `custom` | `painted map` | The options from here to `map_look` only count with `custom`. If there is no `preset`, it is `custom` when any of those options differs from its default, and `painted map` otherwise. |
 | `lines` | `dashed`, `solid`, `hidden`, `soft shaded`, `hatched` | `hatched` | Bowl style in Settings: a centreline, no line or a tinted area. |
 | `dash_length` | 3–30 | `7` | Ink-segment length in dashed mode. Decimals are allowed here; Settings shows the nearest whole number. |
 | `gap_length` | 4–60 | `15` | Gap length in dashed mode. Decimals are allowed here; Settings shows the nearest whole number. |
@@ -178,8 +178,7 @@ Everything up to `map_tilt` can be changed in the game's settings; the last four
 | `easiest_way_down` | `default`, `shown` | `shown` | Light up the gentlest way down from the hub under the mouse. |
 | `covered_lines` | `default`, `hidden` | `hidden` | Parts of trails and lifts behind a mountain, names there, and terrain parks mostly behind one. |
 | `map_look` | `default`, `bright`, `painted` | `painted` | Colours of the landscape while the map is open; `painted` also paints the sky and the haze. |
-| `map_tilt` | `default`, `mouse` | `mouse` | Tilt the map camera by dragging with the right mouse button. |
-| `light_color` | `#RRGGBB` | `#EFE7D4` | Light label colour, with the Painted Map and Custom presets. |
+| `light_color` | `#RRGGBB` | `#FFFFFF` | Light label colour, with the Painted Map and Custom presets. |
 | `dark_color` | `#RRGGBB` | `#26262B` | Dark label colour, with the Painted Map and Custom presets. |
 | `id_label_style` | `true`, `false` | `true` | How the mod finds the labels of bowls: by their place in the map's data, or by their exact name when false. Leave it on unless bowl names are styled wrongly. |
 | `debug` | `true`, `false` | `false` | Write log files, for troubleshooting. |
