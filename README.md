@@ -1,6 +1,6 @@
 # Resort Map View Tweaks
 
-**Version 1.9.0 - Ski-E-O Resort Map View Tweaks mod**
+**Version 1.9.1 - Ski-E-O Resort Map View Tweaks mod**
 
 Resort Map View Tweaks makes Ski-E-O's Resort Map look and read more like a printed piste map: a painted landscape, names that bend along their trails, shaded or striped bowls, and more information about lifts, hubs and runs. One preset chooses the whole look, or you can set every part yourself.
 

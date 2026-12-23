@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: 0BSD
-// Ski-E-O ResortMapViewTweaks v1.9.0
-// Customises bowl centreline strokes and name labels in the Resort Map view.
+// Resort Map View Tweaks v1.9.1, a plugin for Ski-E-O.
+//
+// Changes how the game's Resort Map looks and what it tells: bowls as lines or tinted
+// areas, names along their trails, hubs, lifts and peaks, the legend, the easiest way
+// down, the look of the terrain and the sky, and the map's views and panels.
+// It hooks the game's own map functions and only changes what they draw, never the
+// resort. The options are in ResortMapViewTweaks.ini; Scripts/main.lua adds them to the
+// game's settings menu.
 
 #include <Windows.h>
 #include <intrin.h>
@@ -18,40 +24,43 @@
 
 #include <algorithm>
 #include <array>
-#include <cstddef>
-#include <iterator>
-#include <initializer_list>
-#include <atomic>
+#include <bitset>
 #include <cctype>
+#include <charconv>
 #include <chrono>
-#include <limits>
-#include <map>
-#include <vector>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
-#include <sstream>
-#include <mutex>
-#include <string>
-#include <deque>
-#include <set>
-#include <unordered_set>
-#include <unordered_map>
-#include <numeric>
-#include <queue>
-#include <optional>
 #include <functional>
+#include <initializer_list>
+#include <iomanip>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <numbers>
+#include <numeric>
+#include <optional>
+#include <queue>
+#include <set>
+#include <span>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
-#include <cwctype>
+#include <vector>
 
 namespace {
 
-// Native function addresses are resolved by scanning executable code at runtime.
-// The scan never interprets a non-unique or missing pattern as a valid address.
+// Functions of the game without which the mod does nothing, found by their code.
 struct ResolvedNativeFunctions {
     std::uintptr_t generator = 0;
     std::uintptr_t paintLine = 0;
@@ -59,109 +68,85 @@ struct ResolvedNativeFunctions {
     std::uintptr_t fullMapRebuild = 0;
     std::uintptr_t addMapLabel = 0;
 };
-ResolvedNativeFunctions g_nativeFunctions{};
 
-// Executable code spans of skieogame.exe, captured during signature resolution.
+// The game's executable code, and how often each byte value occurs in a sample of it.
 struct CodeSpan { const std::uint8_t* start; std::size_t length; };
 std::vector<CodeSpan> g_codeSpans;
+std::array<std::uint32_t, 256> g_codeBytes{};
 std::uintptr_t g_moduleBase = 0;
 
-// Settings-menu spinner styling (CL9750). When the game's Settings panels
-// create a USpinnerOptionRow, they copy two non-reflected palette flags from
-// the menu and then run a native style helper that builds the blue (title
-// screen) or gold (in-game) carousel styles. The Lua UI calls into this DLL so
-// its inserted spinners receive exactly the same treatment.
+// The style of option rows in the settings menu. When the game makes one, it copies two
+// palette flags, which its reflection data does not have, from the menu and then runs a
+// function that builds the blue (title screen) or gold (in-game) style. The Lua script
+// calls into this DLL so that the rows it adds get exactly that.
 constexpr std::size_t kSpinnerPaletteFlagOffset = 0x1a10;  // USkiComboBoxString
 constexpr std::size_t kSpinnerRowFlagOffset = 0x1f90;      // USpinnerOptionRow
 constexpr std::size_t kSpinnerRowMinimumSize = 0x1f98;
 using SpinnerStyleFn = void(__fastcall*)(std::uintptr_t spinner);
 SpinnerStyleFn g_spinnerStyle = nullptr;
 RC::Unreal::UClass* g_spinnerRowClass = nullptr;
-std::atomic<unsigned int> g_spinnerStyleCalls{0};
 
+// The map's data. Its list of trails, bowls and lifts has records of 144 bytes: shape
+// +0x00 (1 = lift), ID +0x08, points +0x18, closed line +0x28, place of the name +0x30.
 constexpr int kMaxSourceRecords = 512;
-// CL9750 geometry record (144 bytes): shape +0x00, points TArray +0x18,
-// closed flag +0x28, label-anchor FVector +0x30 (new in CL9750), name FText +0x48.
-// CL8239 used a 120-byte record with the name FText at +0x30.
 constexpr std::size_t kSourceRecordBytes = 144;
+constexpr std::size_t kSourceRecordIdOffset = 0x08;
+constexpr std::size_t kSourceRecordPointsOffset = 0x18;
+constexpr std::size_t kSourceRecordRingOffset = 0x28;
 constexpr std::size_t kSourceRecordNameOffset = 0x48;
 constexpr std::size_t kSourceRecordDifficultyOffset = 0x58;
-constexpr std::size_t kSourceContextBytes = 192; // read by generator through +176
-// Native map-widget fields (CL9750; each moved +8 from CL8239).
-constexpr std::uintptr_t kMapLabelCanvasOffset = 0x520;   // CL8239: 0x518
-constexpr std::uintptr_t kMapStrokeLayerOffset = 0x528;   // CL8239: 0x520
-constexpr std::uintptr_t kMapPlacedLabelsOffset = 0x538;  // CL8239: 0x530
+constexpr std::size_t kSourceRecordClosedOffset = 0x73; // the trail is not open to skiers
+constexpr std::size_t kSourceRecordParkOffset = 0x80;   // not 0 for a terrain park
+constexpr std::size_t kSourceContextBytes = 192; // as much of it as the generator reads
+constexpr std::size_t kSourceRecordsOffset = 0x70; // where that list is
+// Its list of hubs: ID, corners of the box around it, IDs of its lifts, name.
+constexpr std::size_t kHubRecordsOffset = 0x80, kHubRecordBytes = 0x88;
+constexpr std::size_t kHubBoxOffset = 0x10, kHubLiftsOffset = 0x48, kHubNameOffset = 0x78;
+// Fields of the map widget.
+constexpr std::uintptr_t kMapLabelCanvasOffset = 0x520;
+constexpr std::uintptr_t kMapStrokeLayerOffset = 0x528;
+constexpr std::uintptr_t kMapPlacedLabelsOffset = 0x538;
+constexpr std::uintptr_t kMapFaceCountOffset = 0x5DC, kMapFaceOffset = 0x5E0; // the sides to see the resort from
 constexpr int kMaxCenterlineBowlPoints = 512;
 constexpr int kCenterlineSlices = 32;
 
-std::atomic<unsigned int> g_mapCalls{0};
-
-// Dashed strokes use the game's native map-line painter.
-// Default: 7 Slate-local units of ink, followed by 15 units of space.
+// How bowls are drawn: as a line down the middle, only as a name, or as a tinted area.
 enum class StrokeStyle { Solid, Dashed, Hidden, SoftShaded, Hatched };
 enum class TextStyle { Default, Inverted, WhitePlate };
-std::atomic<TextStyle> g_textStyle{TextStyle::Default};
-// These FLinearColor values correspond to gamma-corrected sRGB values.
-// The user-facing INI uses ordinary #RRGGBB hex RGB, NOT linear floats.
+TextStyle g_textStyle = TextStyle::Default;
+// The engine takes linear colours; the INI has them as sRGB hex.
 std::array<float, 4> g_lightColor{1.f, 1.f, 1.f, 1.f}; // #FFFFFF, as the game's lift names
 std::array<float, 4> g_darkColor{0.019382f, 0.019382f, 0.024158f, 1.f}; // #26262B
-std::string g_lightHex = "#FFFFFF";
-std::string g_darkHex = "#26262B";
 std::filesystem::path g_modDirectory;
-std::atomic<bool> g_debugEnabled{false}; // Never write logs unless INI debug=true.
-// Use native geometry IDs for bowl labels by default. Name matching is
-// available as an alternate mode when id_label_style=false.
-bool g_idLabelStyleEnabled = true;
-std::atomic<unsigned int> g_idLabelStylePasses{0};
-std::atomic<unsigned int> g_labelPasses{0};
-std::atomic<unsigned int> g_hiddenStrokeCalls{0};
-std::mutex g_plateMutex;
-std::unordered_map<std::uintptr_t, std::uintptr_t> g_platedTextBlocks; // TextBlock -> the inner UBorder
-std::atomic<std::uintptr_t> g_plateCanvas{0};
-std::atomic<std::uintptr_t> g_activeLabelCanvas{0}; // Map label panel for pre-attachment hook.
-// Capture only during a native full-map rebuild, and release immediately
-// after the ID styling pass. These indexes come from game-supplied UWidgets;
-// native placement handles are never dereferenced as pointers.
-std::atomic<bool> g_captureMapAttachments{false};
-std::mutex g_mapAttachmentMutex;
-std::unordered_map<std::uint32_t, std::uintptr_t> g_mapAttachmentByObjectIndex;
-std::atomic<unsigned int> g_preparedLabelCount{0};
+bool g_debugEnabled = false; // the INI's debug: whether to write a log
+// How bowl labels are recognised: by their place in the map's data, or by the text on them.
+bool g_labelsByIndex = true;
 
-// Bowl names are read only when name-based identification is selected.
-// Native ID mode does not require name scanning or text-based identification.
-std::mutex g_bowlNamesMutex;
-std::unordered_set<std::wstring> g_bowlNames;
-std::atomic<unsigned int> g_bowlNamesUpdates{0};
-// Defer hiding installed strokes until native label positioning is complete.
-// The full-map rebuild hook also styles labels that are generated late.
+// Builds the whole map; its labels are styled after it.
 using FullMapRebuildFn = double(__fastcall*)(std::uintptr_t,
                                              std::uintptr_t,
                                              std::uintptr_t);
 FullMapRebuildFn g_originalFullMapRebuild = nullptr;
-void* g_fullMapRebuildAddress = nullptr;
-// The map-label attachment helper captures live widget identities for
-// ID matching, or applies preliminary text styling in name-matching mode.
+// Adds a label to the map.
 using AddMapLabelFn = std::uintptr_t(__fastcall*)(std::uintptr_t panel, std::uintptr_t child);
 AddMapLabelFn g_originalAddMapLabel = nullptr;
-void* g_addMapLabelAddress = nullptr;
+// Hands the finished lines to the widget that paints them.
 using InstallMapStrokesFn = std::uintptr_t(__fastcall*)(std::uintptr_t mapWidget,
                                                         std::uintptr_t generatedStrokes);
 InstallMapStrokesFn g_originalInstallMapStrokes = nullptr;
-void* g_installMapStrokesAddress = nullptr;
+
+// The engine's widget classes and functions; all there once g_layout is ready.
 RC::Unreal::UClass* g_textBlockClass = nullptr;
 RC::Unreal::UClass* g_panelWidgetClass = nullptr;
-RC::Unreal::UClass* g_userWidgetClass = nullptr;
-RC::Unreal::UClass* g_richTextBlockClass = nullptr;
 RC::Unreal::UClass* g_canvasPanelClass = nullptr;
 RC::Unreal::UClass* g_canvasSlotClass = nullptr;
 RC::Unreal::UClass* g_borderClass = nullptr;
 RC::Unreal::UClass* g_contentWidgetClass = nullptr;
 RC::Unreal::UFunction* g_getParentFn = nullptr;
 RC::Unreal::UFunction* g_canvasAddChildFn = nullptr;
-RC::Unreal::UFunction* g_borderSetContentFn = nullptr;
+RC::Unreal::UFunction* g_setContentFn = nullptr;
 RC::Unreal::UFunction* g_borderSetBrushFn = nullptr;
 RC::Unreal::UFunction* g_borderSetPaddingFn = nullptr;
-RC::Unreal::UFunction* g_contentSetContentFn = nullptr;
 RC::Unreal::UFunction* g_panelRemoveChildFn = nullptr;
 RC::Unreal::UFunction* g_canvasSlotSetLayoutFn = nullptr;
 RC::Unreal::UFunction* g_canvasSlotSetAutoSizeFn = nullptr;
@@ -171,13 +156,10 @@ RC::Unreal::UFunction* g_setColorFn = nullptr;
 RC::Unreal::UFunction* g_getChildrenCountFn = nullptr;
 RC::Unreal::UFunction* g_getChildAtFn = nullptr;
 
-// Engine (UMG/Slate) layouts used by label styling. They are read from the
-// game's reflection data at startup instead of being hard-coded, and label
-// styling stays off unless every lookup and parameter-size check passes.
+// Where the engine's widgets, fonts and brushes keep what is changed here, from its
+// reflection data. Labels and panels are left alone unless all of it was found.
 struct EngineLayout {
     bool ready = false;
-    std::size_t userWidgetTree = 0;     // UUserWidget::WidgetTree
-    std::size_t widgetTreeRoot = 0;     // UWidgetTree::RootWidget
     std::size_t widgetSlot = 0;         // UWidget::Slot
     std::size_t slotLayout = 0;         // UCanvasPanelSlot::LayoutData
     std::size_t slotLayoutSize = 0;
@@ -195,65 +177,79 @@ struct EngineLayout {
     std::size_t brushOutlineWidth = 0;  // Brush.OutlineSettings.Width
 };
 EngineLayout g_layout{};
-std::atomic<StrokeStyle> g_strokeStyle{StrokeStyle::Hatched};
-std::atomic<int> g_trailNamePosition{2}; // 0 = default, 1 = along trail, 2 = curved
+StrokeStyle g_strokeStyle = StrokeStyle::Hatched;
+int g_trailNamePosition = 2; // 0 = default, 1 = along trail, 2 = curved
 constexpr int kNamesCurved = 2;
-std::atomic<double> g_dashLength{7.0};
-std::atomic<double> g_gapLength{15.0};
+double g_dashLength = 7.0;
+double g_gapLength = 15.0;
 constexpr int kMaximumDashesPerStroke = 256;
-std::array<std::atomic<std::uint64_t>, 8> g_bowlIndexBits{};
-std::atomic<std::uintptr_t> g_mapStrokeLayer{0};
-std::atomic<unsigned int> g_dashedStrokes{0};
+std::bitset<kMaxSourceRecords> g_drawnBowls; // the bowls whose lines are this mod's, by record index
+std::uintptr_t g_mapStrokeLayer = 0;
 
-// Parameters 1-5 are integer/pointer ABI slots. Parameters 6-7 are floats
-// and live in stack slots under the Win64 calling convention. The original
-// line painter is called via the MinHook trampoline with the same arguments.
+// Paints one line of a widget.
 using PaintLineFn = void(__fastcall*)(std::uintptr_t, std::uintptr_t,
                                        std::uintptr_t, std::uintptr_t,
                                        std::uintptr_t, float, float, unsigned char);
 PaintLineFn g_originalPaintLine = nullptr;
-void* g_paintLineAddress = nullptr;
 
-struct Vector2D { double x, y; };
+struct Vector2D {
+    double x, y;
+    bool operator==(const Vector2D&) const = default;
+};
 static_assert(sizeof(Vector2D) == 16);
-
-void publish_bowl_indices(const std::array<std::uint64_t, 8>& bits) {
-    for (std::size_t i = 0; i < bits.size(); ++i) {
-        g_bowlIndexBits[i].store(bits[i], std::memory_order_release);
-    }
+using PathView = std::span<const Vector2D>; // a polyline that is stored elsewhere
+constexpr double kDegrees = 180.0 / std::numbers::pi; // in a radian
+float degrees(double radians) { return static_cast<float>(radians * kDegrees); }
+double distance(const Vector2D& a, const Vector2D& b) {
+    const double x = b.x - a.x, y = b.y - a.y;
+    return std::sqrt(x * x + y * y);
 }
+struct LabelBox {
+    double left, top, right, bottom;
+    bool operator==(const LabelBox&) const = default;
+};
+bool overlap(const LabelBox& a, const LabelBox& b) {
+    return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+}
+LabelBox joined(const LabelBox& a, const LabelBox& b) {
+    return {std::min(a.left, b.left), std::min(a.top, b.top),
+            std::max(a.right, b.right), std::max(a.bottom, b.bottom)};
+}
+constexpr LabelBox kNoBox{1e18, 1e18, -1e18, -1e18}; // joined with a box, it is that box
 
 bool index_is_replaced_bowl(std::int32_t index) {
-    if (index < 0 || index >= kMaxSourceRecords) return false;
-    return (g_bowlIndexBits[static_cast<std::size_t>(index) / 64].load(
-                std::memory_order_acquire) &
-            (1ULL << (static_cast<std::size_t>(index) % 64))) != 0;
+    return index >= 0 && index < kMaxSourceRecords && g_drawnBowls[static_cast<std::size_t>(index)];
 }
 
-// Native geometry-generator ABI: four arguments. Do not reuse this
-// function type for other native entry points.
+// Makes the map's lines as seen by the camera from the map's data.
 using GeneratorFn = unsigned char(__fastcall*)(std::uintptr_t mapWidget,
                                                 std::uintptr_t sourceContext,
                                                 unsigned char rebuildMode,
                                                 std::uintptr_t output);
-
-GeneratorFn g_original = nullptr;
-void* g_hookAddress = nullptr;
+GeneratorFn g_originalGenerator = nullptr;
 std::mutex g_logMutex;
 
 struct ArrayHeader {
     std::uintptr_t data;
     std::int32_t num;
     std::int32_t max;
+    bool operator==(const ArrayHeader&) const = default;
 };
 static_assert(sizeof(ArrayHeader) == 16);
+// A list of this mod's own for the game to read.
+template <typename T>
+ArrayHeader array_header(const std::vector<T>& values) {
+    const auto count = static_cast<std::int32_t>(values.size());
+    return {reinterpret_cast<std::uintptr_t>(values.data()), count, count};
+}
 
 struct Vector3D {
     double x, y, z;
+    bool operator==(const Vector3D&) const = default;
 };
 static_assert(sizeof(Vector3D) == 24);
 
-// Use a separate SEH-only helper to avoid unwinding C++ objects through __try.
+// Copies memory of the game. False if it cannot be read or written.
 bool safe_copy(void* dst, const void* src, std::size_t byteCount) noexcept {
     if (!dst || !src) return false;
     __try {
@@ -268,6 +264,47 @@ template<class T>
 bool read_at(std::uintptr_t address, T& out) noexcept {
     if (address == 0) return false;
     return safe_copy(&out, reinterpret_cast<const void*>(address), sizeof(T));
+}
+
+// Whether memory of the game still holds the bytes that were copied from it earlier.
+bool same_bytes(const void* copy, std::uintptr_t address, std::size_t byteCount) noexcept {
+    if (!address) return false;
+    __try {
+        return std::memcmp(copy, reinterpret_cast<const void*>(address), byteCount) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// A list of the game that has from 1 to `most` entries, or else an empty one.
+ArrayHeader read_list(std::uintptr_t address, std::int32_t most) {
+    ArrayHeader list{};
+    if (!read_at(address, list) || !list.data || list.num < 1 || list.num > most || list.max < list.num) return {};
+    return list;
+}
+
+// The trails, bowls and lifts in the map's data.
+ArrayHeader source_records(std::uintptr_t sourceContext) {
+    return read_list(sourceContext ? sourceContext + kSourceRecordsOffset : 0, kMaxSourceRecords);
+}
+std::uintptr_t source_record(const ArrayHeader& records, std::int32_t index) {
+    return records.data + static_cast<std::size_t>(index) * kSourceRecordBytes;
+}
+
+// The points of such a record; none if they cannot be read.
+std::vector<Vector3D> record_points(std::uintptr_t record) {
+    const ArrayHeader list = read_list(record + kSourceRecordPointsOffset, 16384);
+    std::vector<Vector3D> points(static_cast<std::size_t>(list.num));
+    if (!safe_copy(points.data(), reinterpret_cast<const void*>(list.data), points.size() * sizeof(Vector3D)))
+        points.clear();
+    return points;
+}
+
+ArrayHeader hub_records(std::uintptr_t sourceContext) {
+    return read_list(sourceContext ? sourceContext + kHubRecordsOffset : 0, 1024);
+}
+std::uintptr_t hub_record(const ArrayHeader& records, std::int32_t index) {
+    return records.data + static_cast<std::size_t>(index) * kHubRecordBytes;
 }
 
 void dll_location_anchor() { volatile int n = 1; (void)n; }
@@ -294,7 +331,7 @@ std::filesystem::path output_path(const wchar_t* filename) {
 }
 
 void write_status(const std::string& message) {
-    if (!g_debugEnabled.load(std::memory_order_relaxed)) return;
+    if (!g_debugEnabled) return;
     const auto path = output_path(L"ResortMapViewTweaks.log");
     if (path.empty()) return;
     std::lock_guard<std::mutex> guard(g_logMutex);
@@ -311,151 +348,177 @@ bool is_executable_address(const void* ptr) {
            basicProtection == PAGE_EXECUTE_READWRITE || basicProtection == PAGE_EXECUTE_WRITECOPY;
 }
 
-// Find functions in executable PE code sections only. RIP-relative addresses
-// and branch destinations are wildcarded. Data layouts are checked separately.
+std::string hex(std::size_t value) {
+    std::ostringstream text;
+    text << "0x" << std::hex << value;
+    return text.str();
+}
+
+std::string ascii(std::wstring_view text) {
+    std::string result;
+    for (const wchar_t c : text) result.push_back(c < 128 ? static_cast<char>(c) : '?');
+    return result;
+}
+
+// --- Looking things up in the engine ---------------------------------------------
+// The engine describes its own and the game's classes, properties and functions. What it
+// does not have, or has with another size than expected here, is not used.
+
+// Something by its path; null if there is none.
+template <typename Type = RC::Unreal::UObject>
+Type* find_object(const wchar_t* path) {
+    return RC::Unreal::UObjectGlobals::StaticFindObject<Type*>(nullptr, nullptr, path);
+}
+RC::Unreal::UClass* find_class(const wchar_t* path) { return find_object<RC::Unreal::UClass>(path); }
+
+// Size of a function's parameters, including its return value.
+std::size_t parameter_bytes(RC::Unreal::UFunction* fn) {
+    std::size_t end = 0;
+    for (RC::Unreal::FProperty* property : RC::Unreal::TFieldRange<RC::Unreal::FProperty>(
+             fn, RC::Unreal::EFieldIterationFlags::IncludeDeprecated))
+        end = std::max(end, static_cast<std::size_t>(property->GetOffset_Internal() +
+                                                     property->GetSize()));
+    return end;
+}
+
+// A function whose parameters have this size, or null.
+RC::Unreal::UFunction* find_function(const wchar_t* path, std::size_t bytes) {
+    auto* found = find_object<RC::Unreal::UFunction>(path);
+    const std::size_t size = found ? parameter_bytes(found) : 0;
+    if (found && size == bytes) return found;
+    write_status("LOOKUP: " + ascii(path) + (found ? " takes " + std::to_string(size) + " bytes, not " +
+                                                     std::to_string(bytes) : " not found"));
+    return nullptr;
+}
+
+// Where a class or struct keeps a property of this size (0 = any). False if it has none.
+bool find_offset(RC::Unreal::UStruct* owner, const wchar_t* name, std::size_t size, std::size_t& offset) {
+    auto* property = owner ? owner->GetPropertyByNameInChain(name) : nullptr;
+    if (!property || (size && static_cast<std::size_t>(property->GetSize()) != size)) {
+        write_status("LOOKUP: property " + ascii(name) + (property ? " has another size" : " not found"));
+        return false;
+    }
+    offset = static_cast<std::size_t>(property->GetOffset_Internal());
+    return true;
+}
+bool find_offset(const wchar_t* owner, const wchar_t* name, std::size_t size, std::size_t& offset) {
+    return find_offset(find_object<RC::Unreal::UStruct>(owner), name, size, offset);
+}
+
+RC::Unreal::FBoolProperty* find_flag(RC::Unreal::UStruct* owner, const wchar_t* name) {
+    return owner ? RC::Unreal::CastField<RC::Unreal::FBoolProperty>(owner->GetPropertyByNameInChain(name)) : nullptr;
+}
+
+// --- Finding the game's functions --------------------------------------------------
+// Those are found by their code. "??" in a signature stands for a byte that differs
+// between builds, such as part of an address.
 struct SignatureByte { std::uint8_t value; bool wildcard; };
 
 bool parse_code_signature(const char* pattern, std::vector<SignatureByte>& result) {
-    if (!pattern) return false;
     std::istringstream in(pattern);
-    std::string token;
-    const auto nibble = [](char ch) -> int {
-        if (ch >= '0' && ch <= '9') return ch - '0';
-        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-        return -1;
-    };
-    while (in >> token) {
-        if (token == "??") {
-            result.push_back({0, true});
-        } else if (token.size() == 2) {
-            const int hi = nibble(token[0]);
-            const int lo = nibble(token[1]);
-            if (hi < 0 || lo < 0) return false;
-            result.push_back({static_cast<std::uint8_t>((hi << 4) | lo), false});
-        } else {
-            return false;
-        }
+    for (std::string token; in >> token;) {
+        std::uint8_t value = 0;
+        const bool wildcard = token == "??";
+        const char* end = token.data() + token.size();
+        if (!wildcard && (token.size() != 2 || std::from_chars(token.data(), end, value, 16).ptr != end)) return false;
+        result.push_back({value, wildcard});
     }
     return result.size() >= 16 && !result.front().wildcard;
 }
 
-// Require one executable-code match across all sections. Use memchr to
-// locate the signature's first byte, then verify the full byte pattern.
-bool resolve_unique_signature(const char* name, const char* pattern,
-                              const std::vector<CodeSpan>& spans,
-                              std::uintptr_t moduleBase, std::uintptr_t& address) {
+// The address of the only function with this signature. The game has far more code than
+// can be compared byte by byte: only places with the signature's rarest byte are.
+bool resolve_unique_signature(const char* name, const char* pattern, std::uintptr_t& address) {
     std::vector<SignatureByte> signature;
     if (!parse_code_signature(pattern, signature)) {
         write_status(std::string("ERROR: Invalid signature: ") + name);
         return false;
     }
-    unsigned matches = 0;
+    std::size_t rarest = 0;
+    for (std::size_t i = 1; i < signature.size(); ++i)
+        if (!signature[i].wildcard && g_codeBytes[signature[i].value] < g_codeBytes[signature[rarest].value])
+            rarest = i;
+    int matches = 0;
     const std::uint8_t* located = nullptr;
-    for (const auto& span : spans) {
+    for (const auto& span : g_codeSpans) {
         if (span.length < signature.size()) continue;
-        const auto* cursor = span.start;
-        const auto* last = span.start + (span.length - signature.size());
-        while (cursor <= last) {
-            const auto bytesRemaining = static_cast<std::size_t>(last - cursor) + 1;
-            const auto* at = static_cast<const std::uint8_t*>(
-                std::memchr(cursor, signature.front().value, bytesRemaining));
-            if (!at) break;
-            bool matched = true;
-            for (std::size_t i = 1; i < signature.size(); ++i) {
-                if (!signature[i].wildcard && at[i] != signature[i].value) {
-                    matched = false;
-                    break;
-                }
-            }
-            if (matched) {
-                ++matches;
-                located = at;
-                if (matches > 1) break;
-            }
-            cursor = at + 1;
+        const auto* end = span.start + (span.length - signature.size()) + rarest + 1;
+        for (const auto* at = span.start + rarest; matches < 2; ++at) {
+            at = std::find(at, end, signature[rarest].value);
+            if (at == end) break;
+            if (!std::equal(signature.begin(), signature.end(), at - rarest,
+                            [](const SignatureByte& expected, std::uint8_t byte) {
+                                return expected.wildcard || expected.value == byte; })) continue;
+            ++matches;
+            located = at - rarest;
         }
-        if (matches > 1) break;
     }
     if (matches != 1 || !is_executable_address(located)) {
-        write_status(std::string("ERROR: Signature ") + name +
-                     " did not resolve uniquely/executably; matches=" +
-                     std::to_string(matches) + ". No hooks installed.");
+        write_status(std::string("WARNING: ") + (matches ? "More than one match" : "No match") +
+                     " in the game's code for " + name);
         return false;
     }
     address = reinterpret_cast<std::uintptr_t>(located);
-    write_status(std::string("Resolved ") + name + " at RVA=0x" + [&]() {
-        std::ostringstream ss;
-        ss << std::hex << (address - moduleBase);
-        return ss.str();
-    }());
+    write_status(std::string("Found ") + name + " at +" + hex(address - g_moduleBase));
     return true;
 }
 
-// Check instruction evidence for required offsets and record strides before
-// installing hooks. A passing result is not a complete ABI/layout guarantee;
-// compiler changes can reject a compatible build or miss other layout changes.
-std::atomic<bool> g_faceListsKnown{false}; // the label lists of the map's faces are where expected
+// Whether the first `window` bytes of a function contain these instructions.
+bool code_contains(std::uintptr_t function, std::size_t window, std::initializer_list<std::uint8_t> bytes) {
+    std::vector<std::uint8_t> code(window);
+    return safe_copy(code.data(), reinterpret_cast<const void*>(function), code.size()) &&
+           std::search(code.begin(), code.end(), bytes.begin(), bytes.end()) != code.end();
+}
 
+// The function called at `address`, which has to be a direct call.
+std::uintptr_t called_function(std::uintptr_t address) {
+    std::array<std::uint8_t, 5> code{};
+    if (!read_at(address, code) || code[0] != 0xE8) return 0;
+    std::int32_t distance = 0;
+    std::memcpy(&distance, code.data() + 1, sizeof(distance));
+    const auto target = address + code.size() + static_cast<std::intptr_t>(distance);
+    return is_executable_address(reinterpret_cast<const void*>(target)) ? target : 0;
+}
+
+bool g_faceListsKnown = false; // the label lists of the map's faces are where expected
+
+// Whether the game keeps its map data where this plugin reads it: the instructions that
+// show the offsets and record sizes have to be there.
 bool validate_native_layout_evidence(const ResolvedNativeFunctions& f) {
-    int passed = 0;
-    const auto require = [&](const char* name, std::uintptr_t address,
-                             std::size_t window,
-                             std::initializer_list<std::uint8_t> bytes) -> bool {
-        if (!address || bytes.size() < 3 || window > 0x2000) return false;
-        std::vector<std::uint8_t> code(window);
-        if (!safe_copy(code.data(), reinterpret_cast<const void*>(address), code.size()) ||
-            std::search(code.begin(), code.end(), bytes.begin(), bytes.end()) == code.end()) {
-            write_status(std::string("ERROR: Native layout evidence missing: ") + name +
-                         ". No hooks installed; please recheck this game update.");
-            return false;
-        }
-        ++passed;
-        return true;
-    };
-    // Geometry source records: table offset, stride, points, and closed flag.
-    // Stride 144 = lea rcx,[rax+rax*8]; shl rcx,4.
-    if (!require("source_context+0x70", f.generator, 0x580, {0x4C,0x8D,0x6B,0x70}) ||
-        !require("geometry_stride_144", f.generator, 0x580,
-                 {0x48,0x8D,0x0C,0xC0,0x8B,0x46,0x08,0x48,0xC1,0xE1,0x04}) ||
-        !require("geometry_points+0x18", f.generator, 0x580, {0x49,0x8B,0x7D,0x18}) ||
-        !require("geometry_closed+0x28", f.generator, 0x580, {0x41,0x80,0x7D,0x28,0x00}))
-        return false;
-    // Map rebuild: label canvas, placement records, geometry stride and name field.
-    if (!require("LabelCanvas+0x520", f.fullMapRebuild, 0x380, {0x49,0x8B,0x8D,0x20,0x05,0x00,0x00}) ||
-        !require("placement_array+0x538", f.fullMapRebuild, 0x380, {0x4D,0x8D,0x8D,0x38,0x05,0x00,0x00}) ||
-        !require("placement_stride_104", f.fullMapRebuild, 0x380, {0xB9,0x68,0x00,0x00,0x00}) ||
-        !require("rebuild_geometry_stride_144", f.fullMapRebuild, 0x380,
-                 {0x48,0x8D,0x0C,0xC0,0x48,0x03,0xC9}) ||
-        // lea rax,[rbx+8]; lea rcx,[rbx+0x48] -> FText::ToString on each record.
-        !require("geometry_name+0x48", f.fullMapRebuild, 0x1000,
-                 {0x48,0x8D,0x43,0x08,0x48,0x8D,0x4B,0x48}))
-        return false;
-    // Map stroke installer and painter: stroke layer and record layout.
-    if (!require("StrokeLayer+0x528", f.installMapStrokes, 0x240, {0x49,0x8B,0x8F,0x28,0x05,0x00,0x00}) ||
-        !require("installed_stroke_stride_72", f.installMapStrokes, 0x240, {0x48,0x83,0xC7,0x48}) ||
-        !require("stroke_array+0x328", f.paintLine, 0x900, {0x48,0x8D,0x99,0x28,0x03,0x00,0x00}))
-        return false;
-    // Lists of labels per face. Only the area and lift names depend on these.
-    const auto optional_require = [&](const char* name, std::uintptr_t address, std::size_t window,
-                                      std::initializer_list<std::uint8_t> bytes) {
-        std::vector<std::uint8_t> code(window);
-        if (safe_copy(code.data(), reinterpret_cast<const void*>(address), code.size()) &&
-            std::search(code.begin(), code.end(), bytes.begin(), bytes.end()) != code.end())
-            return true;
-        write_status(std::string("WARNING: Native layout evidence missing: ") + name +
-                     ". The map keeps its own choice of hub and lift names.");
+    const auto require = [](const char* name, std::uintptr_t function, std::size_t window,
+                            std::initializer_list<std::uint8_t> bytes) {
+        if (code_contains(function, window, bytes)) return true;
+        write_status(std::string("WARNING: Not as expected in the game's code: ") + name);
         return false;
     };
+    // Lists of labels per face. Only the hub and lift names in sight depend on these.
     g_faceListsKnown =
-        optional_require("current_face+0xB0", f.fullMapRebuild, 0x380, {0x48,0x63,0x87,0xB0,0x00,0x00,0x00}) &&
-        optional_require("faces+0xA0", f.fullMapRebuild, 0x380, {0x4C,0x03,0xB7,0xA0,0x00,0x00,0x00}) &&
-        optional_require("face_items+0x40", f.fullMapRebuild, 0x1000,
-                         {0x49,0x63,0x4E,0x48,0x48,0x89,0x45,0x20,0x49,0x8B,0x46,0x40}) &&
-        optional_require("face_areas+0x50", f.fullMapRebuild, 0x1000, {0x4C,0x8B,0x68,0x50,0x48,0x63,0x40,0x58});
-    write_status("LAYOUT native instruction evidence passed " +
-                 std::to_string(passed) + "/12 checks (not a full ABI guarantee).");
-    return true;
+        require("current_face+0xB0", f.fullMapRebuild, 0x380, {0x48,0x63,0x87,0xB0,0x00,0x00,0x00}) &&
+        require("faces+0xA0", f.fullMapRebuild, 0x380, {0x4C,0x03,0xB7,0xA0,0x00,0x00,0x00}) &&
+        require("face_items+0x40", f.fullMapRebuild, 0x1000,
+                {0x49,0x63,0x4E,0x48,0x48,0x89,0x45,0x20,0x49,0x8B,0x46,0x40}) &&
+        require("face_areas+0x50", f.fullMapRebuild, 0x1000, {0x4C,0x8B,0x68,0x50,0x48,0x63,0x40,0x58});
+    return
+        // The list of trails, bowls and lifts: its place, record size, points and closed flag.
+        // Records of 144 bytes: lea rcx,[rax+rax*8]; shl rcx,4.
+        require("source_context+0x70", f.generator, 0x580, {0x4C,0x8D,0x6B,0x70}) &&
+        require("geometry_stride_144", f.generator, 0x580,
+                {0x48,0x8D,0x0C,0xC0,0x8B,0x46,0x08,0x48,0xC1,0xE1,0x04}) &&
+        require("geometry_points+0x18", f.generator, 0x580, {0x49,0x8B,0x7D,0x18}) &&
+        require("geometry_closed+0x28", f.generator, 0x580, {0x41,0x80,0x7D,0x28,0x00}) &&
+        // The map widget's label canvas and placed labels, and the names in that list:
+        // lea rax,[rbx+8]; lea rcx,[rbx+0x48] -> FText::ToString on each record.
+        require("LabelCanvas+0x520", f.fullMapRebuild, 0x380, {0x49,0x8B,0x8D,0x20,0x05,0x00,0x00}) &&
+        require("placement_array+0x538", f.fullMapRebuild, 0x380, {0x4D,0x8D,0x8D,0x38,0x05,0x00,0x00}) &&
+        require("placement_stride_104", f.fullMapRebuild, 0x380, {0xB9,0x68,0x00,0x00,0x00}) &&
+        require("rebuild_geometry_stride_144", f.fullMapRebuild, 0x380,
+                {0x48,0x8D,0x0C,0xC0,0x48,0x03,0xC9}) &&
+        require("geometry_name+0x48", f.fullMapRebuild, 0x1000,
+                {0x48,0x8D,0x43,0x08,0x48,0x8D,0x4B,0x48}) &&
+        // The widget that paints the lines, and its records.
+        require("StrokeLayer+0x528", f.installMapStrokes, 0x240, {0x49,0x8B,0x8F,0x28,0x05,0x00,0x00}) &&
+        require("installed_stroke_stride_72", f.installMapStrokes, 0x240, {0x48,0x83,0xC7,0x48}) &&
+        require("stroke_array+0x328", f.paintLine, 0x900, {0x48,0x8D,0x99,0x28,0x03,0x00,0x00});
 }
 
 bool resolve_native_functions(ResolvedNativeFunctions& functions) {
@@ -483,7 +546,6 @@ bool resolve_native_functions(ResolvedNativeFunctions& functions) {
     const auto* firstSection = IMAGE_FIRST_SECTION(nt);
     if (reinterpret_cast<const std::uint8_t*>(firstSection + nt->FileHeader.NumberOfSections) - base >
         nt->OptionalHeader.SizeOfHeaders) return false;
-    std::vector<CodeSpan> spans;
     for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
         const auto& s = firstSection[i];
         if (!(s.Characteristics & IMAGE_SCN_CNT_CODE) ||
@@ -492,18 +554,16 @@ bool resolve_native_functions(ResolvedNativeFunctions& functions) {
         const std::size_t length = std::min<std::size_t>(
             s.Misc.VirtualSize ? s.Misc.VirtualSize : s.SizeOfRawData,
             imageSize - s.VirtualAddress);
-        if (length >= 64) spans.push_back({base + s.VirtualAddress, length});
+        if (length < 64) continue;
+        g_codeSpans.push_back({base + s.VirtualAddress, length});
+        for (std::size_t at = 0; at < std::min(length, std::size_t{1} << 20); ++at)
+            ++g_codeBytes[base[s.VirtualAddress + at]];
     }
-    if (spans.empty()) {
+    if (g_codeSpans.empty()) {
         write_status("ERROR: Executable code sections not found.");
         return false;
     }
-    // Kept for the optional Settings-spinner style helper, which is resolved
-    // independently so that its absence never affects the map hooks.
-    g_codeSpans = spans;
     g_moduleBase = reinterpret_cast<std::uintptr_t>(base);
-    // Patterns for supported native entry points. All must resolve uniquely,
-    // including functions unused by the selected display settings.
     struct Target { const char* name; const char* signature; std::uintptr_t* output; };
     const Target targets[] = {
         {"bowl_geometry_generator",
@@ -532,59 +592,36 @@ bool resolve_native_functions(ResolvedNativeFunctions& functions) {
          "0F 84 ?? ?? ?? ?? 80 B9 88 01 00 00 00",
          &functions.addMapLabel},
     };
-    for (const auto& t : targets) {
-        if (!resolve_unique_signature(t.name, t.signature, spans,
-                                      reinterpret_cast<std::uintptr_t>(base), *t.output))
-            return false;
-    }
+    for (const auto& t : targets)
+        if (!resolve_unique_signature(t.name, t.signature, *t.output)) return false;
     if (!validate_native_layout_evidence(functions)) return false;
-    write_status("All native signatures and layout checks passed. PE timestamp=" +
+    write_status("The game's map functions are as expected. PE timestamp=" +
                  std::to_string(nt->FileHeader.TimeDateStamp) +
                  ", image size=" + std::to_string(imageSize));
-    // Verified build: CL10101 (CL10036 was TimeDateStamp=687338622, image size=192802816;
-    // CL9963 was TimeDateStamp=3845363019, image size=192782336;
-    // CL9750 was TimeDateStamp=2392827625, image size=192655360;
-    // CL8239 was TimeDateStamp=2061847679, image size=190664704).
-    if (nt->FileHeader.TimeDateStamp != 1980085735U || imageSize != 192823296U) {
-        write_status("WARNING: Updated/unverified game build: instruction evidence passed, "
-                     "but native layouts, UMG fields and hook ABI are not fully proven.");
-    }
+    // CL10101, the build of the game that this version was made for.
+    if (nt->FileHeader.TimeDateStamp != 1980085735U || imageSize != 192823296U)
+        write_status("WARNING: This is another build of the game than this version was made for.");
     return true;
 }
 
-// Optional: resolve the native spinner style helper used by the Settings
-// panels. Failure only leaves inserted Settings spinners with Lua styling.
+// The function that styles option rows. Without it the rows that the Lua script adds only
+// have the style it copied.
 void resolve_spinner_style_helper() {
     if (g_codeSpans.empty()) return;
     std::uintptr_t address = 0;
+    g_spinnerRowClass = find_class(L"/Script/SkiResortSimulator.SpinnerOptionRow");
     if (!resolve_unique_signature("spinner_style_helper",
             "48 89 5C 24 18 55 56 57 48 8D AC 24 B0 ED FF FF B8 50 13 00 00 "
             "E8 ?? ?? ?? ?? 48 2B E0 48 8B F9 0F 29 B4 24 40 13 00 00",
-            g_codeSpans, g_moduleBase, address)) {
-        write_status("WARNING: Settings spinner style helper not found; "
-                     "inserted spinners keep Lua-copied styling.");
-        return;
-    }
-    // cmp byte ptr [rdi+0x1a10],1 -> the palette flag selects blue or gold.
-    std::array<std::uint8_t, 0x80> code{};
-    static constexpr std::uint8_t kPaletteCheck[] = {0x80,0xBF,0x10,0x1A,0x00,0x00,0x01};
-    if (!safe_copy(code.data(), reinterpret_cast<const void*>(address), code.size()) ||
-        std::search(code.begin(), code.end(), std::begin(kPaletteCheck),
-                    std::end(kPaletteCheck)) == code.end()) {
-        write_status("WARNING: Spinner palette-flag evidence missing; native spinner styling disabled.");
-        return;
-    }
-    g_spinnerRowClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.SpinnerOptionRow"));
-    if (!g_spinnerRowClass ||
+            address) ||
+        // cmp byte ptr [rdi+0x1a10],1: the flag that selects blue or gold.
+        !code_contains(address, 0x80, {0x80,0xBF,0x10,0x1A,0x00,0x00,0x01}) || !g_spinnerRowClass ||
         static_cast<std::size_t>(g_spinnerRowClass->GetPropertiesSize()) < kSpinnerRowMinimumSize) {
-        write_status("WARNING: SpinnerOptionRow class missing or smaller than expected; "
-                     "native spinner styling disabled.");
+        write_status("WARNING: The game's style for option rows is unavailable.");
         g_spinnerRowClass = nullptr;
         return;
     }
     g_spinnerStyle = reinterpret_cast<SpinnerStyleFn>(address);
-    write_status("Settings spinner style helper ready.");
 }
 
 bool call_spinner_style(std::uintptr_t spinner) noexcept {
@@ -597,8 +634,8 @@ bool call_spinner_style(std::uintptr_t spinner) noexcept {
 }
 
 // Lua: ResortMapViewTweaks_StyleSpinner(spinnerAddress, referenceAddress) -> bool
-// Both arguments come from UObject:GetAddress() on live widgets. Each must be
-// exactly a USpinnerOptionRow; the reference is the panel's own vanilla row.
+// Both arguments come from UObject:GetAddress(), and each has to be exactly a
+// USpinnerOptionRow. The reference is one of the game's own rows.
 int lua_style_spinner(const RC::LuaMadeSimple::Lua& lua) {
     bool ok = false;
     std::string reason = "unavailable";
@@ -630,8 +667,8 @@ int lua_style_spinner(const RC::LuaMadeSimple::Lua& lua) {
             ok = true;
             reason = "styled";
         }
-        const auto call = g_spinnerStyleCalls.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (call <= 16) {
+        static int call = 0;
+        if (++call <= 16) {
             write_status("Settings spinner style " + std::to_string(call) + ": " + reason +
                          " palette=" + std::to_string(palette) +
                          " row_flag=" + std::to_string(rowFlag));
@@ -641,17 +678,7 @@ int lua_style_spinner(const RC::LuaMadeSimple::Lua& lua) {
     return 1;
 }
 
-const char* line_style_name(StrokeStyle style) {
-    switch (style) {
-    case StrokeStyle::Solid: return "solid";
-    case StrokeStyle::Dashed: return "dashed";
-    case StrokeStyle::Hidden: return "hidden";
-    case StrokeStyle::SoftShaded: return "soft shaded";
-    case StrokeStyle::Hatched: return "hatched";
-    }
-    return "unknown";
-}
-
+// --- Settings ------------------------------------------------------------------------
 std::string lower_trim(std::string s) {
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
@@ -659,35 +686,22 @@ std::string lower_trim(std::string s) {
     return s;
 }
 
-// The colour values in the INI are sRGB hex (#RRGGBB). UMG's FLinearColor
-// components are linear, so convert through the standard sRGB transfer curve.
-// Hex values must NOT be truncated at '#' during INI comment parsing.
-bool parse_hex_rgb(std::string input, std::array<float, 4>& output) {
-    input = lower_trim(input);
-    if (!input.empty() && input[0] == '#') input.erase(0, 1);
-    if (input.size() != 6) return false;
-    auto digit = [](char c) -> int {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        return -1;
-    };
-    std::array<float, 4> linear{0.f, 0.f, 0.f, 1.f};
+// Reads a colour as #RRGGBB.
+bool parse_colour(std::string_view text, std::array<float, 4>& colour) {
+    if (text.starts_with('#')) text.remove_prefix(1);
+    std::uint32_t rgb = 0;
+    const char* end = text.data() + text.size();
+    if (text.size() != 6 || std::from_chars(text.data(), end, rgb, 16).ptr != end) return false;
     for (int i = 0; i < 3; ++i) {
-        const int a = digit(input[2 * i]);
-        const int b = digit(input[2 * i + 1]);
-        if (a < 0 || b < 0) return false;
-        const float srgb = static_cast<float>(16 * a + b) / 255.f;
-        linear[static_cast<std::size_t>(i)] = srgb <= 0.04045f
-            ? srgb / 12.92f
-            : std::pow((srgb + 0.055f) / 1.055f, 2.4f);
+        const float srgb = static_cast<float>((rgb >> (16 - 8 * i)) & 0xFF) / 255.f;
+        colour[static_cast<std::size_t>(i)] = srgb <= 0.04045f ? srgb / 12.92f
+                                                               : std::pow((srgb + 0.055f) / 1.055f, 2.4f);
     }
-    output = linear;
+    colour[3] = 1.f;
     return true;
 }
 
-// A default configuration is written once to the mod directory. CREATE_NEW
-// prevents a subsequent launch from overwriting user settings. Missing or
-// unwritable configuration files do not stop the mod from using its defaults.
+// The INI that is written if there is none; the same as config/ResortMapViewTweaks.ini.
 constexpr char kDefaultSettingsIni[] = R"INI(; ResortMapViewTweaks settings
 ; Generated automatically if missing. Apply visual changes in Settings > Interface.
 ; Other settings require a game restart.
@@ -701,7 +715,8 @@ preset = painted map
 ; Diagnostic logging (creates logs/ only when enabled).
 debug = false
 
-; Match bowl labels to live map widgets using native geometry identifiers.
+; How the labels of bowls are found: true = by their place in the map's data,
+; false = by their exact name.
 id_label_style = true
 
 ; Bowl style: dashed, solid, hidden, soft shaded, hatched.
@@ -771,32 +786,20 @@ light_color = #FFFFFF
 dark_color = #26262B
 )INI";
 
-enum class DefaultIniStatus { AlreadyExists, Created, Failed };
-
-DefaultIniStatus create_default_ini_if_missing(const std::filesystem::path& path) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
-                              CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
-        return (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)
-            ? DefaultIniStatus::AlreadyExists : DefaultIniStatus::Failed;
-    }
+// Writes it. A file that is there already stays as it is.
+void create_missing_ini(const std::filesystem::path& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    constexpr DWORD size = static_cast<DWORD>(sizeof(kDefaultSettingsIni) - 1);
     DWORD written = 0;
-    constexpr DWORD expected = static_cast<DWORD>(sizeof(kDefaultSettingsIni) - 1);
-    const BOOL wrote = WriteFile(file, kDefaultSettingsIni, expected, &written, nullptr);
+    const bool complete = WriteFile(file, kDefaultSettingsIni, size, &written, nullptr) && written == size;
     CloseHandle(file);
-    if (!wrote || written != expected) {
-        // The file was created by this call; do not leave a partial template.
-        DeleteFileW(path.c_str());
-        return DefaultIniStatus::Failed;
-    }
-    return DefaultIniStatus::Created;
+    if (!complete) DeleteFileW(path.c_str()); // rather none than a part of it
 }
 
-// One INI reader for startup and live reload, following the same rules as the
-// Lua Settings UI: ';' starts a comment anywhere on a line, '#' only at the
-// start of a line (so #RRGGBB colours survive), keys are read before any
-// section header or inside [ResortMap], and the last assignment wins.
+// Reads the INI by the same rules as the Lua script: ';' starts a comment anywhere on a
+// line, '#' only at its start, as colours have one. Entries count before any section and in
+// [ResortMap], and the last one of several.
 using IniEntries = std::unordered_map<std::string, std::string>;
 
 bool read_ini_entries(const std::filesystem::path& path, IniEntries& entries) {
@@ -840,55 +843,44 @@ std::optional<bool> parse_flag(const std::string& value) {
     return std::nullopt;
 }
 
-std::optional<StrokeStyle> parse_stroke_style(const std::string& value) {
-    if (value == "dashed") return StrokeStyle::Dashed;
-    if (value == "solid") return StrokeStyle::Solid;
-    if (value == "hidden") return StrokeStyle::Hidden;
-    if (value == "soft shaded") return StrokeStyle::SoftShaded;
-    if (value == "hatched") return StrokeStyle::Hatched;
+// The option that a value stands for: its place in the list of their names.
+template <typename Option = int>
+std::optional<Option> parse_name(std::span<const char* const> names, const std::string& value) {
+    for (std::size_t i = 0; i < names.size(); ++i)
+        if (names[i] && value == names[i]) return static_cast<Option>(i);
     return std::nullopt;
 }
 
-std::optional<TextStyle> parse_text_style(const std::string& value) {
-    if (value == "default" || value == "yellow") return TextStyle::Default;
-    if (value == "inverted") return TextStyle::Inverted;
-    if (value == "box") return TextStyle::WhitePlate;
-    return std::nullopt;
-}
+// In the order of the options they stand for.
+constexpr const char* kLineStyleNames[] = {"solid", "dashed", "hidden", "soft shaded", "hatched"};
+constexpr const char* kTextStyleNames[] = {"default", "inverted", "box"};
 
-// The whole value must be a finite number within range (so "7abc" is invalid).
 std::optional<double> parse_length(const std::string& value, double low, double high) {
-    try {
-        std::size_t used = 0;
-        const double number = std::stod(value, &used);
-        if (used != value.size() || !std::isfinite(number) ||
-            number < low || number > high) return std::nullopt;
-        return number;
-    } catch (...) {
-        return std::nullopt;
-    }
+    double number = 0.0;
+    const char* end = value.data() + value.size();
+    if (std::from_chars(value.data(), end, number).ptr != end || !(number >= low && number <= high)) return std::nullopt;
+    return number;
 }
 
-// Piste-map options. Each has a fixed list of INI values; the index of the
-// chosen value is stored in `target`. `standard` is the index of the default,
-// which is also used when an older INI does not have the key.
+// The other options. Each has a list of values for the INI. `target` is the place of the
+// chosen one in it, and `standard` of the one that counts without an entry in the INI.
 enum : int { kMarkersDefault, kMarkersArrows, kMarkersNone };
-std::atomic<int> g_nameColour{1};       // 1 = match trail
-std::atomic<int> g_liftNamePosition{1}; // 1 = along lift
-std::atomic<int> g_trailMarkers{kMarkersArrows};
-std::atomic<int> g_ungroomedStyle{0};   // 1 = dotted
-std::atomic<int> g_nightStyle{1};       // 1 = glow
-std::atomic<int> g_liftTimes{1};        // 1 = shown
-std::atomic<int> g_areaFacilities{1};   // 1 = shown
-std::atomic<int> g_mapLook{2};          // 1 = bright, 2 = painted
-std::atomic<int> g_easiestWay{1};       // 1 = shown for the hub under the mouse
-std::atomic<int> g_coveredLines{1};     // 1 = hidden
-std::atomic<int> g_areaColour{0};       // index into kAreaColours, or one past it: match difficulty
+int g_nameColour = 1;       // 1 = match trail
+int g_liftNamePosition = 1; // 1 = along lift
+int g_trailMarkers = kMarkersArrows;
+int g_ungroomedStyle = 0;   // 1 = dotted
+int g_nightStyle = 1;       // 1 = glow
+int g_liftTimes = 1;        // 1 = shown
+int g_hubFacilities = 1;    // 1 = shown
+int g_mapLook = 2;          // 1 = bright, 2 = painted
+int g_easiestWay = 1;       // 1 = shown for the hub under the mouse
+int g_coveredLines = 1;     // 1 = hidden
+int g_areaColour = 0;       // index into kAreaColours, or one past it: match difficulty
 struct ChoiceSetting {
     const char* key;
     std::array<const char*, 7> values; // unused entries are null
     int standard;
-    std::atomic<int>* target;
+    int* target;
 };
 const ChoiceSetting kChoiceSettings[] = {
     {"trail_name_position", {"default", "along trail", "curved"}, kNamesCurved, &g_trailNamePosition},
@@ -898,7 +890,7 @@ const ChoiceSetting kChoiceSettings[] = {
     {"ungroomed_trails", {"default", "dotted"}, 0, &g_ungroomedStyle},
     {"night_skiing", {"default", "glow"}, 1, &g_nightStyle},
     {"last_lift_times", {"default", "shown"}, 1, &g_liftTimes},
-    {"hub_facilities", {"default", "shown"}, 1, &g_areaFacilities},
+    {"hub_facilities", {"default", "shown"}, 1, &g_hubFacilities},
     {"easiest_way_down", {"default", "shown"}, 1, &g_easiestWay},
     {"covered_lines", {"default", "hidden"}, 1, &g_coveredLines},
     {"map_look", {"default", "bright", "painted"}, 2, &g_mapLook},
@@ -907,23 +899,18 @@ const ChoiceSetting kChoiceSettings[] = {
 };
 constexpr std::size_t kChoiceCount = std::size(kChoiceSettings);
 
-std::optional<int> parse_choice(const ChoiceSetting& setting, const std::string& value) {
-    for (std::size_t i = 0; i < setting.values.size(); ++i)
-        if (setting.values[i] && value == setting.values[i]) return static_cast<int>(i);
-    return std::nullopt;
-}
-
-// The presets. Painted Map has the standard value of every option. Default leaves
-// the map as the game makes it, also where this mod has no option to change.
-// Custom uses the options in the INI, which the other two do not touch.
+// The presets. Painted Map has the standard value of every option. Default leaves the map as
+// the game makes it, also where this mod has no option for it. Custom uses the options in
+// the INI, which the other two leave out of account.
 enum : int { kPresetPainted, kPresetDefault, kPresetCustom };
 constexpr const char* kPresetNames[] = {"painted map", "default", "custom"};
-std::atomic<int> g_preset{kPresetPainted};
+int g_preset = kPresetPainted;
 bool map_left_alone() { return g_preset == kPresetDefault; }
+bool hides_covered() { return g_coveredLines == 1; }
 
-// The distance slider: map features fade out over `width`, from `start` on. Distances
-// are level ones in the direction of the view, so that a limit does not depend on
-// where the camera is.
+// The limit that the distance slider sets: what is on the map fades out over `width`, from
+// `start` on. Distances are level ones in the direction of the view, so that the limit does
+// not depend on where the camera is.
 struct FarLimit {
     bool on = false;
     double dx = 0.0, dy = 0.0, start = 0.0, width = 1.0;
@@ -948,17 +935,11 @@ struct VisualSettings {
     bool operator==(const VisualSettings&) const = default;
 };
 
-std::optional<int> parse_preset(const std::string& value) {
-    for (int i = 0; i < static_cast<int>(std::size(kPresetNames)); ++i)
-        if (value == kPresetNames[i]) return i;
-    return std::nullopt;
-}
-
-// Replaces the options with those of the preset. An INI from before v1.8.0 has no
-// preset: it counts as custom if any option was changed, so that nothing is lost.
+// Replaces the options with those of the preset. An INI without a preset counts as custom if
+// any of its options differs from the standard value.
 void apply_preset(VisualSettings& settings, std::optional<int> preset) {
     if (!preset) {
-        VisualSettings rounded = settings; // Settings shows whole numbers
+        VisualSettings rounded = settings; // the settings menu only has whole numbers
         rounded.dash = std::round(rounded.dash);
         rounded.gap = std::round(rounded.gap);
         preset = rounded == VisualSettings{} ? kPresetPainted : kPresetCustom;
@@ -972,21 +953,28 @@ void apply_preset(VisualSettings& settings, std::optional<int> preset) {
 
 // Starts using the settings. False if they are what was used already.
 bool use_visual_settings(const VisualSettings& settings) {
-    bool changed = g_preset.exchange(settings.preset) != settings.preset;
-    changed |= g_strokeStyle.exchange(settings.stroke) != settings.stroke;
-    changed |= g_textStyle.exchange(settings.text) != settings.text;
-    changed |= g_dashLength.exchange(settings.dash) != settings.dash;
-    changed |= g_gapLength.exchange(settings.gap) != settings.gap;
-    for (std::size_t i = 0; i < kChoiceCount; ++i)
-        changed |= kChoiceSettings[i].target->exchange(settings.choices[i]) != settings.choices[i];
+    bool changed = false;
+    const auto use = [&](auto& current, const auto& value) {
+        changed |= current != value;
+        current = value;
+    };
+    use(g_preset, settings.preset);
+    use(g_strokeStyle, settings.stroke);
+    use(g_textStyle, settings.text);
+    use(g_dashLength, settings.dash);
+    use(g_gapLength, settings.gap);
+    for (std::size_t i = 0; i < kChoiceCount; ++i) use(*kChoiceSettings[i].target, settings.choices[i]);
     return changed;
 }
 
-std::string describe_choices() {
-    std::string text;
-    for (const auto& setting : kChoiceSettings)
-        text += std::string(", ") + setting.key + "=" +
-                setting.values[static_cast<std::size_t>(setting.target->load())];
+std::string describe(const VisualSettings& settings) {
+    std::string text = std::string("preset=") + kPresetNames[settings.preset] +
+        ", lines=" + kLineStyleNames[static_cast<int>(settings.stroke)] +
+        ", trail_name_text=" + kTextStyleNames[static_cast<int>(settings.text)] +
+        ", dash=" + std::to_string(settings.dash) + ", gap=" + std::to_string(settings.gap);
+    for (std::size_t i = 0; i < kChoiceCount; ++i)
+        text += std::string(", ") + kChoiceSettings[i].key + "=" +
+                kChoiceSettings[i].values[static_cast<std::size_t>(settings.choices[i])];
     return text;
 }
 
@@ -1011,237 +999,155 @@ bool hides_bowl_lines(StrokeStyle style) {
     return style == StrokeStyle::Hidden || shades_bowls(style);
 }
 
-constexpr double kDashMin = 3.0, kDashMax = 30.0, kGapMin = 4.0, kGapMax = 60.0;
-
-// Load all settings at startup. The UI-controlled visual options are
-// subsequently reloaded before Resort Map rebuilds if the INI changes.
-void load_mod_settings() {
-    VisualSettings visual;
-    use_visual_settings(visual);
-    g_lightColor = {1.f, 1.f, 1.f, 1.f};
-    g_darkColor = {0.019382f, 0.019382f, 0.024158f, 1.f};
-    g_lightHex = "#FFFFFF";
-    g_darkHex = "#26262B";
-    g_debugEnabled.store(false, std::memory_order_relaxed);
-    g_idLabelStyleEnabled = true;
-    g_modDirectory = resolve_mod_folder();
-    if (g_modDirectory.empty()) {
-        write_status("WARNING: Cannot locate mod folder; defaults used.");
-        return;
-    }
-    const auto path = g_modDirectory / L"ResortMapViewTweaks.ini";
-    // Before v1.4.0 the mod was called ResortMapBowlTweaks, and its folder still
-    // is. Carry over an INI with the old name on first run; never overwrite.
-    {
-        std::error_code error;
-        std::filesystem::copy_file(g_modDirectory / L"ResortMapBowlTweaks.ini",
-                                   path, std::filesystem::copy_options::skip_existing, error);
-    }
-    const auto iniStatus = create_default_ini_if_missing(path);
-    IniEntries entries;
-    if (!read_ini_entries(path, entries)) {
-        write_status("WARNING: Cannot read or create " + path.string() +
-                     "; compiled defaults used.");
-        return;
-    }
-    // Read debug first. Do not create the logs folder, open a log file, or
-    // write anything unless it is enabled.
-    if (const auto* debug = ini_value(entries, "debug"))
-        g_debugEnabled.store(parse_flag(*debug).value_or(false), std::memory_order_relaxed);
-    if (g_debugEnabled.load(std::memory_order_relaxed)) {
-        const auto logPath = output_path(L"ResortMapViewTweaks.log");
-        if (!logPath.empty()) {
-            std::lock_guard<std::mutex> guard(g_logMutex);
-            std::ofstream reset(logPath, std::ios::trunc);
-            if (reset) reset << "ResortMapViewTweaks 1.9.0\n";
-        }
-        if (iniStatus == DefaultIniStatus::Created)
-            write_status("Created default INI: " + path.string());
-    }
-    const auto warn = [](const char* key, const std::string& value, const char* expected) {
-        write_status(std::string("WARNING: Invalid ") + key + " value: " + value +
-                     " (expected " + expected + ")");
-    };
-    if (const auto* v = ini_value(entries, "id_label_style")) {
-        if (const auto flag = parse_flag(*v)) g_idLabelStyleEnabled = *flag;
-        else warn("id_label_style", *v, "true or false");
-    }
-    if (const auto* v = ini_value(entries, "lines")) {
-        if (const auto style = parse_stroke_style(*v)) visual.stroke = *style;
-        else warn("lines", *v, "dashed, solid, hidden, soft shaded or hatched");
-    }
-    if (const auto* v = ini_value(entries, "trail_name_text")) {
-        if (const auto style = parse_text_style(*v)) visual.text = *style;
-        else warn("trail_name_text", *v, "default, inverted or box");
-    }
-    for (std::size_t i = 0; i < kChoiceCount; ++i) {
-        const auto& setting = kChoiceSettings[i];
-        const auto* v = ini_value(entries, setting.key);
-        if (!v) continue;
-        if (const auto choice = parse_choice(setting, *v)) visual.choices[i] = *choice;
-        else warn(setting.key, *v, "a listed value; see the README");
-    }
-    if (const auto* v = ini_value(entries, "dash_length")) {
-        if (const auto n = parse_length(*v, kDashMin, kDashMax)) visual.dash = *n;
-        else warn("dash_length", *v, "a number from 3 to 30");
-    }
-    if (const auto* v = ini_value(entries, "gap_length")) {
-        if (const auto n = parse_length(*v, kGapMin, kGapMax)) visual.gap = *n;
-        else warn("gap_length", *v, "a number from 4 to 60");
-    }
-    std::optional<int> preset;
-    if (const auto* v = ini_value(entries, "preset")) {
-        preset = parse_preset(*v);
-        if (!preset) warn("preset", *v, "painted map, default or custom");
-    }
-    apply_preset(visual, preset);
-    use_visual_settings(visual);
-    for (const char* key : {"light_color", "light_colour", "dark_color", "dark_colour"}) {
-        const auto* v = ini_value(entries, key);
-        if (!v) continue;
-        std::array<float, 4> parsed{};
-        if (!parse_hex_rgb(*v, parsed)) {
-            warn(key, *v, "#RRGGBB");
-        } else if (key[0] == 'l') {
-            g_lightColor = parsed;
-            g_lightHex = *v;
-        } else {
-            g_darkColor = parsed;
-            g_darkHex = *v;
-        }
-    }
-    write_status("INI file: " + path.string());
-    write_status(std::string("Settings: preset=") + kPresetNames[g_preset] +
-                 ", lines=" + line_style_name(g_strokeStyle) +
-                 ", dash=" + std::to_string(g_dashLength) +
-                 ", gap=" + std::to_string(g_gapLength) +
-                 ", trail_name_text=" +
-                 (g_textStyle == TextStyle::Inverted ? "inverted" :
-                  g_textStyle == TextStyle::WhitePlate ? "box" : "default") +
-                 describe_choices() + ", light_color=" + g_lightHex + ", dark_color=" + g_darkHex +
-                 ", id_label_style=" + (g_idLabelStyleEnabled ? "true" : "false") +
-                 ", debug=" + (g_debugEnabled.load() ? "true" : "false"));
+void warn_about_value(const char* key, const std::string& value, const char* expected) {
+    write_status(std::string("WARNING: Invalid ") + key + " value: " + value + " (expected " + expected + ")");
 }
 
-// Only the Interface-menu appearance controls are live-reloaded.
-// The native map rebuild/generator entrypoints are the reload boundary;
-// no background filesystem polling or writes occur here.
-std::mutex g_visualReloadMutex;
-std::filesystem::file_time_type g_visualIniTimestamp{};
-std::uintmax_t g_visualIniBytes = 0;
-bool g_visualIniStampValid = false;
-
-bool current_ini_stamp(std::filesystem::file_time_type& timestamp,
-                       std::uintmax_t& bytes) {
-    if (g_modDirectory.empty()) return false;
-    const auto path = g_modDirectory / L"ResortMapViewTweaks.ini";
-    std::error_code error;
-    timestamp = std::filesystem::last_write_time(path, error);
-    if (error) return false;
-    bytes = std::filesystem::file_size(path, error);
-    return !error && bytes > 0 && bytes <= 262144;
-}
-
-// Read into a local snapshot. Never publish half-written or invalid UI values:
-// all UI options must be present and valid, so a truncated INI cannot
-// partially change the live map. Options added since v1.4.0 may be missing,
-// because older INI files do not have them, but must be valid if present.
-// Renaming the INI during an Apply is harmless: a temporarily missing file simply gets retried on the next map rebuild.
-std::optional<VisualSettings> read_visual_settings() {
-    IniEntries entries;
-    if (!read_ini_entries(g_modDirectory / L"ResortMapViewTweaks.ini", entries)) return std::nullopt;
-    const auto* lines = ini_value(entries, "lines");
-    const auto* text = ini_value(entries, "trail_name_text");
-    const auto* dashText = ini_value(entries, "dash_length");
-    const auto* gapText = ini_value(entries, "gap_length");
-    if (!lines || !text || !dashText || !gapText) return std::nullopt;
-    const auto stroke = parse_stroke_style(*lines);
-    const auto textStyle = parse_text_style(*text);
-    const auto dash = parse_length(*dashText, kDashMin, kDashMax);
-    const auto gap = parse_length(*gapText, kGapMin, kGapMax);
-    if (!stroke || !textStyle || !dash || !gap) return std::nullopt;
+// The visual options of an INI. An invalid value is reported and the standard one used.
+// `complete`: every value is valid, and none of the main options is missing.
+VisualSettings parse_visual_settings(const IniEntries& entries, bool& complete) {
     VisualSettings settings;
-    settings.stroke = *stroke;
-    settings.text = *textStyle;
-    settings.dash = *dash;
-    settings.gap = *gap;
-    for (std::size_t i = 0; i < kChoiceCount; ++i) {
-        const auto* value = ini_value(entries, kChoiceSettings[i].key);
-        if (!value) continue;
-        const auto choice = parse_choice(kChoiceSettings[i], *value);
-        if (!choice) return std::nullopt;
-        settings.choices[i] = *choice;
-    }
+    complete = true;
+    const auto option = [&](const char* key, bool main, auto& target, const char* expected, const auto& parse) {
+        const auto* value = ini_value(entries, key);
+        if (!value) {
+            complete = complete && !main;
+        } else if (const auto parsed = parse(*value)) {
+            target = *parsed;
+        } else {
+            complete = false;
+            warn_about_value(key, *value, expected);
+        }
+    };
+    option("lines", true, settings.stroke, "dashed, solid, hidden, soft shaded or hatched",
+           [](const std::string& value) { return parse_name<StrokeStyle>(kLineStyleNames, value); });
+    option("trail_name_text", true, settings.text, "default, inverted or box", [](const std::string& value) {
+        return parse_name<TextStyle>(kTextStyleNames, value == "yellow" ? "default" : value); // another name for it
+    });
+    option("dash_length", true, settings.dash, "a number from 3 to 30",
+           [](const std::string& value) { return parse_length(value, 3.0, 30.0); });
+    option("gap_length", true, settings.gap, "a number from 4 to 60",
+           [](const std::string& value) { return parse_length(value, 4.0, 60.0); });
+    for (std::size_t i = 0; i < kChoiceCount; ++i)
+        option(kChoiceSettings[i].key, false, settings.choices[i], "a listed value; see the README",
+               [i](const std::string& value) { return parse_name(kChoiceSettings[i].values, value); });
     std::optional<int> preset;
-    if (const auto* value = ini_value(entries, "preset")) {
-        preset = parse_preset(*value);
-        if (!preset) return std::nullopt;
-    }
+    option("preset", false, preset, "painted map, default or custom",
+           [](const std::string& value) { return parse_name(kPresetNames, value); });
     apply_preset(settings, preset);
     return settings;
 }
 
-void reload_visual_settings_if_changed() {
-    if (g_modDirectory.empty()) return;
-    std::lock_guard<std::mutex> lock(g_visualReloadMutex);
-    std::filesystem::file_time_type timestamp{};
-    std::uintmax_t bytes = 0;
-    if (!current_ini_stamp(timestamp, bytes)) return;
-    if (g_visualIniStampValid && timestamp == g_visualIniTimestamp &&
-        bytes == g_visualIniBytes) return;
+std::filesystem::path ini_path() { return g_modDirectory / L"ResortMapViewTweaks.ini"; }
 
-    const auto settings = read_visual_settings();
-    if (!settings) {
-        write_status("CONFIG_RELOAD: rejected incomplete or invalid INI; keeping active styles.");
-        return;
-    }
-    // Confirm the same complete file is still at this path after parsing.
-    std::filesystem::file_time_type verifiedTimestamp{};
-    std::uintmax_t verifiedBytes = 0;
-    if (!current_ini_stamp(verifiedTimestamp, verifiedBytes) ||
-        timestamp != verifiedTimestamp || bytes != verifiedBytes) return;
-    const bool changed = use_visual_settings(*settings);
-    g_visualIniTimestamp = timestamp;
-    g_visualIniBytes = bytes;
-    g_visualIniStampValid = true;
-    if (changed) {
-        write_status(std::string("CONFIG_RELOAD: preset=") + kPresetNames[settings->preset] +
-            ", lines=" + line_style_name(settings->stroke) +
-            ", dash=" + std::to_string(settings->dash) + ", gap=" + std::to_string(settings->gap) +
-            ", label=" + (settings->text == TextStyle::Default ? "default" :
-                          settings->text == TextStyle::Inverted ? "inverted" : "box") + describe_choices());
-    }
+// Tells whether the INI has changed.
+struct IniStamp {
+    std::uint32_t written[2]{}, bytes = 0; // the time, low and high part
+    bool operator==(const IniStamp&) const = default;
+};
+std::optional<IniStamp> g_iniStamp; // of the file that is in use
+
+std::optional<IniStamp> current_ini_stamp() {
+    WIN32_FILE_ATTRIBUTE_DATA file{};
+    if (g_modDirectory.empty() || !GetFileAttributesExW(ini_path().c_str(), GetFileExInfoStandard, &file) ||
+        file.nFileSizeHigh || !file.nFileSizeLow || file.nFileSizeLow > 262144) return std::nullopt;
+    return IniStamp{{file.ftLastWriteTime.dwLowDateTime, file.ftLastWriteTime.dwHighDateTime}, file.nFileSizeLow};
 }
 
-// The paint helper receives a pointer into the live UResortMapViewStrokeLayer's
-// 72-byte records. Verify the entire relationship instead of treating an
-// arbitrary pointer as a stroke record. It also prevents affecting other UI.
+// All settings, when the game starts. Without an INI the standard ones are used.
+void load_mod_settings() {
+    g_modDirectory = resolve_mod_folder();
+    if (g_modDirectory.empty()) return;
+    // An INI that is named after the mod's folder is taken over if there is no other one.
+    std::error_code error;
+    std::filesystem::copy_file(g_modDirectory / L"ResortMapBowlTweaks.ini", ini_path(),
+                               std::filesystem::copy_options::skip_existing, error);
+    create_missing_ini(ini_path());
+    IniEntries entries;
+    if (!read_ini_entries(ini_path(), entries)) return;
+    // First of all, as without it nothing is written, not even the folder for the log.
+    if (const auto* debug = ini_value(entries, "debug")) g_debugEnabled = parse_flag(*debug).value_or(false);
+    if (g_debugEnabled)
+        if (const auto log = output_path(L"ResortMapViewTweaks.log"); !log.empty())
+            std::ofstream(log, std::ios::trunc) << "ResortMapViewTweaks 1.9.1\n";
+    if (const auto* value = ini_value(entries, "id_label_style")) {
+        if (const auto flag = parse_flag(*value)) g_labelsByIndex = *flag;
+        else warn_about_value("id_label_style", *value, "true or false");
+    }
+    bool complete = false;
+    const auto visual = parse_visual_settings(entries, complete);
+    use_visual_settings(visual);
+    std::string colours;
+    for (const auto& [key, colour] : {std::pair{"light_color", &g_lightColor}, {"light_colour", &g_lightColor},
+                                      {"dark_color", &g_darkColor}, {"dark_colour", &g_darkColor}}) {
+        const auto* value = ini_value(entries, key);
+        if (!value) continue;
+        if (parse_colour(*value, *colour)) colours += std::string(", ") + key + "=" + *value;
+        else warn_about_value(key, *value, "#RRGGBB");
+    }
+    g_iniStamp = current_ini_stamp();
+    write_status("INI file: " + ini_path().string());
+    write_status("Settings: " + describe(visual) + colours + ", id_label_style=" + (g_labelsByIndex ? "true" : "false"));
+}
+
+// The visual options can change while the game runs: they are read again when the map is
+// built, and while it is open, if the INI has changed. A file that is only half written, or
+// that has an invalid value, changes nothing and is looked at again the next time.
+// `pause`: seconds since the last check for which it is not checked again.
+void reload_visual_settings_if_changed(double pause = 0.0) {
+    static std::chrono::steady_clock::time_point checked{};
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration<double>(now - checked).count() < pause) return;
+    checked = now;
+    const auto stamp = current_ini_stamp();
+    IniEntries entries;
+    if (!stamp || stamp == g_iniStamp || !read_ini_entries(ini_path(), entries)) return;
+    bool complete = false;
+    const auto settings = parse_visual_settings(entries, complete);
+    if (!complete) return write_status("CONFIG_RELOAD: the INI is not complete; the settings stay as they are.");
+    if (current_ini_stamp() != stamp) return; // it changed while it was read
+    g_iniStamp = stamp;
+    if (use_visual_settings(settings)) write_status("CONFIG_RELOAD: " + describe(settings));
+}
+
+// The map widget's stroke layer has a list of records, one for each line.
+constexpr std::uintptr_t kLayerStrokesOffset = 0x328, kStrokeBytes = 72;
+
+bool read_stroke_list(std::uintptr_t layer, ArrayHeader& strokes) {
+    return layer && read_at(layer + kLayerStrokesOffset, strokes) && strokes.data &&
+           strokes.num >= 1 && strokes.num <= 16384 && strokes.max >= strokes.num;
+}
+
+// The painter of lines gets a pointer to the colour in one of those records. Other widgets
+// use it as well: this makes sure that the record is one of the map's, and finds the index
+// of its trail or lift.
 bool try_painted_map_record(std::uintptr_t colorPtr, std::int32_t& index) {
-    const auto layer = g_mapStrokeLayer.load(std::memory_order_acquire);
-    if (!layer || !colorPtr) return false;
     ArrayHeader strokes{};
-    if (!read_at(layer + 0x328, strokes) || !strokes.data || strokes.num < 1 ||
-        strokes.num > 16384 || strokes.max < strokes.num) return false;
-    if (colorPtr < strokes.data + 32) return false;
-    const std::uintptr_t offset = colorPtr - strokes.data - 32;
-    if (offset % 72 != 0 || offset / 72 >= static_cast<std::size_t>(strokes.num))
+    if (!colorPtr || !read_stroke_list(g_mapStrokeLayer, strokes) ||
+        colorPtr < strokes.data + 0x20) return false;
+    const std::uintptr_t offset = colorPtr - strokes.data - 0x20;
+    if (offset % kStrokeBytes != 0 || offset / kStrokeBytes >= static_cast<std::size_t>(strokes.num))
         return false;
     return read_at(colorPtr + 24, index); // record +0x38
 }
 
-// The game draws closed trails dashed (record +0x3C): it splits the line
-// itself and calls the painter once per dash. Since CL9963 at the latest that
-// includes trails closed for the season or outside opening hours.
+// The game draws closed trails dashed (record +0x3C): it splits the line itself and
+// calls the painter once per dash.
 bool painted_record_is_closed(std::uintptr_t colorPtr) {
     std::uint8_t dashed = 0;
     return read_at(colorPtr + 28, dashed) && dashed == 1; // record +0x3C
 }
 
-// Space left in a trail's line for its name: rectangles centred on (cx, cy)
-// (one for a straight name, a chain of them for a curved one) and aligned to the unit vector (ux, uy), in the same 2-D map coordinates as
-// the strokes. Placement, ticking and painting all run on the game thread.
+// Space left in a trail's line for its name: rectangles centred on (cx, cy) and
+// aligned to the unit vector (ux, uy), in the same 2-D map coordinates as the
+// strokes. A straight name has one, a curved name a chain of them.
 struct NameGap { double cx, cy, ux, uy, halfLength, halfHeight; };
-std::unordered_map<std::int32_t, std::vector<NameGap>> g_nameGaps; // by source-record index
+struct NameGaps {
+    std::vector<NameGap> parts;
+    LabelBox area{};       // around all of them
+    std::uint64_t id = 0;  // of this placement of the name
+};
+std::unordered_map<std::int32_t, NameGaps> g_nameGaps; // by source-record index
 bool g_nameGapsShown = false; // false while the game hides the label canvas
 
 bool inside_gap(const NameGap& gap, double x, double y, double margin) {
@@ -1250,88 +1156,133 @@ bool inside_gap(const NameGap& gap, double x, double y, double margin) {
            std::abs(dy * gap.ux - dx * gap.uy) <= gap.halfHeight + margin;
 }
 
-// Split a polyline into the parts outside a name gap.
-std::vector<std::vector<Vector2D>> path_outside_gap(const std::vector<Vector2D>& path,
-                                                    const NameGap& gap) {
-    std::vector<std::vector<Vector2D>> pieces;
+LabelBox box_around(const NameGap& gap) {
+    const double x = gap.halfLength * std::abs(gap.ux) + gap.halfHeight * std::abs(gap.uy);
+    const double y = gap.halfLength * std::abs(gap.uy) + gap.halfHeight * std::abs(gap.ux);
+    return {gap.cx - x, gap.cy - y, gap.cx + x, gap.cy + y};
+}
+
+NameGaps name_gaps(std::vector<NameGap> parts) {
+    static std::uint64_t lastId = 0;
+    NameGaps gaps{std::move(parts), kNoBox, ++lastId};
+    for (const auto& part : gaps.parts) gaps.area = joined(gaps.area, box_around(part));
+    return gaps;
+}
+
+// Call visit(piece) with each part of a line outside the space for a name.
+template<class Visit>
+void visit_outside(PathView path, const NameGaps& gaps, const Visit& visit) {
+    struct Inside { double enter, leave; }; // a part of a segment inside a gap, from 0 to 1
+    std::vector<Inside> inside;
     std::vector<Vector2D> piece;
-    const auto flush = [&]() {
-        if (piece.size() >= 2) pieces.push_back(piece);
+    const auto end_piece = [&] {
+        if (piece.size() >= 2) visit(PathView(piece));
         piece.clear();
     };
     for (std::size_t i = 1; i < path.size(); ++i) {
         const Vector2D a = path[i - 1], b = path[i];
-        const double dx = a.x - gap.cx, dy = a.y - gap.cy;
-        const double start[2] = {dx * gap.ux + dy * gap.uy, dy * gap.ux - dx * gap.uy};
-        const double delta[2] = {(b.x - a.x) * gap.ux + (b.y - a.y) * gap.uy,
-                                 (b.y - a.y) * gap.ux - (b.x - a.x) * gap.uy};
-        const double half[2] = {gap.halfLength, gap.halfHeight};
-        double enter = 0.0, leave = 1.0; // part of this segment inside the gap
-        for (int axis = 0; axis < 2; ++axis) {
-            if (std::abs(delta[axis]) < 1e-9) {
-                if (std::abs(start[axis]) >= half[axis]) leave = -1.0;
-                continue;
+        inside.clear();
+        if (std::max(a.x, b.x) >= gaps.area.left && std::min(a.x, b.x) <= gaps.area.right &&
+            std::max(a.y, b.y) >= gaps.area.top && std::min(a.y, b.y) <= gaps.area.bottom) {
+            for (const auto& gap : gaps.parts) {
+                const double dx = a.x - gap.cx, dy = a.y - gap.cy;
+                const double start[2] = {dx * gap.ux + dy * gap.uy, dy * gap.ux - dx * gap.uy};
+                const double delta[2] = {(b.x - a.x) * gap.ux + (b.y - a.y) * gap.uy,
+                                         (b.y - a.y) * gap.ux - (b.x - a.x) * gap.uy};
+                const double half[2] = {gap.halfLength, gap.halfHeight};
+                double enter = 0.0, leave = 1.0;
+                for (int axis = 0; axis < 2; ++axis) {
+                    if (std::abs(delta[axis]) < 1e-9) {
+                        if (std::abs(start[axis]) >= half[axis]) leave = -1.0;
+                        continue;
+                    }
+                    double t0 = (-half[axis] - start[axis]) / delta[axis];
+                    double t1 = (half[axis] - start[axis]) / delta[axis];
+                    if (t0 > t1) std::swap(t0, t1);
+                    enter = std::max(enter, t0);
+                    leave = std::min(leave, t1);
+                }
+                if (enter < leave) inside.push_back({enter, leave});
             }
-            double t0 = (-half[axis] - start[axis]) / delta[axis];
-            double t1 = (half[axis] - start[axis]) / delta[axis];
-            if (t0 > t1) std::swap(t0, t1);
-            enter = std::max(enter, t0);
-            leave = std::min(leave, t1);
+            std::sort(inside.begin(), inside.end(),
+                      [](const Inside& x, const Inside& y) { return x.enter < y.enter; });
         }
         const auto at = [&](double t) -> Vector2D {
             return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t};
         };
-        const bool crosses = enter < leave;
-        if (piece.empty() && (!crosses || enter > 0.0)) piece.push_back(a);
-        if (!crosses) {
-            piece.push_back(b);
-            continue;
+        double from = 0.0; // the start of what is left of this segment
+        for (const auto& [enter, leave] : inside) {
+            if (enter > from) {
+                if (piece.empty()) piece.push_back(at(from));
+                piece.push_back(at(enter));
+            }
+            end_piece();
+            from = std::max(from, leave);
         }
-        if (enter > 0.0) piece.push_back(at(enter));
-        flush();
-        if (leave < 1.0) {
-            piece.push_back(at(leave));
+        if (from < 1.0) {
+            if (piece.empty()) piece.push_back(at(from));
             piece.push_back(b);
         }
     }
-    flush();
-    return pieces;
+    end_piece();
 }
 
-// Split a line into the configured dashes and draw each with `paint`. Points
-// are 2-D map-local coordinates after native projection, so dash/gap lengths
-// do not depend on the stored 3-D path or the camera direction.
-template<class Paint>
-int paint_dashes(const std::vector<Vector2D>& path, const Paint& paint) {
+// A line cut up for painting. Each part is a run of points and how to draw it.
+struct LineParts {
+    enum class Kind { Line, Glow, Dots, Arrow };
+    struct Part { Kind kind; std::size_t first, count; };
+    std::vector<Vector2D> points;
+    std::vector<Part> parts;
+
+    void clear() { points.clear(); parts.clear(); }
+    // Makes a part of all points from `first` on. One point alone is no line.
+    void end_part(Kind kind, std::size_t first) {
+        if (points.size() < first + (kind == Kind::Dots ? 1 : 2)) points.resize(first);
+        else parts.push_back({kind, first, points.size() - first});
+    }
+    PathView view(const Part& part) const { return PathView(points).subspan(part.first, part.count); }
+};
+
+double path_length(PathView path) {
     double length = 0.0;
     for (std::size_t i = 1; i < path.size(); ++i)
-        length += std::hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y);
-    if (!std::isfinite(length) || length < 1.0) {
-        paint(path);
-        return 1;
-    }
-    // Capture a consistent length pair for this paint call.
-    const double configuredDash = g_dashLength.load(std::memory_order_acquire);
-    const double configuredGap = g_gapLength.load(std::memory_order_acquire);
-    // Bound drawing cost when viewing a very large map at extreme zoom.
+        length += distance(path[i - 1], path[i]);
+    return length;
+}
+
+// How far along a path each of its points is.
+void distances_along(PathView path, std::vector<double>& result) {
+    result.assign(path.size(), 0.0);
+    for (std::size_t i = 1; i < path.size(); ++i)
+        result[i] = result[i - 1] + distance(path[i - 1], path[i]);
+}
+
+void add_line(PathView path, LineParts& result) {
+    const std::size_t first = result.points.size();
+    result.points.insert(result.points.end(), path.begin(), path.end());
+    result.end_part(LineParts::Kind::Line, first);
+}
+
+// Splits a line into dashes. Its points are places on the map as the camera sees it, so
+// dashes and gaps are equally long everywhere and from every side.
+void add_dashes(PathView path, double configuredDash, double configuredGap, LineParts& result) {
+    const double length = path_length(path);
+    if (!std::isfinite(length) || length < 1.0) return add_line(path, result);
+    // Longer ones on a line that would have too many, on a large map seen from close by.
     const double scale = std::max(1.0, length /
         (kMaximumDashesPerStroke * (configuredDash + configuredGap)));
     const double dash = configuredDash * scale;
     const double period = (configuredDash + configuredGap) * scale;
-    std::vector<Vector2D> segment;
-    segment.reserve(path.size() + 2);
-    int emitted = 0;
-    const auto flush = [&]() {
-        if (segment.size() >= 2) {
-            paint(segment);
-            ++emitted;
-        }
-        segment.clear();
+    const std::size_t before = result.parts.size();
+    std::size_t first = result.points.size(); // of the current dash
+    const auto end_dash = [&] {
+        result.end_part(LineParts::Kind::Line, first);
+        first = result.points.size();
     };
     double phase = 0.0;
     for (std::size_t i = 1; i < path.size(); ++i) {
         const Vector2D a = path[i - 1], b = path[i];
-        const double len = std::hypot(b.x - a.x, b.y - a.y);
+        const double len = distance(a, b);
         if (len < 1e-8) continue;
         double pos = 0.0;
         while (pos < len - 1e-8) {
@@ -1340,7 +1291,7 @@ int paint_dashes(const std::vector<Vector2D>& path, const Paint& paint) {
             const double step = std::min(len - pos, boundary - phase);
             if (step <= 1e-8) {
                 phase = ink ? dash : 0.0;
-                if (ink) flush();
+                if (ink) end_dash();
                 continue;
             }
             if (ink) {
@@ -1348,24 +1299,50 @@ int paint_dashes(const std::vector<Vector2D>& path, const Paint& paint) {
                     const double t = along / len;
                     return {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t};
                 };
-                if (segment.empty()) segment.push_back(lerp(pos));
-                segment.push_back(lerp(pos + step));
+                if (result.points.size() == first) result.points.push_back(lerp(pos));
+                result.points.push_back(lerp(pos + step));
             }
             pos += step;
             phase += step;
-            if (phase >= dash - 1e-8 && phase < period - 1e-8) {
-                if (ink) flush();
-            }
+            if (ink && phase >= dash - 1e-8 && phase < period - 1e-8) end_dash();
             if (phase >= period - 1e-8) phase = 0.0;
         }
     }
-    flush();
-    if (emitted == 0) paint(path);
-    return emitted;
+    end_dash();
+    if (result.parts.size() == before) add_line(path, result);
 }
 
-// What the piste-map options need to know about each source record. Rebuilt
-// with the map, and only used on the game thread.
+// A set of trails, by source-record index.
+struct TrailSet {
+    std::bitset<kMaxSourceRecords> bits;
+    void insert(std::int32_t index) {
+        if (index >= 0 && index < kMaxSourceRecords) bits.set(static_cast<std::size_t>(index));
+    }
+    bool contains(std::int32_t index) const {
+        return index >= 0 && index < kMaxSourceRecords && bits.test(static_cast<std::size_t>(index));
+    }
+    bool operator==(const TrailSet&) const = default;
+};
+
+// The trails the game highlights while the mouse is on a legend row or a name,
+// or nothing if all trails are shown normally.
+bool g_highlightReadable = false;
+std::optional<TrailSet> highlighted_trails(std::uintptr_t layer) {
+    struct Entry { std::int32_t index, rest[2]; }; // of the game's set
+    std::array<Entry, kMaxSourceRecords> list;
+    std::uint8_t active = 0;
+    ArrayHeader entries{};
+    if (!g_highlightReadable || !read_at(layer + 0x3A8, active) || active != 1 ||
+        !read_at(layer + 0x358, entries) || !entries.data || entries.num <= 0 ||
+        entries.num > kMaxSourceRecords ||
+        !safe_copy(list.data(), reinterpret_cast<const void*>(entries.data),
+                   static_cast<std::size_t>(entries.num) * sizeof(Entry))) return std::nullopt;
+    TrailSet trails;
+    for (std::int32_t i = 0; i < entries.num; ++i) trails.insert(list[static_cast<std::size_t>(i)].index);
+    return trails;
+}
+
+// What is known about each trail, bowl and lift; worked out when the map is built.
 struct TrailFacts {
     bool trail = false;     // a trail or bowl, not a lift
     bool uphill = false;    // the line is stored bottom to top
@@ -1388,22 +1365,14 @@ const TrailFacts* trail_facts(std::int32_t index) {
 using PaintSymbolFn = void(__fastcall*)(std::uintptr_t context, const Vector2D* position,
                                         float diameter, const float* color, std::int32_t layer);
 PaintSymbolFn g_originalPaintSymbol = nullptr;
-void* g_paintSymbolAddress = nullptr;
-
-double path_length(const std::vector<Vector2D>& path) {
-    double length = 0.0;
-    for (std::size_t i = 1; i < path.size(); ++i)
-        length += std::hypot(path[i].x - path[i - 1].x, path[i].y - path[i - 1].y);
-    return length;
-}
 
 // Call visit(point, unit direction) at `first` and then every `step` along a path.
 template<class Visit>
-void walk_path(const std::vector<Vector2D>& path, double first, double step, const Visit& visit) {
+void walk_path(PathView path, double first, double step, const Visit& visit) {
     double next = first, along = 0.0;
     for (std::size_t i = 1; i < path.size(); ++i) {
         const Vector2D a = path[i - 1], b = path[i];
-        const double length = std::hypot(b.x - a.x, b.y - a.y);
+        const double length = distance(a, b);
         if (length < 1e-8) continue;
         const Vector2D direction{(b.x - a.x) / length, (b.y - a.y) / length};
         for (; next <= along + length; next += step) {
@@ -1415,9 +1384,7 @@ void walk_path(const std::vector<Vector2D>& path, double first, double step, con
 }
 
 // Double chevrons pointing down the trail, as on printed piste maps.
-template<class Paint>
-void paint_arrows(const std::vector<Vector2D>& path, bool uphill, float thickness,
-                  const Paint& paint) {
+void add_arrows(PathView path, bool uphill, float thickness, LineParts& result) {
     constexpr double kSpacing = 170.0, kShortest = 70.0;
     const double length = path_length(path);
     if (!std::isfinite(length) || length < kShortest) return;
@@ -1429,44 +1396,121 @@ void paint_arrows(const std::vector<Vector2D>& path, bool uphill, float thicknes
         for (const double offset : {0.05 * size, 1.05 * size}) {
             const Vector2D tip{p.x + d.x * offset, p.y + d.y * offset};
             const Vector2D back{tip.x - d.x * size, tip.y - d.y * size};
-            paint(std::vector<Vector2D>{{back.x - d.y * size, back.y + d.x * size}, tip,
-                                        {back.x + d.y * size, back.y - d.x * size}});
+            const std::size_t first = result.points.size();
+            result.points.push_back({back.x - d.y * size, back.y + d.x * size});
+            result.points.push_back(tip);
+            result.points.push_back({back.x + d.y * size, back.y - d.x * size});
+            result.end_part(LineParts::Kind::Arrow, first);
         }
     });
 }
 
-// Round dots with a light rim, drawn with the game's own marker painter.
-void paint_dots(std::uintptr_t elementList, std::uintptr_t layerId, std::uintptr_t geometry,
-                const std::vector<Vector2D>& path, const float* color, float thickness,
-                float opacity) {
+float dot_diameter(float thickness) { return std::max(4.0f, thickness * 1.15f); }
+
+// The middles of round dots along a line.
+void add_dots(PathView path, float thickness, LineParts& result) {
     constexpr double kMaximumDots = 240.0;
     const double length = path_length(path);
     if (!std::isfinite(length) || length < 1.0) return;
-    const float diameter = std::max(4.0f, thickness * 1.15f);
-    const double step = std::max(diameter * 2.1, length / kMaximumDots);
+    const double step = std::max(dot_diameter(thickness) * 2.1, length / kMaximumDots);
+    const std::size_t first = result.points.size();
+    walk_path(path, step / 2, step,
+              [&](const Vector2D& p, const Vector2D&) { result.points.push_back(p); });
+    result.end_part(LineParts::Kind::Dots, first);
+}
+
+// Round dots with a light rim, drawn with the game's own marker painter.
+void paint_dots(std::uintptr_t elementList, std::uintptr_t layerId, std::uintptr_t geometry,
+                PathView middles, const float* color, float thickness, float opacity) {
+    const float diameter = dot_diameter(thickness);
     const std::uint8_t circle = 1; // circles do not use the brush
     const std::uintptr_t context[4] = {geometry, reinterpret_cast<std::uintptr_t>(&circle),
                                        elementList, 0};
+    const auto painter = reinterpret_cast<std::uintptr_t>(&context[0]);
     const float rim[4] = {g_lightColor[0], g_lightColor[1], g_lightColor[2], opacity * 0.8f};
     const float fill[4] = {color[0], color[1], color[2], color[3] * opacity};
     const auto layer = static_cast<std::int32_t>(layerId);
-    walk_path(path, step / 2, step, [&](const Vector2D& p, const Vector2D&) {
-        const auto paint = reinterpret_cast<std::uintptr_t>(&context[0]);
-        g_originalPaintSymbol(paint, &p, diameter + 3.0f, rim, layer);
-        g_originalPaintSymbol(paint, &p, diameter, fill, layer + 1);
-    });
+    for (const auto& p : middles) {
+        g_originalPaintSymbol(painter, &p, diameter + 3.0f, rim, layer);
+        g_originalPaintSymbol(painter, &p, diameter, fill, layer + 1);
+    }
 }
 
 constexpr float kLampColour[4] = {1.0f, 0.72f, 0.18f, 1.0f}; // night skiing glow
 
-// How to paint a part of a line that is partly behind terrain (see LinesInSight).
+// How to paint a part of a line that is partly behind terrain (see ShownLines).
 struct PartLook { float strength = 1.f; bool edge = false; };
-class LinesInSight;
-const LinesInSight* g_linesInSight = nullptr; // while a map layer is painted
+class ShownLines;
+const ShownLines* g_shownLines = nullptr; // while a map layer is painted
 PartLook part_look(std::uintptr_t colorPtr);
 
-// Every part of a line is drawn through the *original* game painter. Each
-// original call owns only its stack TArray view, as in the game's own code.
+// What this mod changes about a line of the map.
+struct LineLook {
+    bool dashed = false, dotted = false, glow = false;
+    bool arrows = false, uphill = false;
+    float thickness = 0.f;
+    double dash = 0.0, gap = 0.0;
+    bool operator==(const LineLook&) const = default;
+};
+
+// The lines of the map as they were last cut up, in the order in which the game paints
+// them. A line that is still the same is painted from here again.
+struct CutLine {
+    std::vector<Vector2D> path; // what it was cut from
+    LineLook look;
+    std::uint64_t gaps = 0;     // the space for its name; 0 without
+    LineParts parts;
+};
+std::vector<CutLine> g_cutLines;
+std::size_t g_nextCutLine = 0; // back at the start each time the map layer is painted
+
+// The next line, cut up as wanted. Null if the painter's points cannot be used.
+const LineParts* cut_next_line(std::uintptr_t pointArray, const LineLook& look, const NameGaps* gaps) {
+    constexpr std::size_t kMostLines = 4096;
+    ArrayHeader points{};
+    if (!read_at(pointArray, points) || points.num < 2 || points.num > 4096 ||
+        points.max < points.num || !points.data) return nullptr;
+    if (g_nextCutLine >= kMostLines) g_nextCutLine = 0;
+    if (g_nextCutLine == g_cutLines.size()) g_cutLines.emplace_back();
+    auto& line = g_cutLines[g_nextCutLine];
+    const auto count = static_cast<std::size_t>(points.num);
+    const std::size_t bytes = count * sizeof(Vector2D);
+    const std::uint64_t gapsId = gaps ? gaps->id : 0;
+    if (line.path.size() == count && line.look == look && line.gaps == gapsId &&
+        same_bytes(line.path.data(), points.data, bytes)) {
+        ++g_nextCutLine;
+        return &line.parts;
+    }
+    line.path.resize(count);
+    if (!safe_copy(line.path.data(), reinterpret_cast<const void*>(points.data), bytes) ||
+        !std::all_of(line.path.begin(), line.path.end(), [](const Vector2D& p) {
+            return std::isfinite(p.x) && std::isfinite(p.y) &&
+                   std::abs(p.x) <= 1e9 && std::abs(p.y) <= 1e9; })) {
+        line.path.clear();
+        return nullptr;
+    }
+    line.look = look;
+    line.gaps = gapsId;
+    line.parts.clear();
+    const auto add_piece = [&](PathView piece) {
+        auto& parts = line.parts;
+        if (look.glow) {
+            add_line(piece, parts);
+            parts.parts.back().kind = LineParts::Kind::Glow;
+        }
+        if (look.dotted) add_dots(piece, look.thickness, parts);
+        else if (look.dashed) add_dashes(piece, look.dash, look.gap, parts);
+        else add_line(piece, parts);
+        if (look.arrows) add_arrows(piece, look.uphill, look.thickness, parts);
+    };
+    if (gaps) visit_outside(line.path, *gaps, add_piece);
+    else add_piece(line.path);
+    ++g_nextCutLine;
+    return &line.parts;
+}
+
+// The game's painter of lines. A line of the map is cut up as the options want it, and that
+// painter then draws every part of it.
 void __fastcall hooked_paint_line(std::uintptr_t elementList,
                                   std::uintptr_t layerId,
                                   std::uintptr_t geometry,
@@ -1475,104 +1519,69 @@ void __fastcall hooked_paint_line(std::uintptr_t elementList,
                                   float thickness, float opacity,
                                   unsigned char highlight) {
     if (!g_originalPaintLine) return;
-    const PartLook look = part_look(colorPtr);
-    opacity *= look.strength;
+    const PartLook shown = part_look(colorPtr);
+    opacity *= shown.strength;
     const auto original = [&]() {
         g_originalPaintLine(elementList, layerId, geometry, pointArray,
                             colorPtr, thickness, opacity, highlight);
     };
     std::int32_t sourceIndex = -1;
-    if (!try_painted_map_record(colorPtr, sourceIndex)) {
-        original();
-        return;
-    }
+    if (!try_painted_map_record(colorPtr, sourceIndex)) return original();
     const StrokeStyle style = g_strokeStyle;
     const bool bowl = index_is_replaced_bowl(sourceIndex);
-    if (bowl && hides_bowl_lines(style)) {
-        // Secondary safety net; the generated bowl stroke point arrays are
-        // also blanked before they reach the map painter.
-        return;
-    }
-    const std::vector<NameGap>* gap = nullptr;
-    if (g_nameGapsShown) {
-        const auto found = g_nameGaps.find(sourceIndex);
-        if (found != g_nameGaps.end()) gap = &found->second;
-    }
-    // Closed trails already arrive as the game's own dashes; do not restyle
-    // them. Lines of 12 and over are lifts and the bars across line ends.
+    // The points of hidden bowl lines are blanked as well before they get here.
+    if (bowl && hides_bowl_lines(style)) return;
+    const NameGaps* gaps = nullptr;
+    if (g_nameGapsShown)
+        if (const auto found = g_nameGaps.find(sourceIndex); found != g_nameGaps.end())
+            gaps = &found->second;
+    // Closed trails come here as the game's own dashes, which stay as they are. Lines
+    // of 12 and over are lifts and the bars across line ends.
     const bool plain = !painted_record_is_closed(colorPtr) && thickness < 12.0f;
     const auto* facts = plain ? trail_facts(sourceIndex) : nullptr;
     if (facts && !facts->trail) facts = nullptr;
-    const bool dashed = plain && bowl && style == StrokeStyle::Dashed;
-    const bool dotted = facts && !bowl && facts->known && !facts->groomed &&
-                        g_ungroomedStyle == 1 && g_originalPaintSymbol;
-    const bool glow = facts && facts->night && g_nightStyle == 1;
-    const bool arrows = facts && !look.edge && g_trailMarkers == kMarkersArrows;
-    if (!gap && !dashed && !dotted && !glow && !arrows) {
-        original();
-        return;
-    }
-
-    ArrayHeader points{};
+    LineLook look;
+    look.dashed = plain && bowl && style == StrokeStyle::Dashed;
+    look.dotted = facts && !bowl && facts->known && !facts->groomed &&
+                  g_ungroomedStyle == 1 && g_originalPaintSymbol;
+    look.glow = facts && facts->night && g_nightStyle == 1;
+    look.arrows = facts && !shown.edge && g_trailMarkers == kMarkersArrows;
     std::array<float, 4> color{};
-    if (!read_at(pointArray, points) || points.num < 2 || points.num > 4096 ||
-        points.max < points.num || !points.data || !read_at(colorPtr, color)) {
-        original();
-        return;
+    if ((!gaps && !look.dashed && !look.dotted && !look.glow && !look.arrows) ||
+        !read_at(colorPtr, color)) return original();
+    look.uphill = look.arrows && facts->uphill;
+    look.thickness = thickness;
+    if (look.dashed) {
+        look.dash = g_dashLength;
+        look.gap = g_gapLength;
     }
-    std::vector<Vector2D> path(static_cast<std::size_t>(points.num));
-    if (!safe_copy(path.data(), reinterpret_cast<const void*>(points.data),
-                   path.size() * sizeof(Vector2D)) ||
-        !std::all_of(path.begin(), path.end(), [](const Vector2D& p) {
-            return std::isfinite(p.x) && std::isfinite(p.y) &&
-                   std::abs(p.x) <= 1e9 && std::abs(p.y) <= 1e9; })) {
-        original();
-        return;
-    }
-    const auto paint_as = [&](const std::vector<Vector2D>& part, std::uintptr_t layer,
-                              const float* lineColor, float width, float alpha) {
-        ArrayHeader view{reinterpret_cast<std::uintptr_t>(part.data()),
-                         static_cast<std::int32_t>(part.size()),
-                         static_cast<std::int32_t>(part.size())};
+    const auto* line = cut_next_line(pointArray, look, gaps);
+    if (!line) return original();
+    const auto paint = [&](PathView part, std::uintptr_t layer, const float* lineColor,
+                           float width, float alpha) {
+        const auto size = static_cast<std::int32_t>(part.size());
+        const ArrayHeader view{reinterpret_cast<std::uintptr_t>(part.data()), size, size};
         g_originalPaintLine(elementList, layer, geometry,
             reinterpret_cast<std::uintptr_t>(&view),
             reinterpret_cast<std::uintptr_t>(lineColor), width, alpha, highlight);
     };
-    const auto paint = [&](const std::vector<Vector2D>& part) {
-        paint_as(part, layerId, color.data(), thickness, opacity);
-    };
-    std::vector<std::vector<Vector2D>> pieces;
-    pieces.push_back(std::move(path));
-    if (gap) {
-        for (const auto& part : *gap) {
-            std::vector<std::vector<Vector2D>> outside;
-            for (const auto& piece : pieces)
-                for (auto& rest : path_outside_gap(piece, part)) outside.push_back(std::move(rest));
-            pieces = std::move(outside);
+    for (const auto& part : line->parts) {
+        const PathView points = line->view(part);
+        switch (part.kind) {
+        case LineParts::Kind::Line:
+            paint(points, layerId, color.data(), thickness, opacity);
+            break;
+        case LineParts::Kind::Glow: // two soft bands under the line, like lamplight on the snow
+            paint(points, layerId - 1, kLampColour, thickness + 14.0f, opacity * 0.25f);
+            paint(points, layerId - 1, kLampColour, thickness + 8.0f, opacity * 0.45f);
+            break;
+        case LineParts::Kind::Dots:
+            paint_dots(elementList, layerId, geometry, points, color.data(), thickness, opacity);
+            break;
+        case LineParts::Kind::Arrow:
+            paint(points, layerId + 2, color.data(), std::max(2.0f, thickness * 0.5f), opacity);
+            break;
         }
-    }
-    int emitted = 0;
-    for (const auto& piece : pieces) {
-        if (glow) {
-            // Two soft bands under the line, like lamplight on the snow.
-            paint_as(piece, layerId - 1, kLampColour, thickness + 14.0f, opacity * 0.25f);
-            paint_as(piece, layerId - 1, kLampColour, thickness + 8.0f, opacity * 0.45f);
-        }
-        if (dotted) paint_dots(elementList, layerId, geometry, piece, color.data(), thickness, opacity);
-        else if (dashed) emitted += paint_dashes(piece, paint);
-        else paint(piece);
-        if (arrows)
-            paint_arrows(piece, facts->uphill, thickness, [&](const std::vector<Vector2D>& chevron) {
-                paint_as(chevron, layerId + 2, color.data(), std::max(2.0f, thickness * 0.5f), opacity);
-            });
-    }
-    if (!dashed) return;
-    const auto count = g_dashedStrokes.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (count <= 8) {
-        write_status("Dashed map stroke " + std::to_string(count) +
-                     ": source_index=" + std::to_string(sourceIndex) +
-                     ", dash_elements=" + std::to_string(emitted) +
-                     ", path_points=" + std::to_string(points.num));
     }
 }
 
@@ -1583,146 +1592,27 @@ void __fastcall hooked_paint_symbol(std::uintptr_t context, const Vector2D* posi
                                     float diameter, const float* color, std::int32_t layer) {
     if (g_trailMarkers != kMarkersDefault) return;
     if (g_nameGapsShown && position) {
-        // A fixed margin, so a symbol's outer and inner discs go together.
-        constexpr double kSymbolMargin = 6.0;
-        for (const auto& [index, gap] : g_nameGaps)
-            for (const auto& part : gap)
-                if (inside_gap(part, position->x, position->y, kSymbolMargin)) return;
+        // A fixed margin, so a symbol's outer and inner discs go together. The
+        // corners of a turned rectangle with a margin reach a little further.
+        constexpr double kMargin = 6.0, kReach = kMargin * 1.5;
+        const Vector2D p = *position;
+        for (const auto& [index, gaps] : g_nameGaps) {
+            if (p.x < gaps.area.left - kReach || p.x > gaps.area.right + kReach ||
+                p.y < gaps.area.top - kReach || p.y > gaps.area.bottom + kReach) continue;
+            for (const auto& part : gaps.parts)
+                if (inside_gap(part, p.x, p.y, kMargin)) return;
+        }
     }
     g_originalPaintSymbol(context, position, diameter, color, layer);
 }
 
-// Expected UTextBlock and FSlateFontInfo layout for the supported build:
-// TextBlock.Font = +0x1E8; Font.OutlineSettings = +0x10;
-// OutlineSettings.OutlineColor = +0x10; OutlineSize = +0x00.
-// Prefer invoking reflected UMG setters over modifying the live widget.
-struct SlateColorParam {
+// --- Texts and panels ----------------------------------------------------------------
+struct SlateColorParam { // FSlateColor
     float r, g, b, a;
-    std::uint8_t colorUseRule = 0; // UseColor_Specified
+    std::uint8_t colorUseRule = 0; // 0 = this colour, not one that the widget inherits
     std::uint8_t pad[3]{};
 };
 static_assert(sizeof(SlateColorParam) == 20);
-
-// Get the displayed string, without copying FText's opaque engine-owned
-// reference-counted representation. FText::ToFString is supplied by UE4SS.
-// A bounded copy protects against unexpectedly long/malformed name fields.
-std::wstring ftext_to_string(const RC::Unreal::FText* text) {
-    if (!text) return {};
-    const auto& value = text->ToFString();
-    const auto* chars = *value;
-    if (!chars) return {};
-    std::size_t len = 0;
-    while (len < 256 && chars[len] != L'\0') ++len;
-    if (len == 0 || len == 256) return {};
-    return std::wstring(chars, len);
-}
-
-std::wstring ftext_to_label_name(const RC::Unreal::FText* text) {
-    std::wstring name = ftext_to_string(text);
-    // Normalize case and surrounding whitespace, not punctuation: avoid
-    // accidentally matching two different trail names.
-    const auto ws = [](wchar_t c) { return std::iswspace(static_cast<wint_t>(c)) != 0; };
-    while (!name.empty() && ws(name.front())) name.erase(name.begin());
-    while (!name.empty() && ws(name.back())) name.pop_back();
-    for (auto& c : name) c = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(c)));
-    return name;
-}
-
-// The supported geometry record stores its name FText at kSourceRecordNameOffset.
-// Collect ALL bowls, independently of the line-visibility configuration.
-// We only attempt FText conversion after verifying shape, closed flag, and
-// a sane polygon point count. If no names can be read, custom styling is skipped.
-void refresh_bowl_names(std::uintptr_t sourceContext) {
-    if (!sourceContext) return;
-    ArrayHeader source{};
-    if (!read_at(sourceContext + 112, source) || !source.data ||
-        source.num <= 0 || source.num > kMaxSourceRecords || source.max < source.num)
-        return;
-    std::unordered_set<std::wstring> collected;
-    int bowlCount = 0, unreadable = 0;
-    for (int i = 0; i < source.num; ++i) {
-        const auto record = source.data + static_cast<std::size_t>(i) * kSourceRecordBytes;
-        std::uint8_t shape = 0, closed = 0;
-        ArrayHeader points{};
-        if (!read_at(record, shape) || !read_at(record + 40, closed) ||
-            !read_at(record + 24, points)) continue;
-        if (shape != 0 || closed != 1 || points.num < 8 ||
-            points.num > kMaxCenterlineBowlPoints || points.max < points.num || !points.data)
-            continue;
-        ++bowlCount;
-        // The game owns this FText for the duration of the synchronous call.
-        const auto* nameText = reinterpret_cast<const RC::Unreal::FText*>(record + kSourceRecordNameOffset);
-        const auto name = ftext_to_label_name(nameText);
-        if (name.empty()) ++unreadable;
-        else collected.emplace(name);
-    }
-    const auto uniqueNameCount = collected.size();
-    {
-        std::lock_guard<std::mutex> lock(g_bowlNamesMutex);
-        g_bowlNames.swap(collected);
-    }
-    const auto update = g_bowlNamesUpdates.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (update <= 4) {
-        write_status("Bowl name scan " + std::to_string(update) +
-                     ": closed_bowls=" + std::to_string(bowlCount) +
-                     ", unique_names=" + std::to_string(uniqueNameCount) +
-                     ", unreadable=" + std::to_string(unreadable));
-    }
-}
-
-// 'default' uses dark text with a light outline; 'inverted' uses light
-// text with a dark outline. Only identified bowl TextBlocks are modified.
-// Copy a TextBlock's current Font (FSlateFontInfo) into a parameter buffer.
-// The buffer is only passed to the reflected SetFont, which copies it properly.
-bool copy_text_font(RC::Unreal::UObject* widget, std::vector<std::byte>& font) {
-    if (!widget || !g_layout.ready) return false;
-    const auto* original = widget->GetValuePtrByPropertyNameInChain<void>(STR("Font"));
-    if (!original) return false;
-    font.assign(g_layout.fontSize, std::byte{0});
-    return safe_copy(font.data(), original, font.size());
-}
-
-void set_text_style(RC::Unreal::UObject* widget, std::vector<std::byte>& font,
-                    const std::array<float, 4>& fill) {
-    SlateColorParam colour{fill[0], fill[1], fill[2], fill[3], 0, {0,0,0}};
-    widget->ProcessEvent(g_setFontFn, font.data());
-    widget->ProcessEvent(g_setColorFn, &colour);
-}
-
-// Dark glyphs with no outline, used inside box plates.
-bool apply_plain_dark_text(RC::Unreal::UObject* widget) {
-    if (!g_setFontFn || !g_setColorFn) return false;
-    std::vector<std::byte> font;
-    if (!copy_text_font(widget, font)) return false;
-    const std::int32_t noOutline = 0;
-    std::memcpy(font.data() + g_layout.fontOutlineSize, &noOutline, sizeof(noOutline));
-    set_text_style(widget, font, g_darkColor);
-    return true;
-}
-
-bool apply_outlined_map_text(std::uintptr_t ptr, bool inverted, std::int32_t leastOutline = 2) {
-    if (!ptr || !g_textBlockClass || !g_setFontFn || !g_setColorFn) return false;
-    auto* widget = reinterpret_cast<RC::Unreal::UObject*>(ptr);
-    if (!widget->IsA(g_textBlockClass)) return false;
-
-    std::vector<std::byte> font;
-    if (!copy_text_font(widget, font)) return false;
-    std::int32_t outlineSize = 0;
-    std::memcpy(&outlineSize, font.data() + g_layout.fontOutlineSize, sizeof(outlineSize));
-    if (outlineSize < 0 || outlineSize > 16) return false;
-    outlineSize = std::max(outlineSize, leastOutline);
-    std::memcpy(font.data() + g_layout.fontOutlineSize, &outlineSize, sizeof(outlineSize));
-    const auto& outline = inverted ? g_darkColor : g_lightColor;
-    std::memcpy(font.data() + g_layout.fontOutlineColor, outline.data(), sizeof(float) * 4);
-    set_text_style(widget, font, inverted ? g_lightColor : g_darkColor);
-    return true;
-}
-
-// Use the game's own UMG Border layout primitive, as with the resort's
-// rectangular location-name plates. The bowl TextBlock becomes a descendant
-// of the plate, not a detached sibling. The external CanvasPanelSlot remains
-// associated with the whole plate, so map transforms affect them together.
-// Dark outer border (1px), light inner plate and dark glyphs.
 struct LinearColorParam { float r, g, b, a; };
 struct MarginParam { float left, top, right, bottom; };
 static_assert(sizeof(MarginParam) == 16);
@@ -1737,230 +1627,6 @@ struct RemoveChildParams {
     std::uint8_t padding[7]{};
 };
 static_assert(sizeof(RemoveChildParams) == 16);
-
-RC::Unreal::UObject* create_plate_widget(RC::Unreal::UClass* klass,
-                                          RC::Unreal::UObject* outer) {
-    if (!klass || !outer) return nullptr;
-    RC::Unreal::FStaticConstructObjectParameters params{klass, outer};
-    return RC::Unreal::UObjectGlobals::StaticConstructObject(params);
-}
-
-// FSlateBrush offsets confirmed by the game object's reflected layout.
-// RoundedBox with zero corner radii renders a filled square rectangle;
-// two concentric borders implement a thin dark edge without relying on
-// potentially platform-specific SlateBrushOutlineSettings behaviour.
-bool set_plate_brush(RC::Unreal::UObject* border, bool black) {
-    if (!border || !g_borderSetBrushFn || !g_layout.ready) return false;
-    const auto* original = border->GetValuePtrByPropertyNameInChain<void>(STR("Background"));
-    if (!original) return false;
-    std::vector<std::byte> brush(g_layout.brushSize);
-    if (!safe_copy(brush.data(), original, brush.size())) return false;
-    brush[g_layout.brushDrawAs] = std::byte{4}; // ESlateBrushDrawType::RoundedBox
-    const auto& rgb = black ? g_darkColor : g_lightColor;
-    const LinearColorParam tint{rgb[0], rgb[1], rgb[2], rgb[3]};
-    std::memcpy(brush.data() + g_layout.brushTintColor, &tint, sizeof(tint));
-    brush[g_layout.brushTintRule] = std::byte{0}; // ESlateColorStylingMode::UseColor_Specified
-    std::memset(brush.data() + g_layout.brushCornerRadii, 0, g_layout.brushCornerRadiiSize); // square corners
-    const float noExtraOutline = 0.f;
-    std::memcpy(brush.data() + g_layout.brushOutlineWidth, &noExtraOutline, sizeof(noExtraOutline));
-    border->ProcessEvent(g_borderSetBrushFn, brush.data());
-    return true;
-}
-
-struct BoxResult {
-    bool success = false;
-    std::string method;
-    std::string failure;
-};
-
-// Used for both UBorder::SetContent and UContentWidget::SetContent.
-bool set_content_checked(RC::Unreal::UObject* host, RC::Unreal::UFunction* fn,
-                         RC::Unreal::UObject* content) {
-    if (!host || !fn) return false;
-    CanvasAddChildParams args{content, nullptr};
-    host->ProcessEvent(fn, &args);
-    return args.result != nullptr;
-}
-
-BoxResult apply_boxed_map_text(RC::Unreal::UObject* textWidget) {
-    BoxResult result{};
-    if (!textWidget || !g_layout.ready || !g_borderClass || !g_getParentFn ||
-        !g_borderSetContentFn || !g_borderSetBrushFn ||
-        !g_borderSetPaddingFn || !g_setFontFn || !g_setColorFn ||
-        !g_contentWidgetClass || !g_contentSetContentFn) {
-        result.failure = "reflection_missing";
-        return result;
-    }
-    const auto labelAddress = reinterpret_cast<std::uintptr_t>(textWidget);
-    std::uintptr_t cachedInnerBorder = 0;
-    {
-        std::lock_guard<std::mutex> lock(g_plateMutex);
-        const auto found = g_platedTextBlocks.find(labelAddress);
-        if (found != g_platedTextBlocks.end()) cachedInnerBorder = found->second;
-    }
-    // An existing bowl widget can have its font reset when the map refreshes.
-    // Only trust a cached box if its actual parent still matches the exact
-    // UBorder we created. This also guards against recycled UObject addresses.
-    if (cachedInnerBorder) {
-        RC::Unreal::UObject* currentParent = nullptr;
-        textWidget->ProcessEvent(g_getParentFn, &currentParent);
-        if (reinterpret_cast<std::uintptr_t>(currentParent) == cachedInnerBorder &&
-            currentParent->IsA(g_borderClass)) {
-            if (!apply_plain_dark_text(textWidget)) {
-                result.failure = "cached_font_unavailable";
-                return result;
-            }
-            result.success = true;
-            result.method = "already_wrapped";
-            return result;
-        }
-        std::lock_guard<std::mutex> lock(g_plateMutex);
-        g_platedTextBlocks.erase(labelAddress);
-    }
-
-    std::vector<std::byte> fontCheck;
-    if (!copy_text_font(textWidget, fontCheck)) {
-        result.failure = "text_font_unavailable";
-        return result;
-    }
-
-    RC::Unreal::UObject* parent = nullptr;
-    textWidget->ProcessEvent(g_getParentFn, &parent);
-    if (!parent || parent == textWidget) {
-        result.failure = "no_parent";
-        return result;
-    }
-
-    // Make the inner light-coloured plate first. The
-    // label itself will be inserted INSIDE this container.
-    auto* inner = create_plate_widget(g_borderClass, parent);
-    if (!inner || !set_plate_brush(inner, false)) {
-        result.failure = "inner_creation_failed";
-        return result;
-    }
-    MarginParam platePadding{3.f, 1.5f, 3.f, 1.5f};
-    inner->ProcessEvent(g_borderSetPaddingFn, &platePadding);
-
-    const bool existingOuter = parent->IsA(g_borderClass);
-    RC::Unreal::UObject* outer = existingOuter ? parent :
-        create_plate_widget(g_borderClass, parent);
-    if (!outer || !set_plate_brush(outer, true)) {
-        result.failure = "outer_creation_failed";
-        return result;
-    }
-    MarginParam darkEdge{1.f, 1.f, 1.f, 1.f};
-    outer->ProcessEvent(g_borderSetPaddingFn, &darkEdge);
-
-    // The original widget is still parented. Do not reparent it until the
-    // new outer border has been placed in its former parent slot.
-    if (existingOuter) {
-        if (!set_content_checked(outer, g_borderSetContentFn, inner)) {
-            result.failure = "existing_border_replace_failed";
-            return result;
-        }
-        if (!set_content_checked(inner, g_borderSetContentFn, textWidget)) {
-            set_content_checked(outer, g_borderSetContentFn, textWidget);
-            result.failure = "existing_border_text_attach_failed";
-            return result;
-        }
-        result.method = "existing_border";
-    } else if (g_canvasPanelClass && parent->IsA(g_canvasPanelClass)) {
-        if (!g_canvasSlotClass || !g_canvasAddChildFn || !g_panelRemoveChildFn ||
-            !g_canvasSlotSetLayoutFn || !g_canvasSlotSetAutoSizeFn ||
-            !g_canvasSlotSetZOrderFn) {
-            result.failure = "canvas_api_missing";
-            return result;
-        }
-        std::uintptr_t oldSlot = 0;
-        if (!read_at(labelAddress + g_layout.widgetSlot, oldSlot) || !oldSlot ||
-            !reinterpret_cast<RC::Unreal::UObject*>(oldSlot)->IsA(g_canvasSlotClass)) {
-            result.failure = "label_canvas_slot_missing";
-            return result;
-        }
-        std::vector<std::byte> layout(g_layout.slotLayoutSize);
-        std::uint8_t autoSize = 0;
-        std::int32_t zOrder = 0;
-        if (!safe_copy(layout.data(), reinterpret_cast<void*>(oldSlot + g_layout.slotLayout), layout.size()) ||
-            !read_at(oldSlot + g_layout.slotAutoSize, autoSize) ||
-            !read_at(oldSlot + g_layout.slotZOrder, zOrder)) {
-            result.failure = "canvas_slot_read_failed";
-            return result;
-        }
-
-        RemoveChildParams remove{textWidget, 0, {}};
-        parent->ProcessEvent(g_panelRemoveChildFn, &remove);
-        if (!remove.result) {
-            result.failure = "canvas_remove_failed";
-            return result;
-        }
-        CanvasAddChildParams add{outer, nullptr};
-        parent->ProcessEvent(g_canvasAddChildFn, &add);
-        if (!add.result) {
-            // Restore the game's original label rather than leave it missing.
-            CanvasAddChildParams restore{textWidget, nullptr};
-            parent->ProcessEvent(g_canvasAddChildFn, &restore);
-            if (restore.result) {
-                restore.result->ProcessEvent(g_canvasSlotSetLayoutFn, layout.data());
-                restore.result->ProcessEvent(g_canvasSlotSetAutoSizeFn, &autoSize);
-                restore.result->ProcessEvent(g_canvasSlotSetZOrderFn, &zOrder);
-            }
-            result.failure = "canvas_outer_attach_failed";
-            return result;
-        }
-        add.result->ProcessEvent(g_canvasSlotSetLayoutFn, layout.data());
-        add.result->ProcessEvent(g_canvasSlotSetAutoSizeFn, &autoSize);
-        add.result->ProcessEvent(g_canvasSlotSetZOrderFn, &zOrder);
-        if (!set_content_checked(outer, g_borderSetContentFn, inner) ||
-            !set_content_checked(inner, g_borderSetContentFn, textWidget)) {
-            RemoveChildParams removeOuter{outer, 0, {}};
-            parent->ProcessEvent(g_panelRemoveChildFn, &removeOuter);
-            CanvasAddChildParams restore{textWidget, nullptr};
-            parent->ProcessEvent(g_canvasAddChildFn, &restore);
-            if (restore.result) {
-                restore.result->ProcessEvent(g_canvasSlotSetLayoutFn, layout.data());
-                restore.result->ProcessEvent(g_canvasSlotSetAutoSizeFn, &autoSize);
-                restore.result->ProcessEvent(g_canvasSlotSetZOrderFn, &zOrder);
-            }
-            result.failure = "canvas_contents_attach_failed";
-            return result;
-        }
-        result.method = "canvas_wrapped";
-    } else if (parent->IsA(g_contentWidgetClass)) {
-        // Most nested labels are inside a SizeBox/Border-like single-child
-        // container. Replacing its content preserves that parent's map slot.
-        if (!set_content_checked(parent, g_contentSetContentFn, outer)) {
-            result.failure = "content_outer_attach_failed";
-            return result;
-        }
-        if (!set_content_checked(outer, g_borderSetContentFn, inner) ||
-            !set_content_checked(inner, g_borderSetContentFn, textWidget)) {
-            set_content_checked(parent, g_contentSetContentFn, textWidget);
-            result.failure = "content_contents_attach_failed";
-            return result;
-        }
-        result.method = "content_wrapped";
-    } else {
-        // Never wrap a generic multi-child panel (horizontal box, overlay,
-        // etc.) unless its slot positioning can be preserved explicitly.
-        // Failing closed keeps the original map labels readable.
-        result.failure = "parent_not_safe_to_wrap";
-        return result;
-    }
-
-    // Update the ORIGINAL UTextBlock. The game keeps its UObject pointer,
-    // name, font metrics and text properties; only the parent is a UBorder.
-    apply_plain_dark_text(textWidget);
-    {
-        std::lock_guard<std::mutex> lock(g_plateMutex);
-        g_platedTextBlocks[labelAddress] = reinterpret_cast<std::uintptr_t>(inner);
-    }
-    result.success = true;
-    return result;
-}
-
-// GetChildrenCount and GetChildAt are reflected UPanelWidget methods.
-// Traverse ONLY children of the Resort Map's LabelCanvas. A label might be
-// nested in a SizeBox/Overlay rather than itself being a UTextBlock.
 struct GetPanelChildParams {
     std::int32_t index;
     std::int32_t pad;
@@ -1968,202 +1634,447 @@ struct GetPanelChildParams {
 };
 static_assert(sizeof(GetPanelChildParams) == 16);
 
-struct LabelPassStats {
-    int visited = 0;
-    int textBlocks = 0;
-    int styled = 0;
-    int bowlMatches = 0;
-    int noName = 0;
-    int panelWidgets = 0;
-    int userWidgets = 0;
-    int richTextBlocks = 0;
-    int boxFailures = 0;
-    int boxesNested = 0;
-    int boxesDirect = 0;
-    int boxesExisting = 0;
-    std::vector<RC::Unreal::UObject*> pendingBoxLabels;
+// The text in the game's text object at `address`; empty if it is longer than any name.
+std::wstring text_at(std::uintptr_t address) {
+    if (!address) return {};
+    const auto& value = reinterpret_cast<const RC::Unreal::FText*>(address)->ToFString();
+    const auto* chars = *value;
+    if (!chars) return {};
+    std::size_t length = 0;
+    while (length < 256 && chars[length] != L'\0') ++length;
+    return length < 256 ? std::wstring(chars, length) : std::wstring{};
+}
+
+std::wstring shown_text(RC::Unreal::UObject* text) {
+    return text ? text_at(reinterpret_cast<std::uintptr_t>(
+                      text->GetValuePtrByPropertyNameInChain<void>(STR("Text")))) : std::wstring{};
+}
+
+// A name in lower case and without space around it, to compare it with others.
+std::wstring plain_name(std::wstring name) {
+    const auto space = [](wchar_t c) { return std::iswspace(static_cast<wint_t>(c)) != 0; };
+    while (!name.empty() && space(name.back())) name.pop_back();
+    name.erase(name.begin(), std::find_if_not(name.begin(), name.end(), space));
+    for (auto& c : name) c = static_cast<wchar_t>(std::towlower(static_cast<wint_t>(c)));
+    return name;
+}
+
+RC::Unreal::UObject* create_widget(RC::Unreal::UClass* type, RC::Unreal::UObject* outer) {
+    if (!type || !outer) return nullptr;
+    RC::Unreal::FStaticConstructObjectParameters params{type, outer};
+    return RC::Unreal::UObjectGlobals::StaticConstructObject(params);
+}
+
+std::int32_t child_count(RC::Unreal::UObject* panel) {
+    std::int32_t count = 0;
+    if (panel && panel->IsA(g_panelWidgetClass)) panel->ProcessEvent(g_getChildrenCountFn, &count);
+    return count;
+}
+
+RC::Unreal::UObject* child_at(RC::Unreal::UObject* panel, std::int32_t index) {
+    if (index < 0 || index >= child_count(panel)) return nullptr;
+    GetPanelChildParams child{index, 0, nullptr};
+    panel->ProcessEvent(g_getChildAtFn, &child);
+    return child.result;
+}
+
+// The first widgets in a panel; none if it is not a panel.
+std::vector<RC::Unreal::UObject*> children_of(RC::Unreal::UObject* panel, std::int32_t most = 16) {
+    std::vector<RC::Unreal::UObject*> children;
+    const auto count = std::min(child_count(panel), most);
+    for (std::int32_t i = 0; i < count; ++i) {
+        GetPanelChildParams child{i, 0, nullptr};
+        panel->ProcessEvent(g_getChildAtFn, &child);
+        if (child.result) children.push_back(child.result);
+    }
+    return children;
+}
+
+// What a widget's place in the panel around it depends on; null if it is in none.
+RC::Unreal::UObject* slot_of(RC::Unreal::UObject* widget) {
+    RC::Unreal::UObject* slot = nullptr;
+    return widget && read_at(reinterpret_cast<std::uintptr_t>(widget) + g_layout.widgetSlot, slot) ? slot : nullptr;
+}
+RC::Unreal::UObject* canvas_slot_of(RC::Unreal::UObject* widget) {
+    auto* slot = slot_of(widget);
+    return slot && slot->IsA(g_canvasSlotClass) ? slot : nullptr;
+}
+
+// Calls `visit` with every text in a widget.
+template <typename Visit>
+void for_each_text(RC::Unreal::UObject* widget, const Visit& visit, int depth = 0) {
+    if (!widget || depth > 6) return;
+    if (widget->IsA(g_textBlockClass)) visit(widget);
+    else for (auto* child : children_of(widget)) for_each_text(child, visit, depth + 1);
+}
+
+bool contains_text(RC::Unreal::UObject* widget) {
+    bool found = false;
+    for_each_text(widget, [&](RC::Unreal::UObject*) { found = true; });
+    return found;
+}
+
+// Copies the font of a text, with its size and outline, to give it back with changes.
+bool copy_text_font(RC::Unreal::UObject* text, std::vector<std::byte>& font) {
+    if (!text || !g_layout.ready) return false;
+    font.assign(g_layout.fontSize, std::byte{0});
+    return safe_copy(font.data(), text->GetValuePtrByPropertyNameInChain<void>(STR("Font")), font.size());
+}
+
+void set_text_style(RC::Unreal::UObject* text, std::vector<std::byte>& font, const std::array<float, 4>& fill) {
+    SlateColorParam colour{fill[0], fill[1], fill[2], fill[3], 0, {}};
+    text->ProcessEvent(g_setFontFn, font.data());
+    text->ProcessEvent(g_setColorFn, &colour);
+}
+
+// Dark letters without an outline, for a plate.
+bool apply_plain_dark_text(RC::Unreal::UObject* text) {
+    std::vector<std::byte> font;
+    if (!copy_text_font(text, font)) return false;
+    constexpr std::int32_t none = 0;
+    std::memcpy(font.data() + g_layout.fontOutlineSize, &none, sizeof(none));
+    set_text_style(text, font, g_darkColor);
+    return true;
+}
+
+// Dark letters with a light outline, or `inverted`.
+bool apply_outlined_map_text(RC::Unreal::UObject* text, bool inverted, std::int32_t leastOutline = 2) {
+    std::vector<std::byte> font;
+    if (!copy_text_font(text, font)) return false;
+    std::int32_t outline = 0;
+    std::memcpy(&outline, font.data() + g_layout.fontOutlineSize, sizeof(outline));
+    if (outline < 0 || outline > 16) return false;
+    outline = std::max(outline, leastOutline);
+    std::memcpy(font.data() + g_layout.fontOutlineSize, &outline, sizeof(outline));
+    const auto& edge = inverted ? g_darkColor : g_lightColor;
+    std::memcpy(font.data() + g_layout.fontOutlineColor, edge.data(), sizeof(edge));
+    set_text_style(text, font, inverted ? g_lightColor : g_darkColor);
+    return true;
+}
+
+// Copies what a border is filled with, to give it back with changes.
+bool copy_background(RC::Unreal::UObject* border, std::vector<std::byte>& brush) {
+    if (!border || !g_layout.ready) return false;
+    brush.resize(g_layout.brushSize);
+    return safe_copy(brush.data(), border->GetValuePtrByPropertyNameInChain<void>(STR("Background")), brush.size());
+}
+
+// Fills a border evenly, with square corners.
+bool set_plate_brush(RC::Unreal::UObject* border, const std::array<float, 4>& colour) {
+    std::vector<std::byte> brush;
+    if (!copy_background(border, brush)) return false;
+    brush[g_layout.brushDrawAs] = std::byte{4};   // a rounded box, which needs no picture
+    brush[g_layout.brushTintRule] = std::byte{0}; // this colour, not an inherited one
+    std::memcpy(brush.data() + g_layout.brushTintColor, colour.data(), sizeof(colour));
+    std::memset(brush.data() + g_layout.brushCornerRadii, 0, g_layout.brushCornerRadiiSize);
+    std::memset(brush.data() + g_layout.brushOutlineWidth, 0, sizeof(float));
+    border->ProcessEvent(g_borderSetBrushFn, brush.data());
+    return true;
+}
+
+// Puts a widget into one that holds a single one, such as a border.
+bool set_content(RC::Unreal::UObject* holder, RC::Unreal::UObject* content) {
+    CanvasAddChildParams args{content, nullptr};
+    holder->ProcessEvent(g_setContentFn, &args);
+    return args.result != nullptr;
+}
+
+// A widget's place in a canvas panel: position, size and anchors, and its layer.
+struct CanvasPlace {
+    std::vector<std::byte> layout;
+    std::uint8_t fitsContent = 0;
+    std::int32_t layer = 0;
 };
 
-void restyle_label_widget(RC::Unreal::UObject* widget, int depth,
-                          LabelPassStats& stats,
-                          const std::unordered_set<std::wstring>& bowlNames,
-                          bool nativeIdProven = false) {
-    if (!widget || depth > 7 || stats.visited >= 700) return;
-    ++stats.visited;
-    if (widget->IsA(g_textBlockClass)) {
-        ++stats.textBlocks;
-        // Name-based mode only: match the displayed text against known bowls.
-        // Unrelated label widgets must retain their native appearance.
-        auto* text = widget->GetValuePtrByPropertyNameInChain<RC::Unreal::FText>(STR("Text"));
-        const auto name = ftext_to_label_name(text);
-        if (name.empty()) {
-            ++stats.noName;
-        } else if (nativeIdProven || bowlNames.find(name) != bowlNames.end()) {
-            // nativeIdProven applies only to subtrees rooted at independently
-            // verified game-created label widgets, never a whole map canvas.
-            ++stats.bowlMatches;
-            if (g_textStyle == TextStyle::Default ||
-                g_textStyle == TextStyle::Inverted) {
-                if (apply_outlined_map_text(reinterpret_cast<std::uintptr_t>(widget),
-                                            g_textStyle == TextStyle::Inverted))
-                    ++stats.styled;
-            } else if (g_textStyle == TextStyle::WhitePlate) {
-                // Defer canvas mutations until AFTER child enumeration.
-                stats.pendingBoxLabels.push_back(widget);
-            }
-        }
-        return;
-    }
-    if (g_richTextBlockClass && widget->IsA(g_richTextBlockClass))
-        ++stats.richTextBlocks; // RichTextBlock widgets are not handled by TextBlock styling.
-
-    if (g_panelWidgetClass && g_getChildrenCountFn && g_getChildAtFn &&
-        widget->IsA(g_panelWidgetClass)) {
-        ++stats.panelWidgets;
-        std::int32_t numChildren = 0;
-        widget->ProcessEvent(g_getChildrenCountFn, &numChildren);
-        if (numChildren >= 0 && numChildren <= 600) {
-            for (int i = 0; i < numChildren && stats.visited < 700; ++i) {
-                GetPanelChildParams child{i, 0, nullptr};
-                widget->ProcessEvent(g_getChildAtFn, &child);
-                if (child.result && child.result != widget)
-                    restyle_label_widget(child.result, depth + 1, stats, bowlNames,
-                                         nativeIdProven);
-            }
-        }
-    } else if (g_userWidgetClass && widget->IsA(g_userWidgetClass)) {
-        ++stats.userWidgets;
-        std::uintptr_t tree = 0;
-        std::uintptr_t root = 0;
-        if (g_layout.ready &&
-            read_at(reinterpret_cast<std::uintptr_t>(widget) + g_layout.userWidgetTree, tree) && tree &&
-            read_at(tree + g_layout.widgetTreeRoot, root) && root &&
-            root != reinterpret_cast<std::uintptr_t>(widget)) {
-            restyle_label_widget(reinterpret_cast<RC::Unreal::UObject*>(root),
-                                 depth + 1, stats, bowlNames, nativeIdProven);
-        }
-    }
+bool read_canvas_place(RC::Unreal::UObject* widget, CanvasPlace& place) {
+    const auto slot = reinterpret_cast<std::uintptr_t>(canvas_slot_of(widget));
+    place.layout.resize(g_layout.slotLayoutSize);
+    return slot && safe_copy(place.layout.data(), reinterpret_cast<const void*>(slot + g_layout.slotLayout),
+                             place.layout.size()) &&
+        read_at(slot + g_layout.slotAutoSize, place.fitsContent) && read_at(slot + g_layout.slotZOrder, place.layer);
 }
 
-// Wrap the bowl TextBlocks collected during traversal. Replacing CanvasPanel
-// children changes its indexed child list, so this runs after traversal.
-void wrap_pending_box_labels(LabelPassStats& stats, bool logFailures, const char* stage) {
-    for (auto* label : stats.pendingBoxLabels) {
-        const auto outcome = apply_boxed_map_text(label);
-        if (outcome.success) {
-            ++stats.styled;
-            if (outcome.method == "content_wrapped") ++stats.boxesNested;
-            else if (outcome.method == "canvas_wrapped") ++stats.boxesDirect;
-            else if (outcome.method == "existing_border") ++stats.boxesExisting;
-        } else {
-            ++stats.boxFailures;
-            if (logFailures)
-                write_status(std::string(stage) + " box failed: reason=" + outcome.failure);
-        }
+bool add_to_canvas(RC::Unreal::UObject* canvas, RC::Unreal::UObject* widget, CanvasPlace& place) {
+    CanvasAddChildParams add{widget, nullptr};
+    canvas->ProcessEvent(g_canvasAddChildFn, &add);
+    if (!add.result) return false;
+    add.result->ProcessEvent(g_canvasSlotSetLayoutFn, place.layout.data());
+    add.result->ProcessEvent(g_canvasSlotSetAutoSizeFn, &place.fitsContent);
+    add.result->ProcessEvent(g_canvasSlotSetZOrderFn, &place.layer);
+    return true;
+}
+
+bool remove_child(RC::Unreal::UObject* panel, RC::Unreal::UObject* child) {
+    RemoveChildParams remove{child, 0, {}};
+    panel->ProcessEvent(g_panelRemoveChildFn, &remove);
+    return remove.result != 0;
+}
+
+// --- Labels on the map -----------------------------------------------------------------
+// The map's panel of labels; null if it is not there.
+RC::Unreal::UObject* label_canvas(std::uintptr_t mapWidget) {
+    RC::Unreal::UObject* canvas = nullptr;
+    return mapWidget && read_at(mapWidget + kMapLabelCanvasOffset, canvas) && canvas &&
+           canvas->IsA(g_panelWidgetClass) ? canvas : nullptr;
+}
+
+// A widget that the map has under this name; null if there is none.
+RC::Unreal::UObject* map_part(std::uintptr_t mapWidget, const wchar_t* name) {
+    auto* held = reinterpret_cast<RC::Unreal::UObject*>(mapWidget)
+        ->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(name);
+    return held ? *held : nullptr;
+}
+
+// Its labels by their number in the engine's object table, which is the low half of the
+// handles in the game's records.
+std::unordered_map<std::uint32_t, RC::Unreal::UObject*> canvas_children(RC::Unreal::UObject* canvas) {
+    std::unordered_map<std::uint32_t, RC::Unreal::UObject*> result;
+    for (auto* child : children_of(canvas, 2048)) {
+        std::uint32_t number = 0;
+        if (read_at(reinterpret_cast<std::uintptr_t>(child) + 0xC, number)) result[number] = child;
     }
+    return result;
 }
 
-// In name-matching mode, apply text colours before attachment. Box wrapping
-// occurs after the game establishes the label's final canvas placement.
-bool prime_box_text(RC::Unreal::UObject* textWidget) {
-    return apply_plain_dark_text(textWidget);
+// The game's record of a label that it placed: a weak handle to the widget +0x00, its box
+// +0x08, what it names +0x30 and the point on the mountain that this is at +0x38.
+struct PlacedLabel {
+    std::uint64_t handle; LabelBox box; int category; std::int32_t index; Vector3D anchor;
+    std::uintptr_t record; // the game's own
+};
+// In that record: also how far the label's top left corner is from the place it belongs to,
+// and whether it is on the screen.
+constexpr std::size_t kPlacedLabelBytes = 104, kPlacedLabelBoxOffset = 0x08,
+                      kPlacedLabelDistanceOffset = 0x50, kPlacedLabelInViewOffset = 0x60;
+constexpr int kLineLabel = 1, kHubLabel = 2; // category: trail or lift, hub
+std::unordered_set<std::uint64_t> g_coveredLabels; // labels hidden behind a mountain
+
+bool read_placed_labels(std::uintptr_t mapWidget, std::vector<PlacedLabel>& result) {
+    ArrayHeader placed{};
+    if (!read_at(mapWidget + kMapPlacedLabelsOffset, placed) || placed.num < 0 ||
+        placed.num > 1024 || placed.max < placed.num || (placed.num > 0 && !placed.data))
+        return false;
+    std::vector<std::array<std::byte, kPlacedLabelBytes>> records(static_cast<std::size_t>(placed.num));
+    if (!records.empty() && !safe_copy(records.data(), reinterpret_cast<const void*>(placed.data),
+                                       records.size() * kPlacedLabelBytes)) return false;
+    result.reserve(records.size());
+    for (const auto& record : records) {
+        PlacedLabel label{};
+        std::uint64_t key = 0;
+        std::memcpy(&label.handle, record.data(), sizeof(label.handle));
+        std::memcpy(&label.box, record.data() + kPlacedLabelBoxOffset, sizeof(label.box));
+        std::memcpy(&key, record.data() + 0x30, sizeof(key));
+        std::memcpy(&label.anchor, record.data() + 0x38, sizeof(label.anchor));
+        label.category = static_cast<std::uint8_t>(key);
+        label.index = static_cast<std::int32_t>(key >> 32);
+        label.record = placed.data + result.size() * kPlacedLabelBytes;
+        result.push_back(label);
+    }
+    return true;
 }
 
-// Native map labels pass through this attachment helper. The callback
-// records identity or primes text styling before the canvas receives each label.
-// The callback never suppresses or replaces UWidgets: it leaves layout,
-// ownership and source-index-associated native placement with the game.
-std::uintptr_t g_peakMarkerReturn = 0; // where the game goes on after adding a peak's altitude
+// --- Labels of bowls --------------------------------------------------------------------
+// The texts that are on a plate, with the plate.
+using Plates = std::unordered_map<RC::Unreal::UObject*, RC::Unreal::UObject*>;
+Plates g_plates;
+
+// Puts the text of a label on a light plate with a thin dark edge: two borders, one in the
+// other, that take the text's place in the label. If that fails, the text stays where it is.
+bool put_on_plate(RC::Unreal::UObject* text, const Plates& before) {
+    RC::Unreal::UObject* parent = nullptr;
+    text->ProcessEvent(g_getParentFn, &parent);
+    std::vector<std::byte> font;
+    if (!parent || !copy_text_font(text, font)) return false;
+    if (const auto plate = before.find(text); plate != before.end() && plate->second == parent) {
+        g_plates.insert(*plate);
+        return apply_plain_dark_text(text);
+    }
+    const bool bordered = parent->IsA(g_borderClass); // then that one becomes the edge
+    auto* plate = create_widget(g_borderClass, parent);
+    auto* edge = bordered ? parent : create_widget(g_borderClass, parent);
+    if (!set_plate_brush(plate, g_lightColor) || !set_plate_brush(edge, g_darkColor)) return false;
+    MarginParam room{3.f, 1.5f, 3.f, 1.5f}, width{1.f, 1.f, 1.f, 1.f};
+    plate->ProcessEvent(g_borderSetPaddingFn, &room);
+    edge->ProcessEvent(g_borderSetPaddingFn, &width);
+    const auto fill = [&] { return set_content(edge, plate) && set_content(plate, text); };
+    if (bordered) {
+        if (!fill()) {
+            set_content(edge, text);
+            return false;
+        }
+    } else if (parent->IsA(g_canvasPanelClass)) {
+        CanvasPlace place;
+        if (!read_canvas_place(text, place) || !remove_child(parent, text)) return false;
+        if (!add_to_canvas(parent, edge, place) || !fill()) {
+            remove_child(parent, edge);
+            add_to_canvas(parent, text, place);
+            return false;
+        }
+    } else if (parent->IsA(g_contentWidgetClass)) {
+        if (!set_content(parent, edge) || !fill()) {
+            set_content(parent, text);
+            return false;
+        }
+    } else {
+        return false; // in a row or column, a text cannot be replaced in its place
+    }
+    g_plates[text] = plate;
+    return apply_plain_dark_text(text);
+}
+
+// The names of all bowls: closed lines with enough points to be an area.
+std::unordered_set<std::wstring> bowl_names(std::uintptr_t sourceContext) {
+    std::unordered_set<std::wstring> names;
+    const ArrayHeader records = source_records(sourceContext);
+    for (std::int32_t i = 0; i < records.num; ++i) {
+        const auto record = source_record(records, i);
+        std::uint8_t shape = 1, ring = 0;
+        if (!read_at(record, shape) || shape != 0 || !read_at(record + kSourceRecordRingOffset, ring) || ring != 1 ||
+            read_list(record + kSourceRecordPointsOffset, kMaxCenterlineBowlPoints).num < 8) continue;
+        if (auto name = plain_name(text_at(record + kSourceRecordNameOffset)); !name.empty())
+            names.insert(std::move(name));
+    }
+    return names;
+}
+
+// Gives the labels of bowls their style, once the game has built the map.
+void style_bowl_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
+    auto* canvas = label_canvas(mapWidget);
+    std::vector<PlacedLabel> placed;
+    if (map_left_alone() || !canvas || !read_placed_labels(mapWidget, placed)) return;
+    const auto names = g_labelsByIndex ? std::unordered_set<std::wstring>{} : bowl_names(sourceContext);
+    const auto labels = canvas_children(canvas);
+    const auto before = std::exchange(g_plates, {});
+    int bowls = 0, styled = 0;
+    for (const auto& item : placed) {
+        const auto label = labels.find(static_cast<std::uint32_t>(item.handle));
+        if (item.category != kLineLabel || label == labels.end() ||
+            (g_labelsByIndex && !index_is_replaced_bowl(item.index))) continue;
+        for_each_text(label->second, [&](RC::Unreal::UObject* text) {
+            if (!g_labelsByIndex && !names.contains(plain_name(shown_text(text)))) return;
+            ++bowls;
+            styled += g_textStyle == TextStyle::WhitePlate
+                ? put_on_plate(text, before) : apply_outlined_map_text(text, g_textStyle == TextStyle::Inverted);
+        });
+    }
+    static int logs = 0;
+    if (logs++ < 8)
+        write_status("Bowl labels: " + std::to_string(styled) + " of " + std::to_string(bowls) + " styled");
+}
+
+// Where the game goes on after it added a peak's altitude to the map.
+std::uintptr_t g_peakMarkerReturn = 0;
 void empty_peak_marker(RC::Unreal::UObject* marker);
 
-std::uintptr_t __fastcall hooked_add_map_label(std::uintptr_t panel,
-                                                std::uintptr_t child) {
-    if (child && !map_left_alone() && g_peakMarkerReturn &&
-        reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == g_peakMarkerReturn)
+// The game adds each of its labels to the map with this.
+std::uintptr_t __fastcall hooked_add_map_label(std::uintptr_t panel, std::uintptr_t child) {
+    if (child && !map_left_alone() && reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == g_peakMarkerReturn)
         empty_peak_marker(reinterpret_cast<RC::Unreal::UObject*>(child));
-    if (panel && child && g_captureMapAttachments.load(std::memory_order_relaxed) &&
-        panel == g_activeLabelCanvas.load(std::memory_order_relaxed)) {
-        std::lock_guard<std::mutex> lock(g_mapAttachmentMutex);
-        // Only read InternalIndex from the actual, live UWidget
-        // supplied by the game. Cap capture in pathological rebuilds.
-        std::int32_t internalIndex = -1;
-        if (g_mapAttachmentByObjectIndex.size() < 2048 &&
-            read_at(child + 0xC, internalIndex) &&
-            internalIndex > 0 && internalIndex < 4000000) {
-            auto [it, inserted] = g_mapAttachmentByObjectIndex.emplace(
-                static_cast<std::uint32_t>(internalIndex), child);
-            if (!inserted && it->second != child) it->second = 0; // ambiguous
-        }
-    }
-    if (!g_idLabelStyleEnabled && !map_left_alone() && panel && child && g_originalAddMapLabel &&
-        panel == g_activeLabelCanvas.load(std::memory_order_relaxed) &&
-        g_textBlockClass && g_setFontFn && g_setColorFn) {
-        auto* widget = reinterpret_cast<RC::Unreal::UObject*>(child);
-        if (widget->IsA(g_textBlockClass)) {
-            auto* text = widget->GetValuePtrByPropertyNameInChain<RC::Unreal::FText>(STR("Text"));
-            const auto name = ftext_to_label_name(text);
-            bool isBowl = false;
-            if (!name.empty()) {
-                std::lock_guard<std::mutex> lock(g_bowlNamesMutex);
-                isBowl = g_bowlNames.find(name) != g_bowlNames.end();
-            }
-            if (isBowl) {
-                const bool prepared = g_textStyle == TextStyle::WhitePlate
-                    ? prime_box_text(widget)
-                    : apply_outlined_map_text(child, g_textStyle == TextStyle::Inverted);
-                if (prepared) {
-                    const auto count = g_preparedLabelCount.fetch_add(1,
-                        std::memory_order_relaxed) + 1;
-                    if (count <= 8)
-                        write_status("Prepared bowl label before canvas attachment: " +
-                                     std::to_string(count));
-                }
-            }
-        }
-    }
-    // Do not reparent or replace the game-owned label widget here.
     return g_originalAddMapLabel(panel, child);
 }
 
-// Label placement depends on native stroke point/flag arrays. Hidden-line
-// mode must preserve these arrays until after label positioning.
-int suppress_hidden_bowl_strokes(
-    std::uintptr_t installedStrokeArray,
-    const std::array<std::uint64_t, 8>& replacedIndices);
-
-void apply_map_label_style_pass(std::uintptr_t mapWidget, const char* stage);
-
-// Set when the game installs newly projected strokes, so that names along
-// trails are moved to match (see hooked_update_map_camera).
+// Set when the map gets new lines, so that names along trails are moved to match (see
+// hooked_update_map_camera).
 bool g_strokesInstalled = false;
 
-// One installed stroke in 2-D map coordinates.
+// One line of the map, in 2-D map coordinates.
 struct StrokePath {
     std::int32_t index = -1;
-    std::vector<Vector2D> points;
+    std::vector<Vector2D> points;      // none if the line cannot be used
     std::vector<std::uint8_t> visible; // 0 where the line is behind terrain
     std::array<float, 4> color{};
 };
 
-bool read_stroke_path(std::uintptr_t record, StrokePath& path) {
+void read_stroke_path(std::uintptr_t record, StrokePath& path) {
     ArrayHeader points{}, flags{};
-    if (!read_at(record, points) || !read_at(record + 0x10, flags) ||
-        !read_at(record + 0x20, path.color) ||
-        !read_at(record + 0x38, path.index) || path.index < 0 || !points.data ||
-        points.num < 2 || points.num > 4096 || points.max < points.num) return false;
-    path.points.resize(static_cast<std::size_t>(points.num));
-    path.visible.assign(path.points.size(), 1);
-    if (flags.num == points.num && flags.data)
-        safe_copy(path.visible.data(), reinterpret_cast<const void*>(flags.data),
-                  path.visible.size());
-    return safe_copy(path.points.data(), reinterpret_cast<const void*>(points.data),
-                     path.points.size() * sizeof(Vector2D)) &&
-        std::all_of(path.points.begin(), path.points.end(), [](const Vector2D& p) {
-            return std::isfinite(p.x) && std::isfinite(p.y) &&
-                   std::abs(p.x) <= 1e9 && std::abs(p.y) <= 1e9; });
+    const auto read = [&] {
+        if (!read_at(record, points) || !read_at(record + 0x10, flags) ||
+            !read_at(record + 0x20, path.color) ||
+            !read_at(record + 0x38, path.index) || path.index < 0 || !points.data ||
+            points.num < 2 || points.num > 4096 || points.max < points.num) return false;
+        path.points.resize(static_cast<std::size_t>(points.num));
+        path.visible.assign(path.points.size(), 1);
+        if (flags.num == points.num && flags.data)
+            safe_copy(path.visible.data(), reinterpret_cast<const void*>(flags.data),
+                      path.visible.size());
+        return safe_copy(path.points.data(), reinterpret_cast<const void*>(points.data),
+                         path.points.size() * sizeof(Vector2D)) &&
+            std::all_of(path.points.begin(), path.points.end(), [](const Vector2D& p) {
+                return std::isfinite(p.x) && std::isfinite(p.y) &&
+                       std::abs(p.x) <= 1e9 && std::abs(p.y) <= 1e9; });
+    };
+    if (read()) return;
+    path.index = -1;
+    path.points.clear();
+    path.visible.clear();
 }
 
-// How strongly to draw each line of a map layer, in the order of the layer's lines.
+// The lines of the map as the game last projected them, in the order of its list.
+struct MapLines {
+    std::uintptr_t layer = 0;
+    ArrayHeader strokes{};
+    std::vector<StrokePath> lines;
+    // The lines of bowls, if the style leaves them out. Names along trails still follow them.
+    std::vector<StrokePath> bowls;
+    // The same two while the distance slider sets a limit: past it, lines are out of sight.
+    std::vector<StrokePath> linesInReach, bowlsInReach;
+    std::uint64_t version = 0; // changes with the lines and with how much of them to show
+} g_mapLines;
+
+const std::vector<StrokePath>& lines_in_reach() {
+    return g_farLimit.on && !g_mapLines.linesInReach.empty() ? g_mapLines.linesInReach : g_mapLines.lines;
+}
+const std::vector<StrokePath>& bowls_in_reach() {
+    return g_farLimit.on && !g_mapLines.linesInReach.empty() ? g_mapLines.bowlsInReach : g_mapLines.bowls;
+}
+
+void read_map_lines(std::uintptr_t layer) {
+    auto& map = g_mapLines;
+    map.layer = layer;
+    if (!read_stroke_list(layer, map.strokes)) map.strokes = {};
+    map.lines.resize(static_cast<std::size_t>(map.strokes.num));
+    for (std::size_t i = 0; i < map.lines.size(); ++i)
+        read_stroke_path(map.strokes.data + i * kStrokeBytes, map.lines[i]);
+    map.linesInReach.clear();
+    map.bowlsInReach.clear();
+    ++map.version;
+}
+
+// Makes sure that g_mapLines has the lines of this map. False if it has no stroke layer.
+bool have_map_lines(std::uintptr_t mapWidget) {
+    std::uintptr_t layer = 0;
+    if (!read_at(mapWidget + kMapStrokeLayerOffset, layer) || !layer) return false;
+    ArrayHeader strokes{};
+    if (!read_stroke_list(layer, strokes)) strokes = {};
+    if (layer != g_mapLines.layer || strokes != g_mapLines.strokes) read_map_lines(layer);
+    return true;
+}
+
+// Takes the lines of bowls out of the map layer: without points the game draws neither the
+// line nor its symbols. The game's label placement has its own copy, which stays as it is.
+// Returns how many there were, or -1 if a record is not as expected.
+int take_out_bowl_lines(bool keep) {
+    constexpr std::int32_t none = 0;
+    int count = 0;
+    for (std::size_t i = 0; i < g_mapLines.lines.size(); ++i) {
+        const auto record = g_mapLines.strokes.data + i * kStrokeBytes;
+        std::int32_t index = -1;
+        ArrayHeader points{}, flags{};
+        if (!read_at(record + 0x38, index) || !read_at(record, points) || !read_at(record + 0x10, flags)) return -1;
+        if (!index_is_replaced_bowl(index)) continue;
+        if (points.num < 0 || points.num > 4096 || points.max < points.num || flags.num < 0 ||
+            flags.num > 4096 || flags.max < flags.num ||
+            !safe_copy(reinterpret_cast<void*>(record + 0x08), &none, sizeof(none)) ||
+            !safe_copy(reinterpret_cast<void*>(record + 0x18), &none, sizeof(none))) return -1;
+        auto& line = g_mapLines.lines[i];
+        if (keep && !line.points.empty()) g_mapLines.bowls.push_back(std::move(line));
+        line = {};
+        ++count;
+    }
+    return count;
+}
+
+// How strongly to draw each line of the map, in the order of the layer's lines.
 // Two things count, both in steps down from full: trails on slopes that face away from
 // the camera fade, and so does everything near the limit of the distance slider.
 struct LineFacing {
@@ -2176,328 +2087,34 @@ struct LineFacing {
 constexpr int kFacingSteps = 4, kFacingCodes = kFacingSteps + 1, kLimitSteps = 8;
 constexpr float kFacingFaintest = 0.35f;
 std::vector<LineFacing> g_lineFacing;
-std::uintptr_t g_lineFacingLayer = 0;
 void update_line_facing(std::uintptr_t mapWidget);
-
-// Past the limit of the slider a line counts as out of sight.
-std::vector<StrokePath> read_stroke_paths(std::uintptr_t layer) {
-    std::vector<StrokePath> result;
-    ArrayHeader strokes{};
-    if (!layer || !read_at(layer + 0x328, strokes) || !strokes.data || strokes.num < 0 ||
-        strokes.num > 16384 || strokes.max < strokes.num) return result;
-    for (int i = 0; i < strokes.num; ++i) {
-        StrokePath path;
-        if (!read_stroke_path(strokes.data + static_cast<std::uintptr_t>(i) * 72, path)) continue;
-        if (g_farLimit.on && layer == g_lineFacingLayer) {
-            if (g_coveredLines != 1) path.visible.assign(path.points.size(), 1);
-            if (g_lineFacing.size() == static_cast<std::size_t>(strokes.num)) {
-                const auto& line = g_lineFacing[static_cast<std::size_t>(i)];
-                if (line.index == path.index && !line.points.empty()) {
-                    path.points = line.points;
-                    path.visible.assign(line.points.size(), 1);
-                    for (std::size_t k = 0; k < line.points.size(); ++k)
-                        path.visible[k] = (g_coveredLines != 1 || line.visible[k]) &&
-                                          line.steps[k] / kFacingCodes * 2 < kLimitSteps;
-                }
-            }
-        }
-        result.push_back(std::move(path));
-    }
-    return result;
-}
-
-// Bowl lines blanked by the hidden, soft shaded and hatched modes. Names along trails still
-// follow them.
-std::vector<StrokePath> g_hiddenBowlPaths;
-std::vector<StrokePath> g_limitedBowlPaths; // the same, out of sight past the slider's limit
-const std::vector<StrokePath>& bowl_name_paths() {
-    return g_farLimit.on ? g_limitedBowlPaths : g_hiddenBowlPaths;
-}
 
 void update_shaded_bowls(std::uintptr_t mapWidget, std::uintptr_t layer,
                          const std::vector<StrokePath>& paths);
 
-// Called by the native map renderer after adding labels to LabelCanvas.
+// The game hands the lines over to the stroke layer with this, once its labels are on the
+// map.
 std::uintptr_t __fastcall hooked_install_map_strokes(std::uintptr_t mapWidget,
                                                       std::uintptr_t output) {
     const auto result = g_originalInstallMapStrokes(mapWidget, output);
     if (!mapWidget) return result;
     g_strokesInstalled = true;
-    g_hiddenBowlPaths.clear();
+    g_mapLines.bowls.clear();
     g_lineFacing.clear(); // of the lines before these
-
-    // The installer runs after label creation and transfers its native-owned
-    // 72-byte stroke records to StrokeLayer (stroke array at +0x328).
-    // Blanking only the installed layer's bowl stroke Num fields prevents
-    // its line/circle painter from drawing bowls while preserving the
-    // generator output that the label placement algorithm just consumed.
-    const StrokeStyle style = g_strokeStyle;
-    if (hides_bowl_lines(style)) {
-        std::uintptr_t layer = 0;
-        int suppressed = -1;
-        if (read_at(mapWidget + kMapStrokeLayerOffset, layer) && layer) {
-            std::array<std::uint64_t, 8> indices{};
-            for (std::size_t i = 0; i < indices.size(); ++i)
-                indices[i] = g_bowlIndexBits[i].load(std::memory_order_acquire);
-            if (g_trailNamePosition != 0 || shades_bowls(style)) {
-                g_hiddenBowlPaths = read_stroke_paths(layer);
-                std::erase_if(g_hiddenBowlPaths, [](const StrokePath& path) {
-                    return !index_is_replaced_bowl(path.index); });
-            }
-            suppressed = suppress_hidden_bowl_strokes(layer + 0x328, indices);
-            if (shades_bowls(style))
-                update_shaded_bowls(mapWidget, layer, g_hiddenBowlPaths);
-        }
-        const auto call = g_hiddenStrokeCalls.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (call <= 12) {
-            write_status("Hidden installed stroke layer " + std::to_string(call) +
-                         ": suppressed_bowl_strokes=" + std::to_string(suppressed) +
-                         ", layer_found=" + std::to_string(layer != 0));
+    std::uintptr_t layer = 0;
+    if (!read_at(mapWidget + kMapStrokeLayerOffset, layer)) layer = 0;
+    read_map_lines(layer);
+    if (const StrokeStyle style = g_strokeStyle; layer && hides_bowl_lines(style)) {
+        const int count = take_out_bowl_lines(g_trailNamePosition != 0 || shades_bowls(style));
+        if (shades_bowls(style)) update_shaded_bowls(mapWidget, layer, g_mapLines.bowls);
+        static int logs = 0;
+        if (logs < 12) {
+            ++logs;
+            write_status("Bowl lines left out: " + std::to_string(count));
         }
     }
-
     update_line_facing(mapWidget);
-    apply_map_label_style_pass(mapWidget, "stroke-install");
     return result;
-}
-
-// Name-based identification mode. ID-based styling runs after full rebuild.
-// Rechecking here catches overwritten text; the box cache avoids duplication.
-void apply_map_label_style_pass(std::uintptr_t mapWidget, const char* stage) {
-    // In ID mode, wait for the native rebuild to finish and produce its
-    // geometry-index / UObject-handle associations. Do not guess by name.
-    if (g_idLabelStyleEnabled || map_left_alone()) return;
-    if (!mapWidget) return;
-    std::uintptr_t canvasPtr = 0;
-    if (!read_at(mapWidget + kMapLabelCanvasOffset, canvasPtr) || !canvasPtr ||
-        !g_panelWidgetClass || !g_getChildrenCountFn || !g_getChildAtFn ||
-        !g_textBlockClass) return;
-
-    std::unordered_set<std::wstring> bowlNames;
-    {
-        std::lock_guard<std::mutex> lock(g_bowlNamesMutex);
-        bowlNames = g_bowlNames;
-    }
-    // Fail closed if no bowl names could be extracted from the current map.
-    if (bowlNames.empty()) return;
-    LabelPassStats stats{};
-    auto* canvas = reinterpret_cast<RC::Unreal::UObject*>(canvasPtr);
-    // Only style exact bowl-name matches within the map's dedicated canvas.
-    if (g_textStyle == TextStyle::WhitePlate) {
-        const auto prevCanvas = g_plateCanvas.exchange(canvasPtr, std::memory_order_relaxed);
-        if (prevCanvas != canvasPtr) {
-            std::lock_guard<std::mutex> lock(g_plateMutex);
-            g_platedTextBlocks.clear();
-        }
-    }
-    restyle_label_widget(canvas, 0, stats, bowlNames);
-    wrap_pending_box_labels(stats, g_labelPasses.load(std::memory_order_relaxed) < 3, "Name-match");
-    const auto pass = g_labelPasses.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (pass <= 8) {
-        write_status("Map label pass " + std::to_string(pass) +
-                     " (" + stage + "): widgets=" + std::to_string(stats.visited) +
-                     ", text_blocks=" + std::to_string(stats.textBlocks) +
-                     ", bowl_name_matches=" + std::to_string(stats.bowlMatches) +
-                     ", styled=" + std::to_string(stats.styled) +
-                     ", box_failures=" + std::to_string(stats.boxFailures) +
-                     ", nested_boxes=" + std::to_string(stats.boxesNested) +
-                     ", direct_boxes=" + std::to_string(stats.boxesDirect) +
-                     ", existing_borders=" + std::to_string(stats.boxesExisting) +
-                     ", empty_text=" + std::to_string(stats.noName) +
-                     ", panels=" + std::to_string(stats.panelWidgets) +
-                     ", user_widgets=" + std::to_string(stats.userWidgets) +
-                     ", rich_text_blocks=" + std::to_string(stats.richTextBlocks));
-    }
-    return;
-}
-
-// Collect live widgets using reflected UMG child APIs and valid widget-tree
-// roots. Never treat a raw native placement-record handle as a widget pointer.
-void collect_canvas_widget_addresses(RC::Unreal::UObject* widget, int depth,
-                  std::unordered_set<std::uintptr_t>& addresses,
-                  std::unordered_map<std::uint32_t, std::uintptr_t>& objectIndexes) {
-    if (!widget || depth > 10 || addresses.size() >= 2048) return;
-    const auto widgetAddress = reinterpret_cast<std::uintptr_t>(widget);
-    if (!addresses.insert(widgetAddress).second) return;
-    // The widget has already been obtained through UMG's reflected API.
-    // Never use a native placement handle as a pointer here.
-    std::int32_t internalIndex = -1;
-    if (read_at(widgetAddress + 0xC, internalIndex) &&
-        internalIndex > 0 && internalIndex < 4000000) {
-        auto [it, inserted] = objectIndexes.emplace(
-            static_cast<std::uint32_t>(internalIndex), widgetAddress);
-        if (!inserted && it->second != widgetAddress) it->second = 0;
-    }
-    if (g_panelWidgetClass && g_getChildrenCountFn && g_getChildAtFn &&
-        widget->IsA(g_panelWidgetClass)) {
-        std::int32_t n = 0;
-        widget->ProcessEvent(g_getChildrenCountFn, &n);
-        if (n >= 0 && n <= 600) {
-            for (int i = 0; i < n && addresses.size() < 2048; ++i) {
-                GetPanelChildParams child{i, 0, nullptr};
-                widget->ProcessEvent(g_getChildAtFn, &child);
-                if (child.result && child.result != widget)
-                    collect_canvas_widget_addresses(child.result, depth + 1, addresses, objectIndexes);
-            }
-        }
-    } else if (g_userWidgetClass && widget->IsA(g_userWidgetClass)) {
-        std::uintptr_t tree = 0, root = 0;
-        if (g_layout.ready &&
-            read_at(reinterpret_cast<std::uintptr_t>(widget) + g_layout.userWidgetTree, tree) && tree &&
-            read_at(tree + g_layout.widgetTreeRoot, root) && root &&
-            root != reinterpret_cast<std::uintptr_t>(widget)) {
-            collect_canvas_widget_addresses(reinterpret_cast<RC::Unreal::UObject*>(root),
-                                            depth + 1, addresses, objectIndexes);
-        }
-    }
-}
-
-// Default native-ID styling pass. The only pointers on which we invoke UMG methods
-// come from reflected LabelCanvas traversal and from the existing game's
-// attachment callback. Native 104-byte records supply only numeric weak
-// handles (InternalIndex in word0, reference serial/generation in word1).
-// Do not resolve/dereference raw handles or retain object indexes across calls.
-void apply_id_label_style_pass(std::uintptr_t mapWidget,
-                               std::uintptr_t sourceContext) {
-    if (!g_idLabelStyleEnabled || map_left_alone() || !mapWidget || !sourceContext) return;
-    const auto pass = g_idLabelStylePasses.fetch_add(1,
-        std::memory_order_relaxed) + 1;
-    ArrayHeader geometry{}, labelSources{}, placed{};
-    const bool labelSourcesOk = read_at(sourceContext + 0x80, labelSources) &&
-        labelSources.num >= 0 && labelSources.num <= 1024 &&
-        labelSources.max >= labelSources.num &&
-        (labelSources.num == 0 || labelSources.data != 0);
-    const bool geometryOk = read_at(sourceContext + 0x70, geometry) &&
-        geometry.data && geometry.num > 0 && geometry.num <= kMaxSourceRecords &&
-        geometry.max >= geometry.num;
-    const bool placedOk = read_at(mapWidget + kMapPlacedLabelsOffset, placed) &&
-        placed.data && placed.num >= 0 && placed.num <= 1024 &&
-        placed.max >= placed.num;
-    if (!geometryOk || !labelSourcesOk || !placedOk || !g_textBlockClass ||
-        !g_getChildrenCountFn || !g_getChildAtFn || !g_panelWidgetClass) {
-        if (pass <= 8) write_status("IDSTYLE skipped: missing geometry, native placement, or UMG reflection");
-        return;
-    }
-    std::uintptr_t canvasAddress = 0;
-    if (!read_at(mapWidget + kMapLabelCanvasOffset, canvasAddress) || !canvasAddress) return;
-    auto* canvas = reinterpret_cast<RC::Unreal::UObject*>(canvasAddress);
-    if (!canvas->IsA(g_panelWidgetClass)) return;
-
-    // Native entries are input metadata ONLY: never interpret +0 as a pointer.
-    struct Candidate { int sourceIndex; bool bowl; bool ambiguous; };
-    std::unordered_map<std::uint32_t, Candidate> byIndex;
-    int unreadable = 0, category1 = 0, bowlCandidates = 0, indexCollisions = 0;
-    int unsupportedNativeKeys = 0;
-    for (int i = 0; i < placed.num; ++i) {
-        std::array<std::byte, 104> record{};
-        if (!safe_copy(record.data(),
-                reinterpret_cast<const void*>(placed.data +
-                    static_cast<std::uintptr_t>(i) * record.size()),
-                record.size())) { ++unreadable; continue; }
-        std::uint64_t weakHandle = 0, key = 0;
-        std::memcpy(&weakHandle, record.data(), sizeof(weakHandle));
-        std::memcpy(&key, record.data() + 0x30, sizeof(key));
-        const auto category = static_cast<std::uint8_t>(key);
-        const int sourceIndex = static_cast<std::int32_t>(key >> 32);
-        // Unknown native categories or out-of-range indexes invalidate the
-        // placement-layout assumption: never style from a partial table.
-        if (!((category == 1 && sourceIndex >= 0 && sourceIndex < geometry.num) ||
-              (category == 2 && sourceIndex >= 0 && sourceIndex < labelSources.num))) {
-            ++unsupportedNativeKeys;
-            continue;
-        }
-        const bool isBowl = category == 1 && sourceIndex >= 0 &&
-            sourceIndex < geometry.num && index_is_replaced_bowl(sourceIndex);
-        if (category == 1) ++category1;
-        if (isBowl) ++bowlCandidates;
-        const auto objectIndex = static_cast<std::uint32_t>(weakHandle);
-        const auto serial = static_cast<std::uint32_t>(weakHandle >> 32);
-        if (!objectIndex || !serial) continue;
-        auto [it, inserted] = byIndex.emplace(objectIndex,
-            Candidate{sourceIndex, isBowl, false});
-        if (!inserted) { it->second.ambiguous = true; ++indexCollisions; }
-    }
-
-    if (unreadable != 0 || unsupportedNativeKeys != 0) {
-        if (pass <= 8)
-            write_status("LAYOUT native label-placement check failed: unreadable=" +
-                std::to_string(unreadable) + ", unsupported_keys=" +
-                std::to_string(unsupportedNativeKeys) +
-                "; leaving native labels untouched.");
-        return;
-    }
-
-    // Only style widgets independently identified by reflected UMG traversal
-    // and the native attachment callback. Do not interpret packed UObject
-    // registry entries as direct widget pointers.
-    std::unordered_set<std::uintptr_t> canvasAddresses;
-    std::unordered_map<std::uint32_t, std::uintptr_t> liveByIndex;
-    collect_canvas_widget_addresses(canvas, 0, canvasAddresses, liveByIndex);
-    std::unordered_map<std::uint32_t, std::uintptr_t> attachedByIndex;
-    {
-        std::lock_guard<std::mutex> lock(g_mapAttachmentMutex);
-        attachedByIndex = g_mapAttachmentByObjectIndex;
-    }
-    std::unordered_set<std::uintptr_t> roots;
-    int skippedAmbiguous = 0, absentTree = 0, absentAttachment = 0, mismatch = 0;
-    for (const auto& [index, candidate] : byIndex) {
-        if (!candidate.bowl) continue;
-        if (candidate.ambiguous) { ++skippedAmbiguous; continue; }
-        const auto foundTree = liveByIndex.find(index);
-        if (foundTree == liveByIndex.end() || !foundTree->second) {
-            ++absentTree; continue;
-        }
-        const auto foundAttachment = attachedByIndex.find(index);
-        if (foundAttachment == attachedByIndex.end() || !foundAttachment->second) {
-            ++absentAttachment; continue;
-        }
-        if (foundTree->second != foundAttachment->second ||
-            foundTree->second == canvasAddress ||
-            !canvasAddresses.count(foundTree->second)) {
-            ++mismatch; continue;
-        }
-        // The two independently obtained live pointers agree.
-        // Native weak handles are never dereferenced, and object indexes
-        // are not retained after this rebuild.
-        roots.insert(foundTree->second);
-    }
-
-    // Label roots may be TextBlocks or containers such as SizeBoxes. Style
-    // their contained TextBlocks, never unrelated LabelCanvas descendants.
-    LabelPassStats stats{};
-    const std::unordered_set<std::wstring> unusedNames;
-    if (g_textStyle == TextStyle::WhitePlate) {
-        const auto previousCanvas = g_plateCanvas.exchange(canvasAddress,
-            std::memory_order_relaxed);
-        if (previousCanvas != canvasAddress) {
-            std::lock_guard<std::mutex> lock(g_plateMutex);
-            g_platedTextBlocks.clear();
-        }
-    }
-    for (const auto root : roots) {
-        auto* widget = reinterpret_cast<RC::Unreal::UObject*>(root);
-        restyle_label_widget(widget, 0, stats, unusedNames, true);
-    }
-    wrap_pending_box_labels(stats, pass <= 3, "IDSTYLE");
-    if (pass <= 8) {
-        write_status("IDSTYLE pass=" + std::to_string(pass) +
-            " placed=" + std::to_string(placed.num) +
-            " category1=" + std::to_string(category1) +
-            " bowl_candidates=" + std::to_string(bowlCandidates) +
-            " eligible_roots=" + std::to_string(roots.size()) +
-            " matched_textblocks=" + std::to_string(stats.bowlMatches) +
-            " styled=" + std::to_string(stats.styled) +
-            " boxes_nested=" + std::to_string(stats.boxesNested) +
-            " boxes_direct=" + std::to_string(stats.boxesDirect) +
-            " boxes_existing=" + std::to_string(stats.boxesExisting) +
-            " box_failures=" + std::to_string(stats.boxFailures) +
-            " skipped_ambiguous=" + std::to_string(skippedAmbiguous) +
-            " absent_tree=" + std::to_string(absentTree) +
-            " absent_attachment=" + std::to_string(absentAttachment) +
-            " mismatched_addresses=" + std::to_string(mismatch) +
-            " duplicated_native_indexes=" + std::to_string(indexCollisions) +
-            " unreadable=" + std::to_string(unreadable));
-    }
 }
 
 // --- Trail names along the line -------------------------------------------
@@ -2506,10 +2123,15 @@ void apply_id_label_style_pass(std::uintptr_t mapWidget,
 // NameGap) and the difficulty dot beside the name is hidden, unless the line
 // itself is hidden and the dot is all that shows the difficulty. Trails without
 // room for their name keep the game's label. With "curved", a name on a bend is
-// shown as separate letters that follow it. Everything here runs on the game
-// thread, after the game has created or repositioned its labels.
+// shown as separate letters that follow it. All of this happens right after the
+// game has made or moved its labels.
 struct ViewportSizeParams { RC::Unreal::UObject* context; Vector2D result; };
 struct ViewportScaleParams { RC::Unreal::UObject* context; float result; };
+struct WidgetTransform { // FWidgetTransform
+    Vector2D translation, scale{1.0, 1.0}, shear;
+    float angle = 0.f; // degrees
+};
+static_assert(sizeof(WidgetTransform) == 0x38);
 
 struct AlongLabelApi {
     bool ready = false;
@@ -2525,7 +2147,8 @@ struct AlongLabelApi {
     RC::Unreal::UObject* layoutLibrary = nullptr;
     std::size_t visibilityOffset = 0; // UWidget::Visibility
     RC::Unreal::UFunction* setTranslation = nullptr;
-    // Optional: used to keep names off the map's legend panel.
+    RC::Unreal::UFunction* setTransform = nullptr;
+    // Optional: for keeping names off the map's legend panel.
     RC::Unreal::UFunction* getGeometry = nullptr;
     RC::Unreal::UFunction* getLocalSize = nullptr;
     RC::Unreal::UFunction* localToAbsolute = nullptr;
@@ -2565,40 +2188,18 @@ std::uintptr_t g_alongMapWidget = 0;
 // Last position of each name as a fraction of its trail, so names do not jump
 // between equally good places while the camera moves.
 std::unordered_map<std::int32_t, double> g_alongFractions;
-std::atomic<unsigned int> g_alongPasses{0};
+int g_alongPasses = 0;
 
-struct LabelBox { double left, top, right, bottom; };
 struct LabelDisc { double x, y, radius; };
-
-// 104-byte native placement record: weak handle +0x00, box +0x08, key +0x30.
-// The point on the mountain it belongs to is at +0x38.
-struct PlacedLabel {
-    std::uint64_t handle; LabelBox box; int category; std::int32_t index; Vector3D anchor;
-};
-constexpr int kLineLabel = 1, kAreaLabel = 2; // category: trail or lift, area
-std::unordered_set<std::uint64_t> g_coveredLabels; // labels hidden behind a mountain
-
-bool read_placed_labels(std::uintptr_t mapWidget, std::vector<PlacedLabel>& result) {
-    ArrayHeader placed{};
-    if (!read_at(mapWidget + kMapPlacedLabelsOffset, placed) || placed.num < 0 ||
-        placed.num > 1024 || placed.max < placed.num || (placed.num > 0 && !placed.data))
-        return false;
-    for (int i = 0; i < placed.num; ++i) {
-        std::array<std::byte, 104> record{};
-        if (!read_at(placed.data + static_cast<std::uintptr_t>(i) * record.size(), record))
-            return false;
-        PlacedLabel label{};
-        std::uint64_t key = 0;
-        std::memcpy(&label.handle, record.data(), sizeof(label.handle));
-        std::memcpy(&label.box, record.data() + 0x08, sizeof(label.box));
-        std::memcpy(&key, record.data() + 0x30, sizeof(key));
-        std::memcpy(&label.anchor, record.data() + 0x38, sizeof(label.anchor));
-        label.category = static_cast<std::uint8_t>(key);
-        label.index = static_cast<std::int32_t>(key >> 32);
-        result.push_back(label);
+struct LabelDiscs { // that cover one name
+    LabelBox area = kNoBox;
+    std::vector<LabelDisc> discs;
+    void add(const LabelDisc& disc) {
+        area = joined(area, {disc.x - disc.radius, disc.y - disc.radius,
+                             disc.x + disc.radius, disc.y + disc.radius});
+        discs.push_back(disc);
     }
-    return true;
-}
+};
 
 void set_widget_visibility(RC::Unreal::UObject* widget, std::uint8_t visibility) {
     widget->ProcessEvent(g_along.setVisibility, &visibility);
@@ -2609,20 +2210,6 @@ void set_dots_hidden(AlongLabel& label, bool hidden) {
     for (const auto& [dot, original] : label.dots)
         set_widget_visibility(dot, hidden ? kCollapsed : original);
     label.dotsHidden = hidden;
-}
-
-bool contains_text(RC::Unreal::UObject* widget, int depth = 0) {
-    if (!widget || depth > 6) return false;
-    if (widget->IsA(g_textBlockClass)) return true;
-    if (!widget->IsA(g_panelWidgetClass)) return false;
-    std::int32_t count = 0;
-    widget->ProcessEvent(g_getChildrenCountFn, &count);
-    for (int i = 0; i < count && i < 16; ++i) {
-        GetPanelChildParams child{i, 0, nullptr};
-        widget->ProcessEvent(g_getChildAtFn, &child);
-        if (contains_text(child.result, depth + 1)) return true;
-    }
-    return false;
 }
 
 // Visible area in label-canvas units; empty if it cannot be determined.
@@ -2680,25 +2267,16 @@ std::optional<LabelBox> legend_area(std::uintptr_t mapWidget, RC::Unreal::UObjec
 
 RC::Unreal::UObject* distance_slider_panel(std::uintptr_t mapWidget); // null without one
 
-std::int32_t child_count(RC::Unreal::UObject* panel);
-RC::Unreal::UObject* child_at(RC::Unreal::UObject* panel, std::int32_t index);
 // The game draws its labels over the legend, which shows once they are moved.
 void keep_legend_on_top(std::uintptr_t mapWidget) {
-    RC::Unreal::UObject* legend = nullptr;
-    auto* held = reinterpret_cast<RC::Unreal::UObject*>(mapWidget)
-        ->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(STR("RootCanvas"));
-    auto* root = held ? *held : nullptr;
-    if (map_left_alone() || !root || !root->IsA(g_panelWidgetClass) || !g_canvasSlotSetZOrderFn ||
-        !read_at(mapWidget + g_along.legendOffset, legend) || !legend) return;
+    auto *root = map_part(mapWidget, STR("RootCanvas")), *legend = map_part(mapWidget, STR("LegendPanel"));
+    if (map_left_alone() || !legend) return;
     RC::Unreal::UObject* legendSlot = nullptr;
     std::int32_t own = 0, highest = std::numeric_limits<std::int32_t>::min();
-    for (std::int32_t i = 0; i < child_count(root); ++i) {
-        auto* child = child_at(root, i);
-        RC::Unreal::UObject* slot = nullptr;
+    for (auto* child : children_of(root, 256)) {
+        auto* slot = canvas_slot_of(child);
         std::int32_t order = 0;
-        if (!child || !read_at(reinterpret_cast<std::uintptr_t>(child) + g_layout.widgetSlot, slot) || !slot ||
-            !slot->IsA(g_canvasSlotClass) ||
-            !read_at(reinterpret_cast<std::uintptr_t>(slot) + g_layout.slotZOrder, order)) continue;
+        if (!slot || !read_at(reinterpret_cast<std::uintptr_t>(slot) + g_layout.slotZOrder, order)) continue;
         if (child == legend) { legendSlot = slot; own = order; }
         else highest = std::max(highest, order);
     }
@@ -2719,9 +2297,10 @@ struct NamePlace {
     std::vector<NameGap> parts() const {
         if (curve.empty()) return {whole};
         std::vector<NameGap> result;
+        result.reserve(curve.size());
         for (std::size_t i = 1; i < curve.size(); ++i) {
             const Vector2D a = curve[i - 1], b = curve[i];
-            const double length = std::hypot(b.x - a.x, b.y - a.y);
+            const double length = distance(a, b);
             if (length < 1e-6) continue;
             // A little overlap closes the wedges on the outside of a bend.
             result.push_back({(a.x + b.x) / 2, (a.y + b.y) / 2, (b.x - a.x) / length,
@@ -2743,20 +2322,19 @@ struct NamePlace {
 };
 
 // Cover a rotated or curved name with overlapping discs, for overlap tests.
-std::vector<LabelDisc> name_discs(const NamePlace& place, const Vector2D& size) {
+LabelDiscs name_discs(const NamePlace& place, const Vector2D& size) {
     const double radius = size.y * 0.45;
     const NameGap& gap = place.whole;
     const double reach = std::max(0.0, size.x / 2 - radius);
     const int steps = std::max(1, static_cast<int>(std::ceil(reach * 2 / (radius * 1.5))));
-    std::vector<LabelDisc> result;
+    LabelDiscs result;
+    result.discs.reserve(static_cast<std::size_t>(steps) + 1);
     for (int i = 0; i <= steps; ++i) {
         const double along = -reach + reach * 2 * i / steps;
-        if (!place.curve.empty()) {
-            const Vector2D p = place.at(gap.halfLength + along);
-            result.push_back({p.x, p.y, radius});
-            continue;
-        }
-        result.push_back({gap.cx + gap.ux * along, gap.cy + gap.uy * along, radius});
+        const Vector2D p = place.curve.empty()
+            ? Vector2D{gap.cx + gap.ux * along, gap.cy + gap.uy * along}
+            : place.at(gap.halfLength + along);
+        result.add({p.x, p.y, radius});
     }
     return result;
 }
@@ -2765,13 +2343,19 @@ std::vector<LabelDisc> name_discs(const NamePlace& place, const Vector2D& size) 
 // other lines running through it.
 class LineMap {
 public:
-    LineMap(const std::vector<StrokePath>& strokes, const std::optional<LabelBox>& area) {
+    // `area` is the part of the map where names can be.
+    void build(const std::vector<StrokePath>& strokes, const std::optional<LabelBox>& area) {
+        constexpr double kMargin = 64.0; // names reach this far out of the area at most
+        const LabelBox wide = area ? LabelBox{area->left - kMargin, area->top - kMargin,
+                                              area->right + kMargin, area->bottom + kMargin}
+                                   : LabelBox{-1e18, -1e18, 1e18, 1e18};
+        m_unsorted.clear();
+        LabelBox used = kNoBox;
         for (const auto& stroke : strokes) {
             double along = 0.0;
             for (std::size_t i = 1; i < stroke.points.size(); ++i) {
                 const Vector2D a = stroke.points[i - 1], b = stroke.points[i];
-                const double length = std::hypot(b.x - a.x, b.y - a.y);
-                const double start = along;
+                const double length = distance(a, b), start = along;
                 along += length;
                 if (!stroke.visible[i - 1] && !stroke.visible[i]) continue;
                 if (area && (std::max(a.x, b.x) < area->left || std::min(a.x, b.x) > area->right ||
@@ -2782,26 +2366,37 @@ public:
                     const double t = (k + 0.5) / steps;
                     const Sample sample{a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t,
                                         start + length * t, &stroke};
-                    m_cells[key(cell(sample.x), cell(sample.y))].push_back(sample);
+                    if (sample.x < wide.left || sample.x > wide.right ||
+                        sample.y < wide.top || sample.y > wide.bottom) continue;
+                    used = joined(used, {sample.x, sample.y, sample.x, sample.y});
+                    m_unsorted.push_back(sample);
                 }
             }
         }
+        // Sort them by the square of the map they are in.
+        m_corner = {used.left, used.top};
+        m_columns = m_unsorted.empty() ? 1 : cell(used.right - used.left, kMostCells) + 1;
+        m_rows = m_unsorted.empty() ? 1 : cell(used.bottom - used.top, kMostCells) + 1;
+        m_starts.assign(static_cast<std::size_t>(m_columns * m_rows) + 1, 0);
+        for (const auto& sample : m_unsorted) ++m_starts[index_of(sample)];
+        for (std::size_t i = 1; i < m_starts.size(); ++i) m_starts[i] += m_starts[i - 1];
+        m_samples.resize(m_unsorted.size());
+        for (const auto& sample : m_unsorted) m_samples[--m_starts[index_of(sample)]] = sample;
     }
 
     // Length of line inside a name's area, leaving out the part of its own
     // trail that the name replaces (from `from` to `to` along that trail).
     double inside(const NameGap& gap, const StrokePath& own, double from, double to) const {
-        const double ex = gap.halfLength * std::abs(gap.ux) + gap.halfHeight * std::abs(gap.uy);
-        const double ey = gap.halfLength * std::abs(gap.uy) + gap.halfHeight * std::abs(gap.ux);
+        const LabelBox box = box_around(gap);
+        const int left = column(box.left), right = column(box.right);
         int count = 0;
-        for (int cy = cell(gap.cy - ey); cy <= cell(gap.cy + ey); ++cy) {
-            for (int cx = cell(gap.cx - ex); cx <= cell(gap.cx + ex); ++cx) {
-                const auto found = m_cells.find(key(cx, cy));
-                if (found == m_cells.end()) continue;
-                for (const auto& sample : found->second) {
-                    if (sample.stroke == &own && sample.along >= from && sample.along <= to) continue;
-                    if (inside_gap(gap, sample.x, sample.y, 0.0)) ++count;
-                }
+        for (int y = row(box.top); y <= row(box.bottom); ++y) {
+            // The squares of a row follow each other.
+            const auto end = m_starts[static_cast<std::size_t>(y * m_columns + right) + 1];
+            for (auto i = m_starts[static_cast<std::size_t>(y * m_columns + left)]; i < end; ++i) {
+                const auto& sample = m_samples[i];
+                if (sample.stroke == &own && sample.along >= from && sample.along <= to) continue;
+                if (inside_gap(gap, sample.x, sample.y, 0.0)) ++count;
             }
         }
         return count * kStep;
@@ -2809,15 +2404,20 @@ public:
 
 private:
     static constexpr double kStep = 4.0, kCell = 32.0;
+    static constexpr int kMostCells = 255; // the last one takes everything beyond
     struct Sample { double x, y, along; const StrokePath* stroke; };
-    static int cell(double v) {
-        return static_cast<int>(std::floor(std::clamp(v, -1e6, 1e6) / kCell));
+    static int cell(double v, int last) {
+        return static_cast<int>(std::clamp(v / kCell, 0.0, static_cast<double>(last)));
     }
-    static std::uint64_t key(int x, int y) {
-        return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
-               static_cast<std::uint32_t>(y);
+    int column(double x) const { return cell(x - m_corner.x, m_columns - 1); }
+    int row(double y) const { return cell(y - m_corner.y, m_rows - 1); }
+    std::size_t index_of(const Sample& sample) const {
+        return static_cast<std::size_t>(row(sample.y) * m_columns + column(sample.x));
     }
-    std::unordered_map<std::uint64_t, std::vector<Sample>> m_cells;
+    Vector2D m_corner{};
+    int m_columns = 1, m_rows = 1;
+    std::vector<Sample> m_unsorted, m_samples;
+    std::vector<std::uint32_t> m_starts; // of each square in m_samples, and the end
 };
 
 enum class AlongResult { Placed, TooShort, NoRoom, Crowded };
@@ -2827,7 +2427,7 @@ enum class AlongResult { Placed, TooShort, NoRoom, Crowded };
 struct AlongSurroundings {
     std::optional<LabelBox> viewport;
     std::vector<LabelBox> boxes;   // labels that keep the game's position
-    std::vector<LabelDisc> discs;  // names already placed along a trail
+    std::vector<LabelDiscs> names; // already placed along a trail
     std::function<const LineMap&()> lines;
 };
 
@@ -2837,7 +2437,7 @@ struct SmoothLine {
     std::vector<Vector2D> points;
     std::vector<double> along; // distance along the real line
     std::vector<double> off;   // distance from the real line
-    std::vector<unsigned char> visible;
+    std::vector<std::uint8_t> visible;
 };
 
 SmoothLine smooth_line(const StrokePath& stroke, double length, double reach) {
@@ -2846,12 +2446,13 @@ SmoothLine smooth_line(const StrokePath& stroke, double length, double reach) {
     SmoothLine line;
     std::vector<Vector2D> real;
     real.reserve(count + 1);
+    line.along.reserve(count + 1);
+    line.visible.reserve(count + 1);
+    line.off.reserve(count + 1);
     std::size_t segment = 1;
     double start = 0.0;
     const auto& path = stroke.points;
-    const auto segment_length = [&] {
-        return std::hypot(path[segment].x - path[segment - 1].x, path[segment].y - path[segment - 1].y);
-    };
+    const auto segment_length = [&] { return distance(path[segment - 1], path[segment]); };
     double size = segment_length();
     for (std::size_t i = 0; i <= count; ++i) {
         const double s = step * static_cast<double>(i);
@@ -2868,8 +2469,8 @@ SmoothLine smooth_line(const StrokePath& stroke, double length, double reach) {
     }
     line.points = real;
     const auto window = static_cast<std::size_t>(std::max(1.0, reach / step));
+    std::vector<Vector2D> sum(count + 2);
     for (int pass = 0; pass < 2; ++pass) {
-        std::vector<Vector2D> sum(count + 2);
         for (std::size_t i = 0; i <= count; ++i)
             sum[i + 1] = {sum[i].x + line.points[i].x, sum[i].y + line.points[i].y};
         for (std::size_t i = 0; i <= count; ++i) {
@@ -2880,7 +2481,7 @@ SmoothLine smooth_line(const StrokePath& stroke, double length, double reach) {
         }
     }
     for (std::size_t i = 0; i <= count; ++i)
-        line.off.push_back(std::hypot(line.points[i].x - real[i].x, line.points[i].y - real[i].y));
+        line.off.push_back(distance(line.points[i], real[i]));
     return line;
 }
 
@@ -2896,23 +2497,22 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
     constexpr double kGoodLineEnd = 40.0;    // line that should remain beyond the name
     constexpr double kPreviousAdvantage = 0.25;
     const double half = size.x / 2 + kNameEndMargin;
-    const auto distances = [](const std::vector<Vector2D>& line) {
-        std::vector<double> result(line.size(), 0.0);
-        for (std::size_t i = 1; i < line.size(); ++i)
-            result[i] = result[i - 1] + std::hypot(line[i].x - line[i - 1].x,
-                                                   line[i].y - line[i - 1].y);
-        return result;
-    };
-    std::vector<double> distance = distances(stroke.points);
-    double length = distance.back();
+    if (around.viewport) { // a name has to be on the screen as a whole
+        LabelBox box = kNoBox;
+        for (const auto& p : stroke.points) box = joined(box, {p.x, p.y, p.x, p.y});
+        if (!overlap(box, *around.viewport)) return AlongResult::NoRoom;
+    }
+    std::vector<double> along; // of each point
+    distances_along(stroke.points, along);
+    double length = along.back();
     // Leave some line showing at both ends of the name.
     const auto too_short = [&] { return !std::isfinite(length) || length < half * 2 * 1.2; };
     if (too_short()) return AlongResult::TooShort;
     SmoothLine smooth;
     if (curved) {
         smooth = smooth_line(stroke, length, size.y * 0.8);
-        distance = distances(smooth.points);
-        length = distance.back();
+        distances_along(smooth.points, along);
+        length = along.back();
         if (too_short()) return AlongResult::TooShort;
     }
     const auto& path = curved ? smooth.points : stroke.points;
@@ -2927,8 +2527,8 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
             if (!visible[i] || (around.viewport &&
                 (p.x < around.viewport->left || p.x > around.viewport->right ||
                  p.y < around.viewport->top || p.y > around.viewport->bottom))) continue;
-            if (first < 0.0) first = distance[i];
-            last = distance[i];
+            if (first < 0.0) first = along[i];
+            last = along[i];
         }
         if (last - first > half * 2) {
             middle = (first + last) / 2;
@@ -2937,11 +2537,11 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
     }
 
     const auto point_at = [&](double s) -> Vector2D {
-        const auto upper = std::upper_bound(distance.begin(), distance.end(), s);
+        const auto upper = std::upper_bound(along.begin(), along.end(), s);
         const std::size_t i = std::clamp<std::size_t>(
-            static_cast<std::size_t>(upper - distance.begin()), 1, path.size() - 1);
-        const double step = distance[i] - distance[i - 1];
-        const double t = step > 1e-9 ? std::clamp((s - distance[i - 1]) / step, 0.0, 1.0) : 0.0;
+            static_cast<std::size_t>(upper - along.begin()), 1, path.size() - 1);
+        const double step = along[i] - along[i - 1];
+        const double t = step > 1e-9 ? std::clamp((s - along[i - 1]) / step, 0.0, 1.0) : 0.0;
         return {path[i - 1].x + (path[i].x - path[i - 1].x) * t,
                 path[i - 1].y + (path[i].y - path[i - 1].y) * t};
     };
@@ -2950,14 +2550,14 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
     // enough there. The score (lower is better) leaves out other map lines.
     const auto evaluate_straight = [&](double s) -> std::optional<Candidate> {
         const Vector2D a = point_at(s - half), b = point_at(s + half);
-        const double chord = std::hypot(b.x - a.x, b.y - a.y);
+        const double chord = distance(a, b);
         if (chord < half * 2 * 0.9) return std::nullopt;
         double ux = (b.x - a.x) / chord, uy = (b.y - a.y) / chord;
         double low = 0.0, high = 0.0;
         int inside = 0, covered = 0;
         for (std::size_t i = static_cast<std::size_t>(
-                 std::lower_bound(distance.begin(), distance.end(), s - half) - distance.begin());
-             i < path.size() && distance[i] <= s + half; ++i) {
+                 std::lower_bound(along.begin(), along.end(), s - half) - along.begin());
+             i < path.size() && along[i] <= s + half; ++i) {
             const double off = (path[i].y - a.y) * ux - (path[i].x - a.x) * uy;
             low = std::min(low, off);
             high = std::max(high, off);
@@ -2965,7 +2565,7 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
             if (!visible[i]) ++covered;
         }
         // Not where the line itself is left out.
-        if ((g_coveredLines == 1 || g_farLimit.on) && covered * 4 > inside) return std::nullopt;
+        if ((hides_covered() || g_farLimit.on) && covered * 4 > inside) return std::nullopt;
         const double bend = high - low;
         if (bend > size.y * kMaximumBend) return std::nullopt;
         const double shift = (low + high) / 2;
@@ -2993,17 +2593,25 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
         constexpr double kFurthestOff = 0.6;   // of the name's height, from the real line
         constexpr double kFurthestBack = -0.35; // a little past vertical
         const int steps = std::max(2, static_cast<int>(std::ceil(half * 2 / (size.y * 0.5))));
+        const double r = size.y / 2;
         std::vector<Vector2D> curve;
-        for (int i = 0; i <= steps; ++i) curve.push_back(point_at(s - half + half * 2 * i / steps));
+        curve.reserve(static_cast<std::size_t>(steps) + 1);
+        for (int i = 0; i <= steps; ++i) {
+            const Vector2D p = point_at(s - half + half * 2 * i / steps);
+            if (around.viewport && (p.x - r < around.viewport->left || p.x + r > around.viewport->right ||
+                                    p.y - r < around.viewport->top || p.y + r > around.viewport->bottom))
+                return std::nullopt;
+            curve.push_back(p);
+        }
         if (curve.back().x < curve.front().x) std::reverse(curve.begin(), curve.end());
         const Vector2D a = curve.front(), b = curve.back();
-        const double chord = std::hypot(b.x - a.x, b.y - a.y);
+        const double chord = distance(a, b);
         if (chord < half) return std::nullopt;
         const double ux = (b.x - a.x) / chord, uy = (b.y - a.y) / chord;
         double sharpest = 0.0, turned = 0.0, steep = 0.0, bow = 0.0, before = 0.0;
         for (std::size_t i = 1; i < curve.size(); ++i) {
             const double dx = curve[i].x - curve[i - 1].x, dy = curve[i].y - curve[i - 1].y;
-            const double step = std::hypot(dx, dy);
+            const double step = std::sqrt(dx * dx + dy * dy);
             // Never upside down, and never turning back on itself.
             if (step < 1e-6 || dx / step < kFurthestBack || (dx * ux + dy * uy) / step < 0.35)
                 return std::nullopt;
@@ -3017,23 +2625,16 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
             bow = std::max(bow, std::abs((curve[i].y - a.y) * ux - (curve[i].x - a.x) * uy));
         }
         if (sharpest > kSharpestTurn) return std::nullopt;
-        if (around.viewport) {
-            const double r = size.y / 2;
-            for (const auto& p : curve)
-                if (p.x - r < around.viewport->left || p.x + r > around.viewport->right ||
-                    p.y - r < around.viewport->top || p.y + r > around.viewport->bottom)
-                    return std::nullopt;
-        }
         double off = 0.0;
         int inside = 0, covered = 0;
         for (std::size_t i = static_cast<std::size_t>(
-                 std::lower_bound(distance.begin(), distance.end(), s - half) - distance.begin());
-             i < path.size() && distance[i] <= s + half; ++i) {
+                 std::lower_bound(along.begin(), along.end(), s - half) - along.begin());
+             i < path.size() && along[i] <= s + half; ++i) {
             off = std::max(off, smooth.off[i]);
             ++inside;
             if (!visible[i]) ++covered;
         }
-        if (off > size.y * kFurthestOff || ((g_coveredLines == 1 || g_farLimit.on) && covered * 4 > inside))
+        if (off > size.y * kFurthestOff || ((hides_covered() || g_farLimit.on) && covered * 4 > inside))
             return std::nullopt;
         const double lineEnd = std::min(s - half, length - s - half);
         const double score = 1.6 * sharpest + 0.25 * turned + 0.5 * off / size.y
@@ -3047,17 +2648,23 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
     };
     const auto evaluate = [&](double s) { return curved ? evaluate_curved(s) : evaluate_straight(s); };
     const auto blocked = [&](const NamePlace& g) {
-        for (const auto& own : name_discs(g, size)) {
-            for (const auto& box : around.boxes) {
+        const auto name = name_discs(g, size);
+        for (const auto& box : around.boxes) {
+            if (!overlap(name.area, box)) continue;
+            for (const auto& own : name.discs) {
                 const double dx = std::max({box.left - own.x, 0.0, own.x - box.right});
                 const double dy = std::max({box.top - own.y, 0.0, own.y - box.bottom});
                 if (dx * dx + dy * dy < own.radius * own.radius) return true;
             }
-            for (const auto& disc : around.discs) {
-                const double r = disc.radius + own.radius;
-                const double dx = disc.x - own.x, dy = disc.y - own.y;
-                if (dx * dx + dy * dy < r * r) return true;
-            }
+        }
+        for (const auto& other : around.names) {
+            if (!overlap(name.area, other.area)) continue;
+            for (const auto& own : name.discs)
+                for (const auto& disc : other.discs) {
+                    const double r = disc.radius + own.radius;
+                    const double dx = disc.x - own.x, dy = disc.y - own.y;
+                    if (dx * dx + dy * dy < r * r) return true;
+                }
         }
         return false;
     };
@@ -3075,8 +2682,8 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
     std::vector<Candidate> candidates;
     const int samples = std::clamp(static_cast<int>(length / 8.0), 8, 80);
     for (int i = 0; i <= samples; ++i) {
-        if (const auto c = evaluate(half + (length - half * 2) * i / samples))
-            candidates.push_back(*c);
+        if (auto c = evaluate(half + (length - half * 2) * i / samples))
+            candidates.push_back(std::move(*c));
     }
     if (candidates.empty() && !previous) return AlongResult::NoRoom;
     // A line crossing the name at right angles costs about 0.4.
@@ -3085,8 +2692,8 @@ AlongResult choose_along_position(const StrokePath& stroke, const Vector2D& size
         double from = c.s - half, to = c.s + half;
         if (curved) { // `lines` uses distances along the real line
             const auto real = [&](double s) {
-                const auto found = std::lower_bound(distance.begin(), distance.end(), s);
-                return smooth.along[std::min(static_cast<std::size_t>(found - distance.begin()),
+                const auto found = std::lower_bound(along.begin(), along.end(), s);
+                return smooth.along[std::min(static_cast<std::size_t>(found - along.begin()),
                                              smooth.along.size() - 1)];
             };
             from = real(from);
@@ -3142,55 +2749,11 @@ struct WorldApi {
     bool junctionsReady = false;
 } g_world;
 
-// The way down from the hub under the mouse: see "Easiest way down".
-struct WayDownPart {
-    bool bowl = false;
-    std::vector<Vector3D> line;
-    std::vector<double> along;
-    std::vector<std::pair<double, double>> ranges; // the parts of the line to ski
-    std::vector<Vector2D> projected;               // the line on the map
-
-    bool covers(const Vector2D& p) const {
-        if (bowl || projected.size() != line.size()) return true;
-        double best = std::numeric_limits<double>::infinity(), at = 0.0;
-        for (std::size_t i = 1; i < projected.size(); ++i) {
-            const Vector2D a = projected[i - 1], b = projected[i];
-            if (a.x > 1e11 || b.x > 1e11) continue;
-            const double dx = b.x - a.x, dy = b.y - a.y, length = dx * dx + dy * dy;
-            const double t = length > 1e-9
-                ? std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / length, 0.0, 1.0) : 0.0;
-            const double off = std::hypot(a.x + dx * t - p.x, a.y + dy * t - p.y);
-            if (off < best) { best = off; at = along[i - 1] + (along[i] - along[i - 1]) * t; }
-        }
-        return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
-            return at >= range.first - 100.0 && at <= range.second + 100.0; }); // within 1 m
-    }
-};
-struct WayEnd {
-    std::wstring name;   // the hub it goes to
-    double length = 0.0; // centimetres
-    int hardest = 0;     // 0 green, 1 blue, 2 red, 3 black
-    bool closed = false; // some of it is
-};
-struct WayDown {
-    bool active = false;
-    std::uintptr_t mapWidget = 0, layer = 0;
-    std::int32_t start = -1, goal = -1; // hubs
-    std::vector<WayEnd> ends;           // there may be a way to several hubs
-    std::size_t choice = 0;             // the one that is lit
-    std::unordered_map<std::int32_t, WayDownPart> parts; // by source-record index
-} g_wayDown;
-// Which of the ways from a hub is shown. They take turns while the mouse is on it.
-struct WayTurn {
-    std::int32_t start = -1;
-    std::size_t choice = 0;
-    std::chrono::steady_clock::time_point since{};
-} g_wayTurn;
-
 // The player camera as a simple perspective projection into map units.
 struct MapCamera {
     Vector3D origin{}, forward{}, right{}, up{};
     Vector2D centre{}, scale{}; // scale: map units per unit of tangent
+    bool operator==(const MapCamera&) const = default;
     static double dot(const Vector3D& a, const Vector3D& b) {
         return a.x * b.x + a.y * b.y + a.z * b.z;
     }
@@ -3218,7 +2781,7 @@ std::optional<MapCamera> map_camera(std::uintptr_t mapWidget) {
     Vector3D rotation{}; // pitch, yaw, roll in degrees
     manager.result->ProcessEvent(g_world.getCameraLocation, &camera.origin);
     manager.result->ProcessEvent(g_world.getCameraRotation, &rotation);
-    constexpr double kRadians = 3.14159265358979323846 / 180.0;
+    constexpr double kRadians = std::numbers::pi / 180.0; // in a degree
     const double sp = std::sin(rotation.x * kRadians), cp = std::cos(rotation.x * kRadians);
     const double sy = std::sin(rotation.y * kRadians), cy = std::cos(rotation.y * kRadians);
     const double sr = std::sin(rotation.z * kRadians), cr = std::cos(rotation.z * kRadians);
@@ -3246,11 +2809,58 @@ std::optional<MapCamera> map_camera(std::uintptr_t mapWidget) {
     return camera;
 }
 
+// The way down from the hub under the mouse: see "Easiest way down". A part of it is a
+// trail or bowl that it uses.
+struct WayDownPart {
+    bool bowl = false;
+    std::vector<Vector3D> line;
+    std::vector<double> along;
+    std::vector<std::pair<double, double>> ranges; // the parts of the line to ski
+    std::vector<Vector2D> projected;               // the line on the map
+
+    bool covers(const Vector2D& p) const {
+        if (bowl || projected.size() != line.size()) return true;
+        double best = std::numeric_limits<double>::infinity(), at = 0.0; // squared; along the line
+        for (std::size_t i = 1; i < projected.size(); ++i) {
+            const Vector2D a = projected[i - 1], b = projected[i];
+            if (a.x > 1e11 || b.x > 1e11) continue;
+            const double dx = b.x - a.x, dy = b.y - a.y, length = dx * dx + dy * dy;
+            const double t = length > 1e-9
+                ? std::clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / length, 0.0, 1.0) : 0.0;
+            const double x = a.x + dx * t - p.x, y = a.y + dy * t - p.y, off = x * x + y * y;
+            if (off < best) { best = off; at = along[i - 1] + (along[i] - along[i - 1]) * t; }
+        }
+        return std::any_of(ranges.begin(), ranges.end(), [&](const auto& range) {
+            return at >= range.first - 100.0 && at <= range.second + 100.0; }); // within 1 m
+    }
+};
+struct WayEnd {
+    std::wstring name;   // the hub it goes to
+    double length = 0.0; // centimetres
+    int hardest = 0;     // 0 green, 1 blue, 2 red, 3 black
+    bool closed = false; // some of it is
+};
+struct WayDown {
+    bool active = false;
+    std::uintptr_t mapWidget = 0, layer = 0;
+    std::int32_t start = -1, goal = -1; // hubs
+    std::vector<WayEnd> ends;           // there may be a way to several hubs
+    std::size_t choice = 0;             // the one that is lit
+    std::unordered_map<std::int32_t, WayDownPart> parts; // by source-record index
+    std::optional<MapCamera> camera;    // its lines on the map are projected with
+    std::uint64_t version = 0;          // of those
+} g_wayDown;
+// Which of the ways from a hub is shown. They take turns while the mouse is on it.
+struct WayTurn {
+    std::int32_t start = -1;
+    std::size_t choice = 0;
+    std::chrono::steady_clock::time_point since{};
+} g_wayTurn;
+
 // --- Shaded bowls -------------------------------------------------------------
-// The shaded styles leave out a bowl's line and fill its area instead. The game
-// never projects the outline itself, because the bowl's record holds the
-// centreline by then, so it is projected here with the player's camera, like
-// the game's own lines.
+// The shaded styles leave out a bowl's line and fill its area instead. The map's data
+// has the line down its middle in place of its outline, so the outline is projected
+// here, with the player's camera as for the game's own lines.
 //
 // The game's own area painter (used for terrain parks) is called with a small
 // placeholder, and its triangles are exchanged for the bowls' mesh on their way
@@ -3259,15 +2869,24 @@ std::optional<MapCamera> map_camera(std::uintptr_t mapWidget) {
 struct BowlRing {
     std::int32_t index = -1;
     std::vector<Vector3D> points;
+    bool operator==(const BowlRing&) const = default;
 };
 std::vector<BowlRing> g_bowlRings; // outlines of the replaced bowls
-// Terrain parks behind mountains. The game paints a park's area flat on the map,
-// so it showed through mountains, while the park's own trail line hides properly:
-// the game marks which points of every line are behind terrain. The area takes
-// those marks from the nearest point of a park trail.
+std::uint64_t g_bowlRingsVersion = 0; // changes with them
+// Terrain parks behind mountains. The game paints a park's area even where a mountain is
+// in front of it, but it marks which points of every line are behind terrain. The area
+// takes those marks from the nearest point of a park trail.
 std::unordered_set<std::int32_t> g_parkRecords; // the parks' trail records
 struct ParkLine { std::vector<Vector2D> points; std::vector<std::uint8_t> visible; };
 std::vector<ParkLine> g_parkLines; // where they are on the map now
+std::uint64_t g_parkLinesVersion = 0; // of g_mapLines; 0 = to be read again
+// What of a park's area is in sight, corner by corner. Kept until the lines change.
+struct AreaInSight {
+    std::vector<Vector2D> corners;
+    std::vector<float> strength; // 0 behind terrain
+    std::size_t hidden = 0;
+};
+std::vector<AreaInSight> g_areasInSight;
 thread_local const std::vector<float>* t_areaStrength = nullptr; // per corner, while one is drawn
 
 // The game's filled-area record.
@@ -3511,14 +3130,12 @@ using PaintStrokeLayerFn = std::int32_t(__fastcall*)(std::uintptr_t layer, std::
     std::uintptr_t geometry, std::uintptr_t culling, std::uintptr_t elementList,
     std::int32_t layerId, std::uintptr_t style, bool parentEnabled);
 PaintStrokeLayerFn g_originalPaintStrokeLayer = nullptr;
-void* g_paintStrokeLayerAddress = nullptr;
 
 // FSlateDrawElement::MakeCustomVerts, which copies the arrays it is given.
 using MakeTrianglesFn = std::uintptr_t(__fastcall*)(std::uintptr_t elementList, std::uintptr_t layerId,
     std::uintptr_t resource, std::uintptr_t vertices, std::uintptr_t indices, std::uintptr_t a6,
     std::uintptr_t a7, std::uintptr_t a8, std::uintptr_t a9, std::uintptr_t a10);
 MakeTrianglesFn g_originalMakeTriangles = nullptr;
-void* g_makeTrianglesAddress = nullptr;
 
 // The mesh that replaces the triangles of the area being painted right now.
 struct PendingMesh {
@@ -3526,10 +3143,10 @@ struct PendingMesh {
     const AreaMesh* mesh;
     std::uintptr_t geometry;
     float strength;
-    const std::unordered_set<std::int32_t>* lit; // highlighted trails, if any are
+    const TrailSet* lit; // highlighted trails, if any are
 };
 thread_local const PendingMesh* t_pendingMesh = nullptr;
-std::atomic<unsigned int> g_meshLogs{0};
+int g_meshLogs = 0;
 
 std::uintptr_t __fastcall hooked_make_triangles(std::uintptr_t elementList, std::uintptr_t layerId,
         std::uintptr_t resource, std::uintptr_t vertices, std::uintptr_t indices, std::uintptr_t a6,
@@ -3575,7 +3192,7 @@ std::uintptr_t __fastcall hooked_make_triangles(std::uintptr_t elementList, std:
         valid = std::abs(expected[0] - position[0]) < 0.5f && std::abs(expected[1] - position[1]) < 0.5f;
     }
     const auto& mesh = *pending->mesh;
-    if (g_meshLogs.fetch_add(1) < 3)
+    if (g_meshLogs++ < 3)
         write_status("SHADE mesh: layout=" + std::string(valid ? "ok" : "unexpected") +
                      " corners=" + std::to_string(mesh.points.size()) +
                      " triangles=" + std::to_string(mesh.indices.size() / 3));
@@ -3604,42 +3221,52 @@ std::uintptr_t __fastcall hooked_make_triangles(std::uintptr_t elementList, std:
 
 PaintAreaFn g_originalPaintArea = nullptr;
 
+// Each corner of a park's area is in sight if the nearest point of a park trail is.
+// Null if the corners cannot be read.
+const AreaInSight* area_in_sight(const MapArea& area) {
+    constexpr double kFurthest = 400.0; // further from every park trail, it is left alone
+    const auto count = static_cast<std::size_t>(area.num);
+    const std::size_t bytes = count * sizeof(Vector2D);
+    for (const auto& known : g_areasInSight)
+        if (known.corners.size() == count && same_bytes(known.corners.data(), area.points, bytes)) return &known;
+    AreaInSight sight{std::vector<Vector2D>(count), std::vector<float>(count, 1.f)};
+    if (!safe_copy(sight.corners.data(), reinterpret_cast<const void*>(area.points), bytes)) return nullptr;
+    for (std::size_t i = 0; i < count; ++i) {
+        double best = kFurthest;
+        for (const auto& line : g_parkLines)
+            for (std::size_t k = 0; k < line.points.size(); ++k) {
+                const double d = distance(line.points[k], sight.corners[i]);
+                if (d < best) { best = d; sight.strength[i] = line.visible[k] ? 1.f : 0.f; }
+            }
+        if (sight.strength[i] == 0.f) ++sight.hidden;
+    }
+    if (g_areasInSight.size() >= 256) g_areasInSight.clear();
+    return &g_areasInSight.emplace_back(std::move(sight));
+}
+
 // The game's own areas: left out when all of one is behind terrain, and faded
 // where its corners are.
 void __fastcall hooked_paint_area(std::uintptr_t elementList, std::int32_t layerId,
                                   std::uintptr_t geometry, const MapArea* area, float opacity) {
     const auto original = [&] { g_originalPaintArea(elementList, layerId, geometry, area, opacity); };
-    if (t_pendingMesh || !area || (g_coveredLines != 1 && !g_farLimit.on)) return original();
+    if (t_pendingMesh || !area || (!hides_covered() && !g_farLimit.on)) return original();
     if (g_parkLines.empty() || area->num < 1 || area->num > 4096) return original();
-    std::vector<Vector2D> corners(static_cast<std::size_t>(area->num));
-    if (!safe_copy(corners.data(), reinterpret_cast<const void*>(area->points), corners.size() * sizeof(Vector2D)))
-        return original();
-    constexpr double kFurthest = 400.0; // further from every park trail, it is left alone
-    std::vector<float> strength(corners.size(), 1.f);
-    std::size_t hidden = 0;
-    for (std::size_t i = 0; i < corners.size(); ++i) {
-        double best = kFurthest;
-        for (const auto& line : g_parkLines)
-            for (std::size_t k = 0; k < line.points.size(); ++k) {
-                const double d = std::hypot(line.points[k].x - corners[i].x, line.points[k].y - corners[i].y);
-                if (d < best) { best = d; strength[i] = line.visible[k] ? 1.f : 0.f; }
-            }
-        if (strength[i] == 0.f) ++hidden;
-    }
-    if (hidden == 0) return original();
+    const auto* sight = area_in_sight(*area);
+    if (!sight || sight->hidden == 0) return original();
     // A park mostly behind terrain goes. Otherwise the corners out of sight fade,
     // and its dashed edge, which the painter draws by itself, fades as a whole.
-    if (hidden * 2 >= corners.size()) return;
-    t_areaStrength = &strength;
+    const std::size_t count = sight->corners.size();
+    if (sight->hidden * 2 >= count) return;
+    t_areaStrength = &sight->strength;
     g_originalPaintArea(elementList, layerId, geometry, area,
-                        opacity * static_cast<float>(corners.size() - hidden) / static_cast<float>(corners.size()));
+                        opacity * static_cast<float>(count - sight->hidden) / static_cast<float>(count));
     t_areaStrength = nullptr;
 }
 
 // Draw a mesh through the game's area painter, with a placeholder for it to fill.
 void paint_mesh(std::uintptr_t elementList, std::int32_t layerId, std::uintptr_t geometry,
                 const AreaMesh& mesh, const std::array<float, 4>& color, float strength,
-                const std::unordered_set<std::int32_t>* lit = nullptr) {
+                const TrailSet* lit = nullptr) {
     if (mesh.indices.empty()) return;
     const Vector2D p = mesh.points.front();
     const std::array<Vector2D, 3> placeholder{{p, {p.x + 4.0, p.y}, {p.x, p.y + 4.0}}};
@@ -3671,7 +3298,7 @@ std::vector<Vector2D> project_ring(const std::vector<Vector3D>& ring, const MapC
     return result;
 }
 
-std::atomic<unsigned int> g_shadePasses{0};
+int g_shadePasses = 0;
 
 // Where one stripe of the hatching is. Stripes keep their width at any zoom,
 // so they cannot be tied to the terrain exactly. Instead they are moved along
@@ -3705,13 +3332,13 @@ void update_shaded_bowls(std::uintptr_t mapWidget, std::uintptr_t layer,
     g_shadedAreas.clear();
     g_shadedLayer = layer;
     const bool hatched = g_strokeStyle == StrokeStyle::Hatched;
-    const auto fixedColour = static_cast<std::size_t>(g_areaColour.load());
+    const auto fixedColour = static_cast<std::size_t>(g_areaColour);
     const bool byDifficulty = fixedColour >= kAreaColours.size();
     std::vector<SoftRing> softRings;
     std::vector<std::pair<std::int32_t, Vector2D>> centres;
     if (!g_originalPaintStrokeLayer || !g_paintArea || g_bowlRings.empty()) return;
     const auto camera = map_camera(mapWidget);
-    const bool log = g_shadePasses.fetch_add(1) < 6;
+    const bool log = g_shadePasses++ < 6;
     if (!camera) {
         if (log) write_status("SHADE: camera unavailable");
         return;
@@ -3754,8 +3381,8 @@ void update_shaded_bowls(std::uintptr_t mapWidget, std::uintptr_t layer,
             ++outside;
             continue;
         }
-        // The game's own line has to pass through the area projected here. If
-        // it does not, the two projections disagree: do not draw nonsense.
+        // The game's own line has to pass through the area projected here. If it does
+        // not, the area is at the wrong place and is left out.
         const auto& check = path.points[path.points.size() / 2];
         constexpr double kTolerance = 12.0;
         if (check.x < box.left - kTolerance || check.x > box.right + kTolerance ||
@@ -3809,11 +3436,10 @@ void update_shaded_bowls(std::uintptr_t mapWidget, std::uintptr_t layer,
 // which hooked_paint_stroke_layer then draws on.
 enum class LegendSample { Ungroomed, Night, Bowl };
 std::unordered_map<std::uintptr_t, LegendSample> g_legendSamples; // by sample widget
-std::atomic<unsigned int> g_legendPasses{0};
+int g_legendPasses = 0;
 
 using BuildLegendFn = void(__fastcall*)(std::uintptr_t mapWidget);
 BuildLegendFn g_originalBuildLegend = nullptr;
-void* g_buildLegendAddress = nullptr;
 using AddLegendRowFn = void(__fastcall*)(std::uintptr_t mapWidget, std::uintptr_t sample,
                                          const RC::Unreal::FText* label, std::uint8_t kind,
                                          std::uint8_t difficulty);
@@ -3823,13 +3449,13 @@ using MakeLegendSampleFn = std::uintptr_t(__fastcall*)(std::uintptr_t mapWidget,
 MakeLegendSampleFn g_makeLegendSample = nullptr;
 constexpr std::size_t kLegendRowCountOffset = 0x508, kHoveredLegendRowOffset = 0x510;
 constexpr std::size_t kLegendSourceOffset = 0x578; // weak pointer to the trail records
-// What the game's legend rows are for: 0 is a difficulty, 1 the lifts.
+// What the game's legend rows are for; 1 is the lifts.
+constexpr std::uint8_t kDifficultyRow = 0;
 constexpr std::uint8_t kClosedRow = 2, kTerrainParkRow = 3, kBusyRow = 4, kVeryBusyRow = 5;
 std::unordered_map<std::int32_t, LegendSample> g_legendRows; // by position in the game's list
 
 using HighlightLegendFn = void(__fastcall*)(std::uintptr_t mapWidget);
 HighlightLegendFn g_originalHighlightLegend = nullptr;
-void* g_highlightLegendAddress = nullptr;
 using ResolveWeakObjectFn = std::uintptr_t(__fastcall*)(std::uintptr_t weakPointer);
 ResolveWeakObjectFn g_resolveWeakObject = nullptr; // the game's own; null if the object is gone
 constexpr double kSampleWidth = 36.0, kSampleHeight = 14.0; // set by the game's row function
@@ -3875,12 +3501,12 @@ void __fastcall hooked_build_legend(std::uintptr_t mapWidget) {
             g_legendRows[before + added++] = kind;
             continue;
         }
-        // Without the highlight hook the mouse would pick out terrain parks here,
-        // so take the row off the game's list, which is only used for that.
+        // Without the highlight hook the mouse would pick out terrain parks here, so this
+        // takes the row off the game's list, which is only for that.
         safe_copy(reinterpret_cast<void*>(mapWidget + kLegendRowCountOffset), &before, sizeof(before));
     }
     order_legend_rows(mapWidget, before, own);
-    if (g_legendPasses.fetch_add(1) < 4)
+    if (g_legendPasses++ < 4)
         write_status("LEGEND: game_rows=" + std::to_string(before) +
                      " added=" + std::to_string(added) + "/" + std::to_string(rows.size()));
 }
@@ -3893,30 +3519,24 @@ bool legend_row_covers(LegendSample kind, std::int32_t index) {
                                        : !facts->groomed && !index_is_replaced_bowl(index);
 }
 
-// The game picks the trails to highlight for the legend row under the mouse. For
-// a terrain park row it takes every record with a non-zero number at +0x80. This
-// mod's rows are of that kind, and while the game looks through the records
-// those numbers say which trails the row stands for. They are put back at once.
+// The game picks the trails to highlight for the legend row under the mouse. For a terrain
+// park row it takes every record that says it is one. This mod's rows are of that kind, and
+// while the game looks through the records, those numbers say which trails the row stands
+// for. They are put back at once.
 void highlight_records(std::uintptr_t mapWidget, const std::function<bool(std::int32_t)>& covers) {
-    constexpr std::size_t kParkNumber = 0x80;
-    ArrayHeader records{};
-    const auto source = g_resolveWeakObject(mapWidget + kLegendSourceOffset);
+    const ArrayHeader records = source_records(g_resolveWeakObject(mapWidget + kLegendSourceOffset));
     std::vector<std::int32_t> saved;
-    if (source && read_at(source + 0x70, records) && records.data && records.num > 0 &&
-        records.num <= kMaxSourceRecords) {
-        for (std::int32_t i = 0; i < records.num; ++i) {
-            const auto number = records.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes + kParkNumber;
-            const std::int32_t covered = covers(i) ? 1 : 0;
-            std::int32_t before = 0;
-            if (!read_at(number, before) ||
-                !safe_copy(reinterpret_cast<void*>(number), &covered, sizeof(covered))) break;
-            saved.push_back(before);
-        }
+    for (std::int32_t i = 0; i < records.num; ++i) {
+        const auto number = source_record(records, i) + kSourceRecordParkOffset;
+        const std::int32_t covered = covers(i) ? 1 : 0;
+        std::int32_t before = 0;
+        if (!read_at(number, before) || !safe_copy(reinterpret_cast<void*>(number), &covered, sizeof(covered))) break;
+        saved.push_back(before);
     }
     g_originalHighlightLegend(mapWidget);
-    for (std::size_t i = 0; i < saved.size(); ++i)
-        safe_copy(reinterpret_cast<void*>(records.data + i * kSourceRecordBytes + kParkNumber),
-                  &saved[i], sizeof(saved[i]));
+    for (std::int32_t i = 0; i < std::ssize(saved); ++i)
+        safe_copy(reinterpret_cast<void*>(source_record(records, i) + kSourceRecordParkOffset),
+                  &saved[static_cast<std::size_t>(i)], sizeof(std::int32_t));
 }
 
 void __fastcall hooked_highlight_legend(std::uintptr_t mapWidget) {
@@ -3969,12 +3589,14 @@ AreaMesh sample_bowl_mesh(bool hatched, int part, int parts) {
 
 void paint_legend_sample(LegendSample kind, std::uintptr_t geometry, std::uintptr_t elementList,
                          std::int32_t layerId, float opacity) {
-    const std::vector<Vector2D> line{{3.0, kSampleHeight / 2}, {kSampleWidth - 3.0, kSampleHeight / 2}};
+    const std::array<Vector2D, 2> line{{{3.0, kSampleHeight / 2}, {kSampleWidth - 3.0, kSampleHeight / 2}}};
     constexpr float kThickness = 4.0f;
     if (kind == LegendSample::Ungroomed) {
-        if (g_originalPaintSymbol)
-            paint_dots(elementList, static_cast<std::uintptr_t>(layerId + 2), geometry, line,
-                       g_darkColor.data(), kThickness, opacity);
+        if (!g_originalPaintSymbol) return;
+        LineParts dots;
+        add_dots(line, kThickness, dots);
+        paint_dots(elementList, static_cast<std::uintptr_t>(layerId + 2), geometry, dots.points,
+                   g_darkColor.data(), kThickness, opacity);
         return;
     }
     if (kind == LegendSample::Night) {
@@ -4001,7 +3623,7 @@ void paint_legend_sample(LegendSample kind, std::uintptr_t geometry, std::uintpt
     patch.triangle(a, c, d);
     paint_mesh(elementList, layerId, geometry, patch, kSnow, opacity);
     std::vector<std::array<float, 4>> colours;
-    const auto fixedColour = static_cast<std::size_t>(g_areaColour.load());
+    const auto fixedColour = static_cast<std::size_t>(g_areaColour);
     if (fixedColour < kAreaColours.size()) colours.push_back(kAreaColours[fixedColour]);
     else colours.assign(g_bowlColours.begin(),
                         g_bowlColours.begin() + std::min<std::ptrdiff_t>(4, std::ssize(g_bowlColours)));
@@ -4014,86 +3636,72 @@ void paint_legend_sample(LegendSample kind, std::uintptr_t geometry, std::uintpt
                    colours[static_cast<std::size_t>(i)], opacity * (hatched ? kSampleStripe : kSoftFill));
 }
 
-// The trails the game highlights while the mouse is on a legend row or a name,
-// or nothing if all trails are shown normally. The set is an array of 12-byte
-// entries, each starting with a source index.
-bool g_highlightReadable = false;
-std::optional<std::unordered_set<std::int32_t>> highlighted_trails(std::uintptr_t layer) {
-    std::uint8_t active = 0;
-    ArrayHeader entries{};
-    if (!g_highlightReadable || !read_at(layer + 0x3A8, active) || active != 1 ||
-        !read_at(layer + 0x358, entries) || !entries.data || entries.num <= 0 ||
-        entries.num > kMaxSourceRecords) return std::nullopt;
-    std::unordered_set<std::int32_t> trails;
-    for (std::int32_t i = 0; i < entries.num; ++i) {
-        std::int32_t index = -1;
-        if (!read_at(entries.data + static_cast<std::uintptr_t>(i) * 12, index)) return std::nullopt;
-        trails.insert(index);
-    }
-    return trails;
-}
-
 // The painter draws the parts of a line behind terrain faintly, but the arrows and
-// end bars on them at full strength. While this exists, a map layer holds only the
-// parts to show, each as a line of its own. The original lines are not changed.
+// end bars on them at full strength. This works out what a map layer shows instead:
+// only the parts in sight, each as a line of its own.
 // Short covered stretches stay faint, so that a small bump does not break a line.
 // Longer ones are left out, and the line fades quickly where it goes out of sight.
-class LinesInSight {
+class ShownLines {
 public:
-    explicit LinesInSight(std::uintptr_t layer) {
+    // Returns false if the layer shows its lines as they are. Without a change since the
+    // last time, the result stays the same.
+    bool update(std::uintptr_t layer) {
         const bool way = g_wayDown.active && layer == g_wayDown.layer;
-        if ((g_coveredLines != 1 && !way && !g_farLimit.on) || !layer || !read_at(layer + 0x328, m_original) ||
-            !m_original.data || m_original.num < 1 || m_original.num > 16384 ||
-            m_original.max < m_original.num) return;
-        bool changed = false;
-        const bool faces = layer == g_lineFacingLayer &&
-                           g_lineFacing.size() == static_cast<std::size_t>(m_original.num);
-        const auto lit = faces ? highlighted_trails(layer) : std::nullopt;
-        for (std::int32_t i = 0; i < m_original.num; ++i) {
-            const auto address = m_original.data + static_cast<std::uintptr_t>(i) * sizeof(Record);
-            Record record{};
-            StrokePath path;
-            if (!read_at(address, record)) return;
-            const bool readable = read_stroke_path(address, path);
-            if (way && readable) {
-                const auto part = g_wayDown.parts.find(path.index);
-                if (part != g_wayDown.parts.end() && add_way_down(record, path, part->second)) {
-                    changed = true;
-                    continue;
-                }
-            }
-            if (readable && faces) {
-                const auto& facing = g_lineFacing[static_cast<std::size_t>(i)];
-                if (facing.index == path.index && !facing.points.empty()) {
-                    changed = true;
-                    add_facing(record, path, facing, lit && lit->count(path.index));
-                    continue;
-                }
-            }
-            if (!readable || g_coveredLines != 1 ||
-                std::all_of(path.visible.begin(), path.visible.end(), [](auto v) { return v != 0; })) {
-                m_records.push_back(record);
-                m_looks.push_back({});
+        State now;
+        now.covered = hides_covered();
+        if ((!now.covered && !way && !g_farLimit.on) || !read_stroke_list(layer, now.strokes)) return false;
+        const auto count = static_cast<std::size_t>(now.strokes.num);
+        const std::size_t bytes = count * sizeof(Record);
+        const bool map = layer == g_mapLines.layer && now.strokes == g_mapLines.strokes;
+        const bool faces = map && g_lineFacing.size() == count;
+        now.lines = map ? g_mapLines.version : 0;
+        now.way = way ? g_wayDown.version : 0;
+        if (faces) now.lit = highlighted_trails(layer);
+        if (map && now == m_state && m_source.size() == count &&
+            same_bytes(m_source.data(), now.strokes.data, bytes)) return m_changed;
+
+        m_changed = false;
+        m_source.resize(count);
+        if (!safe_copy(m_source.data(), reinterpret_cast<const void*>(now.strokes.data), bytes)) {
+            m_source.clear();
+            return false;
+        }
+        m_state = now;
+        m_records.clear();
+        m_looks.clear();
+        m_firsts.clear();
+        m_points.clear();
+        m_flags.clear();
+        StrokePath other; // a line of another layer
+        for (std::size_t i = 0; i < count; ++i) {
+            const Record& record = m_source[i];
+            if (!map) read_stroke_path(now.strokes.data + i * sizeof(Record), other);
+            const StrokePath& path = map ? g_mapLines.lines[i] : other;
+            if (!path.points.empty() &&
+                ((way && add_way_down(record, path)) ||
+                 (faces && add_facing(record, path, g_lineFacing[i])) ||
+                 (now.covered && add_parts(record, path.points, path.visible)))) {
+                m_changed = true;
                 continue;
             }
-            changed = true;
-            add_parts(record, path);
+            m_records.push_back(record);
+            m_looks.push_back({});
+            m_firsts.push_back(kGamesOwn);
         }
-        if (!changed) return;
-        m_address = layer + 0x328;
+        for (std::size_t i = 0; i < m_records.size(); ++i) {
+            if (m_firsts[i] == kGamesOwn) continue;
+            const auto points = reinterpret_cast<std::uintptr_t>(m_points.data() + m_firsts[i]);
+            const auto flags = reinterpret_cast<std::uintptr_t>(m_flags.data() + m_firsts[i]);
+            std::memcpy(m_records[i].data(), &points, sizeof(points));
+            std::memcpy(m_records[i].data() + 0x10, &flags, sizeof(flags));
+        }
+        return m_changed;
+    }
+
+    ArrayHeader list() const {
         const auto size = static_cast<std::int32_t>(m_records.size());
-        const ArrayHeader mine{size ? reinterpret_cast<std::uintptr_t>(m_records.data()) : 0, size, size};
-        std::memcpy(reinterpret_cast<void*>(m_address), &mine, sizeof(mine));
-        m_outer = g_linesInSight;
-        g_linesInSight = this;
+        return {size ? reinterpret_cast<std::uintptr_t>(m_records.data()) : 0, size, size};
     }
-    ~LinesInSight() {
-        if (!m_address) return;
-        g_linesInSight = m_outer;
-        std::memcpy(reinterpret_cast<void*>(m_address), &m_original, sizeof(m_original));
-    }
-    LinesInSight(const LinesInSight&) = delete;
-    LinesInSight& operator=(const LinesInSight&) = delete;
 
     // How to paint the record that a colour belongs to.
     PartLook look(std::uintptr_t colorPtr) const {
@@ -4104,107 +3712,104 @@ public:
     }
 
 private:
-    using Record = std::array<std::byte, 72>;
+    using Record = std::array<std::byte, kStrokeBytes>;
+    using Visible = std::span<const std::uint8_t>;
+    static constexpr std::size_t kStartBar = 0x34, kEndBar = 0x35, kGamesOwn = ~std::size_t{0};
 
-    void add(const Record& record, std::vector<Vector2D> points, std::vector<std::uint8_t> flags,
-             PartLook look, bool startBar, bool endBar) {
+    static bool out_of_sight(std::uint8_t visible) { return visible == 0; }
+
+    static Record without_bars(Record record, bool start, bool end) {
+        if (start) record[kStartBar] = std::byte{0};
+        if (end) record[kEndBar] = std::byte{0};
+        return record;
+    }
+
+    // Adds a line. Without `visible`, all of it is in sight.
+    void add(const Record& record, PathView points, Visible visible, PartLook look) {
         if (points.size() < 2) return;
-        flags.resize(points.size(), 1); // one per point
         const auto size = static_cast<std::int32_t>(points.size());
-        const auto& keptPoints = m_points.emplace_back(std::move(points));
-        const auto& keptFlags = m_flags.emplace_back(std::move(flags));
-        const ArrayHeader pointView{reinterpret_cast<std::uintptr_t>(keptPoints.data()), size, size};
-        const ArrayHeader flagView{reinterpret_cast<std::uintptr_t>(keptFlags.data()), size, size};
-        Record part = record;
-        std::memcpy(part.data(), &pointView, sizeof(pointView));
-        std::memcpy(part.data() + 0x10, &flagView, sizeof(flagView));
-        if (!startBar) part[0x34] = std::byte{0};
-        if (!endBar) part[0x35] = std::byte{0};
+        const ArrayHeader list{0, size, size}; // the address is filled in at the end
+        Record& part = m_records.emplace_back(record);
+        std::memcpy(part.data(), &list, sizeof(list));
+        std::memcpy(part.data() + 0x10, &list, sizeof(list));
         if (look.edge) // no dashes, arrows or symbols on these few pixels
             for (const std::size_t offset : {0x3C, 0x3D, 0x3E, 0x3F}) part[offset] = std::byte{0};
-        m_records.push_back(part);
         look.strength *= m_strength;
         m_looks.push_back(look);
+        m_firsts.push_back(m_points.size());
+        m_points.insert(m_points.end(), points.begin(), points.end());
+        if (visible.empty()) m_flags.resize(m_points.size(), 1);
+        else m_flags.insert(m_flags.end(), visible.begin(), visible.end());
+    }
+
+    void add_piece(const Record& record, PathView points, Visible visible, float strength) {
+        m_strength = strength;
+        if (!m_state.covered || !add_parts(record, points, visible)) add(record, points, visible, {});
+        m_strength = 1.f;
     }
 
     // The game highlights whole trails. Fade the parts that the way down leaves out.
     // Returns false if it takes in the whole line.
-    bool add_way_down(const Record& record, const StrokePath& path, const WayDownPart& part) {
+    bool add_way_down(const Record& record, const StrokePath& path) {
         constexpr float kFaded = 0.25f; // as the game fades other lines
-        const std::size_t count = path.points.size();
-        std::vector<bool> lit;
-        for (std::size_t i = 1; i < count; ++i)
-            lit.push_back(part.covers({(path.points[i - 1].x + path.points[i].x) / 2,
-                                       (path.points[i - 1].y + path.points[i].y) / 2}));
-        if (std::all_of(lit.begin(), lit.end(), [](bool v) { return v; })) return false;
-        for (std::size_t from = 0; from < lit.size();) {
-            std::size_t to = from;
-            while (to < lit.size() && lit[to] == lit[from]) ++to;
-            StrokePath piece = path;
-            piece.points.assign(path.points.begin() + from, path.points.begin() + to + 1);
-            piece.visible.assign(path.visible.begin() + from, path.visible.begin() + to + 1);
-            Record own = record;
-            if (from > 0) own[0x34] = std::byte{0};
-            if (to < lit.size()) own[0x35] = std::byte{0};
-            m_strength = lit[from] ? 1.f : kFaded;
-            if (g_coveredLines == 1 &&
-                std::any_of(piece.visible.begin(), piece.visible.end(), [](auto v) { return v == 0; }))
-                add_parts(own, piece);
-            else
-                add(own, piece.points, {piece.visible.begin(), piece.visible.end()}, {}, true, true);
-            from = to;
+        const auto found = g_wayDown.parts.find(path.index);
+        if (found == g_wayDown.parts.end()) return false;
+        const std::size_t last = path.points.size() - 1;
+        std::vector<std::uint8_t> lit(last);
+        for (std::size_t i = 0; i < last; ++i) {
+            const Vector2D a = path.points[i], b = path.points[i + 1];
+            lit[i] = found->second.covers({(a.x + b.x) / 2, (a.y + b.y) / 2});
         }
-        m_strength = 1.f;
+        if (std::all_of(lit.begin(), lit.end(), [](auto v) { return v != 0; })) return false;
+        for (std::size_t from = 0, to = 0; from < last; from = to) {
+            while (to < last && lit[to] == lit[from]) ++to;
+            add_piece(without_bars(record, from > 0, to < last),
+                      PathView(path.points).subspan(from, to - from + 1),
+                      Visible(path.visible).subspan(from, to - from + 1), lit[from] ? 1.f : kFaded);
+        }
         return true;
     }
 
     // Each stretch of the same step is a line of its own. A highlighted trail only
-    // fades at the slider's limit.
-    void add_facing(const Record& record, const StrokePath& path, const LineFacing& line, bool lit) {
+    // fades at the slider's limit. Returns false if the line does not fade.
+    bool add_facing(const Record& record, const StrokePath& path, const LineFacing& line) {
+        if (line.index != path.index || line.points.empty()) return false;
+        const bool lit = m_state.lit && m_state.lit->contains(path.index);
         const auto step = [&](std::size_t i) {
             return lit ? line.steps[i] / kFacingCodes * kFacingCodes : static_cast<int>(line.steps[i]);
         };
         const std::size_t last = line.points.size() - 1;
-        for (std::size_t from = 0; from < last;) {
-            std::size_t to = from + 1;
+        for (std::size_t from = 0, to = 1; from < last; from = to, to = from + 1) {
             while (to < last && step(to) == step(from)) ++to;
             const int facing = step(from) % kFacingCodes, limit = step(from) / kFacingCodes;
-            if (limit < kLimitSteps) {
-                StrokePath piece = path;
-                piece.points.clear();
-                piece.visible.clear();
-                for (std::size_t i = from; i <= to; ++i) {
-                    if (line.inserted[i] && i != from && i != to) continue;
-                    piece.points.push_back(line.points[i]);
-                    piece.visible.push_back(line.visible[i]);
-                }
-                Record own = record;
-                if (from > 0) own[0x34] = std::byte{0};
-                if (to < last) own[0x35] = std::byte{0};
-                m_strength = (1.f - (1.f - kFacingFaintest) * facing / kFacingSteps) *
-                             (1.f - static_cast<float>(limit) / kLimitSteps);
-                if (g_coveredLines == 1 &&
-                    std::any_of(piece.visible.begin(), piece.visible.end(), [](auto v) { return v == 0; }))
-                    add_parts(own, piece);
-                else
-                    add(own, piece.points, {piece.visible.begin(), piece.visible.end()}, {}, true, true);
+            if (limit >= kLimitSteps) continue;
+            m_path.clear();
+            m_visible.clear();
+            for (std::size_t i = from; i <= to; ++i) {
+                if (line.inserted[i] && i != from && i != to) continue;
+                m_path.push_back(line.points[i]);
+                m_visible.push_back(line.visible[i]);
             }
-            from = to;
+            add_piece(without_bars(record, from > 0, to < last), m_path, m_visible,
+                      (1.f - (1.f - kFacingFaintest) * facing / kFacingSteps) *
+                      (1.f - static_cast<float>(limit) / kLimitSteps));
         }
-        m_strength = 1.f;
+        return true;
     }
 
-    void add_parts(const Record& record, const StrokePath& path) {
+    // Splits a line that is partly behind terrain. Returns false if all of it is in sight.
+    bool add_parts(const Record& record, PathView points, Visible visible) {
         constexpr double kShort = 130.0, kLong = 170.0; // covered length: all faint, all hidden
         constexpr double kEdge = 18.0;                  // length of the fade at a ridge
         constexpr int kEdgeSteps = 6;
-        const auto& points = path.points;
+        if (std::none_of(visible.begin(), visible.end(), out_of_sight)) return false;
+        // Nothing in sight: leave out the whole line, however short.
+        if (std::all_of(visible.begin(), visible.end(), out_of_sight)) return true;
         const std::size_t count = points.size();
-        std::vector<double> along(count, 0.0);
-        for (std::size_t i = 1; i < count; ++i)
-            along[i] = along[i - 1] + std::hypot(points[i].x - points[i - 1].x,
-                                                 points[i].y - points[i - 1].y);
-        const auto between = [&](double from, double to) {
+        distances_along(points, m_along);
+        const auto& along = m_along;
+        const Record inner = without_bars(record, true, true);
+        const auto add_between = [&](double from, double to, PartLook look) {
             const auto at = [&](double s) -> Vector2D {
                 const auto next = std::clamp<std::size_t>(static_cast<std::size_t>(
                     std::upper_bound(along.begin(), along.end(), s) - along.begin()), 1, count - 1);
@@ -4213,11 +3818,11 @@ private:
                 return {points[next - 1].x + (points[next].x - points[next - 1].x) * t,
                         points[next - 1].y + (points[next].y - points[next - 1].y) * t};
             };
-            std::vector<Vector2D> result{at(from)};
+            m_edge.assign(1, at(from));
             for (std::size_t i = 0; i < count; ++i)
-                if (along[i] > from + 1e-6 && along[i] < to - 1e-6) result.push_back(points[i]);
-            result.push_back(at(to));
-            return result;
+                if (along[i] > from + 1e-6 && along[i] < to - 1e-6) m_edge.push_back(points[i]);
+            m_edge.push_back(at(to));
+            add(inner, m_edge, {}, look);
         };
         // Fade from the edge of what is in sight, `direction` along the line.
         const auto fade = [&](double edge, double direction, double room) {
@@ -4225,58 +3830,95 @@ private:
             if (!(step > 0.1)) return;
             for (int k = 0; k < kEdgeSteps; ++k) {
                 const double a = edge + direction * step * k, b = a + direction * step;
-                add(record, between(std::min(a, b), std::max(a, b)), {},
-                    {1.f - (k + 0.5f) / kEdgeSteps, true}, false, false);
+                add_between(std::min(a, b), std::max(a, b), {1.f - (k + 0.5f) / kEdgeSteps, true});
             }
         };
-        const auto flush = [&](std::size_t first, std::size_t last) { // both included
-            add(record, {points.begin() + first, points.begin() + last + 1},
-                {path.visible.begin() + first, path.visible.begin() + last + 1}, {},
-                first == 0 && path.visible.front(), last + 1 == count && path.visible.back());
+        const auto add_seen = [&](std::size_t first, std::size_t last) { // both included
+            add(without_bars(record, first > 0 || !visible.front(), last + 1 < count || !visible.back()),
+                points.subspan(first, last - first + 1), visible.subspan(first, last - first + 1), {});
         };
-        // Nothing in sight: leave out the whole line, however short.
-        const auto seen = [](std::uint8_t v) { return v != 0; };
-        if (std::none_of(path.visible.begin(), path.visible.end(), seen)) return;
         std::size_t partStart = 0;
         for (std::size_t i = 0; i < count;) {
-            if (path.visible[i]) { ++i; continue; }
+            if (visible[i]) { ++i; continue; }
             std::size_t end = i;
-            while (end < count && !path.visible[end]) ++end;
+            while (end < count && !visible[end]) ++end;
             // From the last point in sight before this stretch to the first after it.
             const bool before = i > 0, after = end < count;
             const std::size_t from = before ? i - 1 : 0, to = after ? end : count - 1;
             const double length = along[to] - along[from];
             if (length > kShort) {
                 const float faint = static_cast<float>(std::clamp((kLong - length) / (kLong - kShort), 0.0, 1.0));
-                if (before) flush(partStart, from);
+                if (before) add_seen(partStart, from);
                 if (faint > 0.f) { // nearly short: between faint and hidden
-                    add(record, {points.begin() + from, points.begin() + to + 1},
-                        std::vector<std::uint8_t>(to - from + 1, 0), {faint, false}, false, false);
+                    m_covered.assign(to - from + 1, 0);
+                    add(inner, points.subspan(from, to - from + 1), m_covered, {faint, false});
                 } else {
                     // No fade from a single point: there is no line to fade.
                     if (before && from > partStart) fade(along[from], 1.0, after ? length / 2 : length);
-                    if (after && to + 1 < count && path.visible[to + 1]) fade(along[to], -1.0, before ? length / 2 : length);
+                    if (after && to + 1 < count && visible[to + 1]) fade(along[to], -1.0, before ? length / 2 : length);
                 }
                 partStart = to;
             }
             i = end;
         }
         // The last part, unless the line ended in a stretch that was cut off.
-        if (partStart + 1 < count) flush(partStart, count - 1);
+        if (partStart + 1 < count) add_seen(partStart, count - 1);
+        return true;
     }
 
-    float m_strength = 1.f; // of the parts being added
-    std::uintptr_t m_address = 0;
-    const LinesInSight* m_outer = nullptr;
-    ArrayHeader m_original{};
+    struct State { // what the result depends on, besides the records
+        ArrayHeader strokes{};
+        std::uint64_t lines = 0, way = 0; // versions
+        bool covered = false;
+        std::optional<TrailSet> lit;
+        bool operator==(const State&) const = default;
+    } m_state;
+    std::vector<Record> m_source; // the layer's own records
+    bool m_changed = false;
+    // The records to show, each with a look and the place of its first point in m_points
+    // and m_flags, or kGamesOwn if it still has the game's points.
     std::vector<Record> m_records;
     std::vector<PartLook> m_looks;
-    std::deque<std::vector<Vector2D>> m_points;
-    std::deque<std::vector<std::uint8_t>> m_flags;
+    std::vector<std::size_t> m_firsts;
+    std::vector<Vector2D> m_points;
+    std::vector<std::uint8_t> m_flags;
+    float m_strength = 1.f; // of the parts being added
+    // Room to work in.
+    std::vector<Vector2D> m_path, m_edge;
+    std::vector<std::uint8_t> m_visible, m_covered;
+    std::vector<double> m_along;
+};
+
+// While this exists, a map layer holds the lines to show. The game's own are not changed.
+class LinesInSight {
+public:
+    explicit LinesInSight(std::uintptr_t layer) {
+        static ShownLines mapLines; // kept, as they often stay the same for many frames
+        ShownLines& lines = layer == g_mapStrokeLayer ? mapLines : m_own;
+        const auto address = layer + kLayerStrokesOffset;
+        if (!lines.update(layer) || !read_at(address, m_original)) return;
+        const ArrayHeader shown = lines.list();
+        std::memcpy(reinterpret_cast<void*>(address), &shown, sizeof(shown));
+        m_address = address;
+        m_outer = std::exchange(g_shownLines, &lines);
+    }
+    ~LinesInSight() {
+        if (!m_address) return;
+        g_shownLines = m_outer;
+        std::memcpy(reinterpret_cast<void*>(m_address), &m_original, sizeof(m_original));
+    }
+    LinesInSight(const LinesInSight&) = delete;
+    LinesInSight& operator=(const LinesInSight&) = delete;
+
+private:
+    std::uintptr_t m_address = 0;
+    ArrayHeader m_original{};
+    ShownLines m_own;
+    const ShownLines* m_outer = nullptr;
 };
 
 PartLook part_look(std::uintptr_t colorPtr) {
-    return g_linesInSight ? g_linesInSight->look(colorPtr) : PartLook{};
+    return g_shownLines ? g_shownLines->look(colorPtr) : PartLook{};
 }
 
 // The Painted look's sky: pale at the horizon, deepening to blue overhead, as on
@@ -4287,7 +3929,8 @@ struct PaintedSky {
     bool on = false;
     std::uintptr_t layer = 0;     // the stroke layer it is painted with
     AreaMesh pale, deep;          // pale everywhere, then deep blue fading in upwards
-    std::array<double, 8> key{};  // the view it was made for
+    MapCamera camera;             // the view it was made for
+    LabelBox view{};
     int logs = 0;
 } g_paintedSky;
 constexpr std::array<float, 4> kSkyPale{0.624f, 0.716f, 0.753f, 1.f}; // #CFDCE1, as the haze shows
@@ -4301,7 +3944,7 @@ constexpr std::uintptr_t kLayerPeaksOffset = 0x348;
 class PeaksInReach {
 public:
     explicit PeaksInReach(std::uintptr_t layer) {
-        if (!g_farLimit.on || !layer || layer != g_lineFacingLayer || g_peaksInstalled < 1 ||
+        if (!g_farLimit.on || !layer || layer != g_mapLines.layer || g_peaksInstalled < 1 ||
             !read_at(layer + kLayerPeaksOffset, m_original) || m_original.num != g_peaksInstalled) return;
         m_address = layer + kLayerPeaksOffset;
         const auto size = static_cast<std::int32_t>(g_shownPeaks.size());
@@ -4321,6 +3964,7 @@ private:
 std::int32_t __fastcall hooked_paint_stroke_layer(std::uintptr_t layer, std::uintptr_t args,
         std::uintptr_t geometry, std::uintptr_t culling, std::uintptr_t elementList,
         std::int32_t layerId, std::uintptr_t style, bool parentEnabled) {
+    if (layer == g_mapStrokeLayer) g_nextCutLine = 0;
     float opacity = 1.f; // the widget alpha the game applies to its own lines
     if (layer && layer == g_paintedSky.layer && g_paintedSky.on && read_at(style + 0xC, opacity)) {
         paint_mesh(elementList, layerId, geometry, g_paintedSky.pale, kSkyPale, opacity);
@@ -4344,21 +3988,30 @@ std::int32_t __fastcall hooked_paint_stroke_layer(std::uintptr_t layer, std::uin
 }
 
 // --- Trail register -----------------------------------------------------------
-// The map's records do not say how a trail is run. Match each one to the game's
-// trail register by name and, for repeated names, by where the trail starts.
-struct RegisteredTrail { std::int32_t id = -1; Vector3D start{}; bool groomed = false; bool night = false; float length = 0.f; };
+// The map's records do not say how a trail is run. Each one is matched to the game's trail
+// register by name and, for repeated names, by where the trail starts.
+struct RegisteredTrail {
+    std::int32_t id = -1;
+    Vector3D start{};
+    bool groomed = false, night = false;
+    float length = 0.f;
+};
+
+// One of the game's subsystems for the world that the map is of; 0 if there is none.
+std::uintptr_t world_subsystem(std::uintptr_t mapWidget, RC::Unreal::UClass* type) {
+    WorldSubsystemParams params{reinterpret_cast<RC::Unreal::UObject*>(mapWidget), type, nullptr};
+    if (type) g_world.subsystemLibrary->ProcessEvent(g_world.getSubsystem, &params);
+    return reinterpret_cast<std::uintptr_t>(params.result);
+}
 
 std::unordered_map<std::wstring, std::vector<RegisteredTrail>> read_trail_register(
         std::uintptr_t mapWidget) {
     std::unordered_map<std::wstring, std::vector<RegisteredTrail>> result;
-    if (!g_world.trailsReady) return result;
-    WorldSubsystemParams params{reinterpret_cast<RC::Unreal::UObject*>(mapWidget),
-                                g_world.trailMapClass, nullptr};
-    g_world.subsystemLibrary->ProcessEvent(g_world.getSubsystem, &params);
-    if (!params.result) return result;
+    const auto subsystem = g_world.trailsReady ? world_subsystem(mapWidget, g_world.trailMapClass) : 0;
+    if (!subsystem) return result;
     // TMap<int32, FTrailInfo>: sparse array data, then the allocation bits
     // (four inline words, or a heap pointer once there are more).
-    const auto map = reinterpret_cast<std::uintptr_t>(params.result) + g_world.trails;
+    const auto map = subsystem + g_world.trails;
     ArrayHeader slots{};
     std::array<std::uint32_t, 4> inlineBits{};
     std::uintptr_t heapBits = 0;
@@ -4382,7 +4035,7 @@ std::unordered_map<std::wstring, std::vector<RegisteredTrail>> read_trail_regist
         std::int32_t key = -1, id = -2;
         RegisteredTrail trail;
         std::uint8_t groomed = 0, night = 0;
-        // FTrailInfo starts with its own ID; a mismatch means a changed layout.
+        // FTrailInfo starts with its own ID; without that the layout is another one.
         if (!read_at(slot, key) || !read_at(info, id) || key != id ||
             !read_at(info + g_world.curveStart, trail.start) ||
             !read_at(info + g_world.groomed, groomed) || !read_at(info + g_world.night, night) ||
@@ -4392,14 +4045,13 @@ std::unordered_map<std::wstring, std::vector<RegisteredTrail>> read_trail_regist
         trail.night = night != 0;
         if (g_world.length && (!read_at(info + g_world.length, trail.length) ||
                                !std::isfinite(trail.length))) trail.length = 0.f;
-        const auto name = ftext_to_label_name(
-            reinterpret_cast<const RC::Unreal::FText*>(info + g_world.name));
-        if (!name.empty()) result[name].push_back(trail);
+        if (const auto name = plain_name(text_at(info + g_world.name)); !name.empty())
+            result[name].push_back(trail);
     }
     return result;
 }
 
-std::atomic<unsigned int> g_factPasses{0};
+int g_factPasses = 0;
 
 std::vector<Vector3D> slice_centerline(const std::vector<Vector3D>& ring);
 
@@ -4413,35 +4065,26 @@ double line_length(const std::vector<Vector3D>& line) {
 
 void refresh_trail_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
     g_trailFacts.clear();
-    ArrayHeader source{};
-    if (!mapWidget || !sourceContext || !read_at(sourceContext + 0x70, source) || !source.data ||
-        source.num < 1 || source.num > kMaxSourceRecords || source.max < source.num) return;
+    const ArrayHeader source = source_records(sourceContext);
+    if (!mapWidget || !source.num) return;
     const auto registered = read_trail_register(mapWidget);
     int trails = 0, matched = 0, ungroomed = 0, night = 0, uphill = 0;
     std::vector<TrailFacts> facts(static_cast<std::size_t>(source.num));
     for (int i = 0; i < source.num; ++i) {
-        const auto record = source.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes;
+        const auto record = source_record(source, i);
         auto& fact = facts[static_cast<std::size_t>(i)];
-        std::uint8_t shape = 0xFF, closed = 0;
-        ArrayHeader points{};
-        Vector3D first{}, last{};
-        if (!read_at(record, shape) || shape != 0 || !read_at(record + 24, points) ||
-            !read_at(record + 40, closed) || points.num < 2 || points.num > 16384 ||
-            points.max < points.num || !read_at(points.data, first) ||
-            !read_at(points.data + static_cast<std::uintptr_t>(points.num - 1) * sizeof(Vector3D),
-                     last)) continue;
+        std::uint8_t shape = 0xFF, ring = 0;
+        if (!read_at(record, shape) || shape != 0 || !read_at(record + kSourceRecordRingOffset, ring)) continue;
+        const auto line = record_points(record);
+        if (line.size() < 2) continue;
+        const Vector3D& first = line.front();
         ++trails;
         fact.trail = true;
-        fact.uphill = !closed && last.z > first.z; // a bowl's centreline runs downhill
+        fact.uphill = !ring && line.back().z > first.z; // the line down a bowl always runs downhill
         if (fact.uphill) ++uphill;
         read_at(record + kSourceRecordDifficultyOffset, fact.difficulty);
-        std::vector<Vector3D> line(static_cast<std::size_t>(points.num));
-        if (safe_copy(line.data(), reinterpret_cast<const void*>(points.data),
-                      line.size() * sizeof(Vector3D)))
-            fact.length = line_length(closed ? slice_centerline(line) : line);
-        const auto name = ftext_to_label_name(
-            reinterpret_cast<const RC::Unreal::FText*>(record + kSourceRecordNameOffset));
-        const auto found = registered.find(name);
+        fact.length = line_length(ring ? slice_centerline(line) : line);
+        const auto found = registered.find(plain_name(text_at(record + kSourceRecordNameOffset)));
         if (found == registered.end()) continue;
         const RegisteredTrail* best = nullptr;
         double bestDistance = std::numeric_limits<double>::infinity();
@@ -4453,13 +4096,13 @@ void refresh_trail_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
         fact.id = best->id;
         fact.groomed = best->groomed;
         fact.night = best->night;
-        if (!closed && best->length > 0.f) fact.length = best->length;
+        if (!ring && best->length > 0.f) fact.length = best->length;
         ++matched;
         if (!fact.groomed) ++ungroomed;
         if (fact.night) ++night;
     }
     g_trailFacts = std::move(facts);
-    if (g_factPasses.fetch_add(1) < 6)
+    if (g_factPasses++ < 6)
         write_status("TRAILS: registered_names=" + std::to_string(registered.size()) +
                      " on_map=" + std::to_string(trails) + " matched=" + std::to_string(matched) +
                      " ungroomed=" + std::to_string(ungroomed) + " night=" + std::to_string(night) +
@@ -4467,10 +4110,9 @@ void refresh_trail_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
 }
 
 // --- Map information ----------------------------------------------------------
-// What a printed piste map says beside its names: when each lift closes, what
-// there is at each area, and how much there is to ski at each difficulty. The
-// texts are added while the game makes its own labels, so it measures and
-// places them together.
+// What a printed piste map says beside its names: when each lift closes, what there is at
+// each hub, and how much there is to ski at each difficulty. The texts are added while the
+// game makes its own labels, so that it measures and places them together.
 using DistanceTextFn = void*(__fastcall*)(void* result, double centimetres);
 DistanceTextFn g_distanceText = nullptr; // the game's own, in the player's units
 using HourTextFn = void*(__fastcall*)(void* result, float hour);
@@ -4478,11 +4120,9 @@ HourTextFn g_hourText = nullptr;         // the game's own, in the player's cloc
 using MakeLiftLabelFn = std::uintptr_t(__fastcall*)(std::uintptr_t mapWidget,
                                                     std::uintptr_t item, bool showSymbol);
 MakeLiftLabelFn g_originalMakeLiftLabel = nullptr;
-void* g_makeLiftLabelAddress = nullptr;
-using MakeAreaLabelFn = std::uintptr_t(__fastcall*)(std::uintptr_t mapWidget, std::uintptr_t area,
-                                                    const RC::Unreal::FText* elevation);
-MakeAreaLabelFn g_originalMakeAreaLabel = nullptr;
-void* g_makeAreaLabelAddress = nullptr;
+using MakeHubLabelFn = std::uintptr_t(__fastcall*)(std::uintptr_t mapWidget, std::uintptr_t hub,
+                                                   const RC::Unreal::FText* elevation);
+MakeHubLabelFn g_originalMakeHubLabel = nullptr;
 
 struct InformationApi {
     bool textReady = false, liftsReady = false, buildingsReady = false;
@@ -4504,21 +4144,17 @@ struct InformationApi {
     std::size_t lifts = 0, buildings = 0;
     RC::Unreal::UFunction* getPlaceableId = nullptr;
     RC::Unreal::UFunction* getLocation = nullptr;
-    std::size_t openHour = 0, closeHour = 0, areaId = 0, capabilities = 0, preview = 0;
+    std::size_t openHour = 0, closeHour = 0, hubId = 0, capabilities = 0, preview = 0;
 } g_info;
 
 using Guid = std::array<std::uint64_t, 2>;
 std::map<Guid, float> g_liftClosing;             // by the lift's ID
-std::map<Guid, std::uint32_t> g_areaCapabilities; // by the area's ID
+std::map<Guid, std::uint32_t> g_hubCapabilities; // what its buildings offer, by the hub's ID
 std::vector<Vector3D> g_buildingPlaces;          // of all buildings with a purpose
-bool g_facilitiesKnown = false;                  // an area not in that list has no facilities
+bool g_facilitiesKnown = false;                  // then a hub that is not in that list has none
 std::vector<std::byte> g_symbolFont;             // from the current map's lift labels
-int g_liftTimesAdded = 0, g_areasSeen = 0, g_areasMarked = 0, g_signsRemoved = 0, g_peaksHidden = 0;
-std::atomic<unsigned int> g_informationPasses{0}, g_totalPasses{0};
-
-// Area records in the map's content: ID, then the corners of a bounding box.
-constexpr std::size_t kAreaRecordsOffset = 0x80, kAreaRecordBytes = 0x88;
-constexpr std::size_t kAreaBoxOffset = 0x10;
+int g_liftTimesAdded = 0, g_hubsSeen = 0, g_hubsMarked = 0, g_signsRemoved = 0, g_peaksHidden = 0;
+int g_informationPasses = 0, g_totalPasses = 0;
 
 struct FacilitySymbol { std::uint32_t capability; const wchar_t* symbol; };
 constexpr std::uint32_t kTicketOffice = 65536;
@@ -4533,24 +4169,52 @@ constexpr FacilitySymbol kFacilitySymbols[] = { // EBuildingCapability
     {256, L"\U0001F6CD"},    // shop: shopping bags
 };
 
-// Note when the lifts close and which buildings stand in which area.
+bool has_ticket_office(const Guid& hub) {
+    const auto found = g_hubCapabilities.find(hub);
+    return found != g_hubCapabilities.end() && (found->second & kTicketOffice);
+}
+
+bool has_ticket_office(std::uintptr_t hubRecord) {
+    Guid id{};
+    return read_at(hubRecord, id) && has_ticket_office(id);
+}
+
+struct Hub { Guid id{}; Vector3D low{}, high{}; std::wstring name; };
+
+// The hubs on the map in the game's order; none if one of them cannot be read.
+std::vector<Hub> read_hubs(std::uintptr_t sourceContext) {
+    const ArrayHeader records = hub_records(sourceContext);
+    std::vector<Hub> hubs(static_cast<std::size_t>(records.num));
+    for (std::int32_t i = 0; i < records.num; ++i) {
+        const auto record = hub_record(records, i);
+        auto& hub = hubs[static_cast<std::size_t>(i)];
+        if (!read_at(record, hub.id) || !read_at(record + kHubBoxOffset, hub.low) ||
+            !read_at(record + kHubBoxOffset + sizeof(Vector3D), hub.high)) return {};
+        hub.name = text_at(record + kHubNameOffset);
+    }
+    return hubs;
+}
+
+// Whether a place is in a hub's box or at most 20 m beside it.
+bool in_hub(const Hub& hub, const Vector3D& p) {
+    constexpr double kMargin = 2000.0;
+    return p.x >= hub.low.x - kMargin && p.x <= hub.high.x + kMargin &&
+           p.y >= hub.low.y - kMargin && p.y <= hub.high.y + kMargin;
+}
+
+// Notes when the lifts close and which buildings stand in which hub.
 void refresh_resort_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
     g_liftClosing.clear();
-    g_areaCapabilities.clear();
+    g_hubCapabilities.clear();
     g_buildingPlaces.clear();
     g_symbolFont.clear();
     g_facilitiesKnown = false;
-    g_liftTimesAdded = g_areasSeen = g_areasMarked = g_signsRemoved = g_peaksHidden = 0;
+    g_liftTimesAdded = g_hubsSeen = g_hubsMarked = g_signsRemoved = g_peaksHidden = 0;
     if (!mapWidget || !sourceContext || !(g_info.liftsReady || g_info.buildingsReady)) return;
-    WorldSubsystemParams params{reinterpret_cast<RC::Unreal::UObject*>(mapWidget),
-                                g_info.registryClass, nullptr};
-    g_world.subsystemLibrary->ProcessEvent(g_world.getSubsystem, &params);
-    if (!params.result) return;
-    const auto registry = reinterpret_cast<std::uintptr_t>(params.result);
+    const auto registry = world_subsystem(mapWidget, g_info.registryClass);
+    if (!registry) return;
     const auto each = [&](std::size_t offset, const auto& use) {
-        ArrayHeader list{};
-        if (!read_at(registry + offset, list) || !list.data || list.num < 1 || list.num > 16384 ||
-            list.max < list.num) return;
+        const ArrayHeader list = read_list(registry + offset, 16384);
         for (std::int32_t i = 0; i < list.num; ++i) {
             std::uintptr_t actor = 0;
             if (read_at(list.data + static_cast<std::uintptr_t>(i) * 8, actor) && actor) use(actor);
@@ -4567,81 +4231,57 @@ void refresh_resort_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext
         });
     }
     int buildings = 0, byId = 0, byPlace = 0;
-    ArrayHeader areas{};
-    struct Area { Guid id; Vector3D low, high; };
-    std::vector<Area> known;
-    if (g_info.buildingsReady &&
-        (g_areaFacilities == 1 || g_easiestWay == 1 || !map_left_alone()) &&
-        read_at(sourceContext + kAreaRecordsOffset, areas) && areas.data &&
-        areas.num > 0 && areas.num <= 1024 && areas.max >= areas.num) {
-        for (std::int32_t i = 0; i < areas.num; ++i) {
-            const auto record = areas.data + static_cast<std::uintptr_t>(i) * kAreaRecordBytes;
-            Area area{};
-            if (read_at(record, area.id) && read_at(record + kAreaBoxOffset, area.low) &&
-                read_at(record + kAreaBoxOffset + sizeof(Vector3D), area.high)) known.push_back(area);
-        }
+    std::vector<Hub> hubs;
+    if (g_info.buildingsReady && (g_hubFacilities == 1 || g_easiestWay == 1 || !map_left_alone()))
+        hubs = read_hubs(sourceContext);
+    if (!hubs.empty()) {
         each(g_info.buildings, [&](std::uintptr_t building) {
             std::uint8_t preview = 0;
             std::uint32_t capabilities = 0;
             Guid id{};
             if (!read_at(building + g_info.preview, preview) || preview ||
                 !read_at(building + g_info.capabilities, capabilities) || !capabilities ||
-                !read_at(building + g_info.areaId, id)) return;
+                !read_at(building + g_info.hubId, id)) return;
             ++buildings;
             Vector3D place{};
             reinterpret_cast<RC::Unreal::UObject*>(building)->ProcessEvent(g_info.getLocation, &place);
             g_buildingPlaces.push_back(place);
-            for (const auto& area : known) {
-                if (area.id != id) continue;
-                g_areaCapabilities[id] |= capabilities;
+            const auto own = std::find_if(hubs.begin(), hubs.end(), [&](const Hub& hub) { return hub.id == id; });
+            if (own != hubs.end()) {
+                g_hubCapabilities[id] |= capabilities;
                 ++byId;
                 return;
             }
-            // Not told its area: use the one it stands in, if any.
-            constexpr double kMargin = 2000.0; // 20 m
-            const Area* nearest = nullptr;
+            // It does not say which hub it belongs to: the one it stands in, if any.
+            const Hub* nearest = nullptr;
             double best = std::numeric_limits<double>::infinity();
-            for (const auto& area : known) {
-                if (!(place.x >= area.low.x - kMargin && place.x <= area.high.x + kMargin &&
-                      place.y >= area.low.y - kMargin && place.y <= area.high.y + kMargin)) continue;
-                const double distance = std::hypot(place.x - (area.low.x + area.high.x) / 2,
-                                                   place.y - (area.low.y + area.high.y) / 2);
-                if (distance < best) { best = distance; nearest = &area; }
+            for (const auto& hub : hubs) {
+                if (!in_hub(hub, place)) continue;
+                const double distance = std::hypot(place.x - (hub.low.x + hub.high.x) / 2,
+                                                   place.y - (hub.low.y + hub.high.y) / 2);
+                if (distance < best) { best = distance; nearest = &hub; }
             }
             if (!nearest) return;
-            g_areaCapabilities[nearest->id] |= capabilities;
+            g_hubCapabilities[nearest->id] |= capabilities;
             ++byPlace;
         });
         g_facilitiesKnown = buildings > 0;
     }
-    if (g_informationPasses.load() < 6)
+    if (g_informationPasses < 6)
         write_status("RESORT: lifts_with_closing_time=" + std::to_string(g_liftClosing.size()) +
-                     " buildings=" + std::to_string(buildings) + " areas=" +
-                     std::to_string(known.size()) + " placed_by_id=" + std::to_string(byId) +
+                     " buildings=" + std::to_string(buildings) + " hubs=" +
+                     std::to_string(hubs.size()) + " placed_by_id=" + std::to_string(byId) +
                      " placed_by_position=" + std::to_string(byPlace));
 }
 
 void report_map_information() {
-    if (g_informationPasses.fetch_add(1) < 6)
+    if (g_informationPasses++ < 6)
         write_status("INFORMATION: lift_times=" + std::to_string(g_liftTimesAdded) +
-                     " areas=" + std::to_string(g_areasSeen) +
-                     " areas_with_symbols=" + std::to_string(g_areasMarked) +
+                     " hubs=" + std::to_string(g_hubsSeen) +
+                     " hubs_with_symbols=" + std::to_string(g_hubsMarked) +
                      " signs_removed=" + std::to_string(g_signsRemoved) +
                      " altitude_markers_hidden=" + std::to_string(g_peaksHidden) +
                      " symbol_font=" + (g_symbolFont.empty() ? "missing" : "found"));
-}
-
-std::int32_t child_count(RC::Unreal::UObject* panel) {
-    std::int32_t count = 0;
-    if (panel && panel->IsA(g_panelWidgetClass)) panel->ProcessEvent(g_getChildrenCountFn, &count);
-    return count;
-}
-
-RC::Unreal::UObject* child_at(RC::Unreal::UObject* panel, std::int32_t index) {
-    if (index < 0 || index >= child_count(panel)) return nullptr;
-    GetPanelChildParams child{index, 0, nullptr};
-    panel->ProcessEvent(g_getChildAtFn, &child);
-    return child.result;
 }
 
 // The first text in a widget, or the first that is a symbol.
@@ -4649,15 +4289,15 @@ RC::Unreal::UObject* find_text(RC::Unreal::UObject* widget, bool symbol, int dep
     if (!widget || depth > 6) return nullptr;
     if (widget->IsA(g_textBlockClass)) {
         if (!symbol) return widget;
-        const auto text = ftext_to_label_name(
-            widget->GetValuePtrByPropertyNameInChain<RC::Unreal::FText>(STR("Text")));
+        const auto text = shown_text(widget);
         return !text.empty() && text.front() >= 0x2300 ? widget : nullptr;
     }
-    const auto count = std::min(child_count(widget), 16);
-    for (std::int32_t i = 0; i < count; ++i)
-        if (auto* found = find_text(child_at(widget, i), symbol, depth + 1)) return found;
+    for (auto* child : children_of(widget))
+        if (auto* found = find_text(child, symbol, depth + 1)) return found;
     return nullptr;
 }
+
+constexpr std::uint8_t kAlignCentre = 2, kAlignRight = 3; // the engine's alignments, in both directions
 
 void set_text(RC::Unreal::UObject* widget, const std::wstring& value) {
     const RC::Unreal::FText text(value.c_str());
@@ -4666,7 +4306,42 @@ void set_text(RC::Unreal::UObject* widget, const std::wstring& value) {
     widget->ProcessEvent(g_info.setText, params.data());
 }
 
-// Add a text to a box in the colour of one of the game's own texts. Returns its slot.
+// The game's record of a row in its legend: a weak pointer to its widget +0x00, its kind
+// +0x08 and, if that is a difficulty, which one +0x09.
+constexpr std::size_t kLegendRowsOffset = kLegendRowCountOffset - 8, kLegendRowBytes = 12;
+ArrayHeader legend_rows(std::uintptr_t mapWidget) {
+    return read_list(mapWidget ? mapWidget + kLegendRowsOffset : 0, 64);
+}
+
+// The panel with those rows; null if they are not all in it.
+RC::Unreal::UObject* legend_row_list(std::uintptr_t mapWidget, const ArrayHeader& rows) {
+    RC::Unreal::UObject* list = nullptr;
+    return rows.num && g_info.legendRows && read_at(mapWidget + g_info.legendRows, list) &&
+           child_count(list) >= rows.num ? list : nullptr;
+}
+
+// Adds a widget to a row or column. Returns its slot; null if it fails.
+RC::Unreal::UObject* add_child(RC::Unreal::UObject* box, RC::Unreal::UObject* child) {
+    CanvasAddChildParams params{child, nullptr};
+    if (child) box->ProcessEvent(g_info.addChild, &params);
+    return params.result;
+}
+
+// Halfway up its row, with this much space to the left.
+void place_in_row(RC::Unreal::UObject* slot, float left) {
+    if (!slot) return;
+    std::uint8_t centre = kAlignCentre;
+    MarginParam margin{left, 0.f, 0.f, 0.f};
+    slot->ProcessEvent(g_info.centreInRow, &centre);
+    slot->ProcessEvent(g_info.padInRow, &margin);
+}
+
+void take_rest_of_row(RC::Unreal::UObject* slot) {
+    struct { float value = 1.f; std::uint8_t rule = 1, pad[3]{}; } fill; // FSlateChildSize
+    slot->ProcessEvent(g_info.sizeInRow, &fill);
+}
+
+// Adds a text to a box, in the colour of one of the game's own. Returns its slot.
 RC::Unreal::UObject* add_text(RC::Unreal::UObject* box, RC::Unreal::UObject* like,
                               std::vector<std::byte> font, float height, float opacity,
                               const std::wstring& value) {
@@ -4676,14 +4351,12 @@ RC::Unreal::UObject* add_text(RC::Unreal::UObject* box, RC::Unreal::UObject* lik
         return nullptr;
     tint.a *= opacity;
     std::memcpy(font.data() + g_info.fontHeight, &height, sizeof(height));
-    auto* text = create_plate_widget(g_textBlockClass, box);
+    auto* text = create_widget(g_textBlockClass, box);
     if (!text) return nullptr;
     text->ProcessEvent(g_setFontFn, font.data());
     text->ProcessEvent(g_setColorFn, &tint);
     set_text(text, value);
-    CanvasAddChildParams params{text, nullptr};
-    box->ProcessEvent(g_info.addChild, &params);
-    return params.result;
+    return add_child(box, text);
 }
 
 float font_height(const std::vector<std::byte>& font) {
@@ -4692,21 +4365,19 @@ float font_height(const std::vector<std::byte>& font) {
     return height;
 }
 
-constexpr std::uint8_t kAlignCentre = 2, kAlignRight = 3; // EHorizontal/EVerticalAlignment
-
 std::uintptr_t __fastcall hooked_make_lift_label(std::uintptr_t mapWidget, std::uintptr_t item,
                                                  bool showSymbol) {
     const auto result = g_originalMakeLiftLabel(mapWidget, item, showSymbol);
     auto* label = reinterpret_cast<RC::Unreal::UObject*>(result);
     if (!label || !item) return result;
-    if (g_symbolFont.empty() && g_areaFacilities == 1)
+    if (g_symbolFont.empty() && g_hubFacilities == 1)
         if (auto* symbol = find_text(label, true)) copy_text_font(symbol, g_symbolFont);
     Guid id{};
-    if (g_liftTimes != 1 || !showSymbol || !g_hourText || !read_at(item + 8, id)) return result;
+    if (g_liftTimes != 1 || !showSymbol || !g_hourText || !read_at(item + kSourceRecordIdOffset, id)) return result;
     const auto closing = g_liftClosing.find(id);
     if (closing == g_liftClosing.end()) return result;
-    // The plate holds one row: the lift's symbol, then its name. Zoomed
-    // out, the game leaves out the symbol; leave out the time as well.
+    // The plate holds one row: the lift's symbol, then its name. Zoomed out, the game
+    // leaves out the symbol, and so this leaves out the time.
     auto* row = child_at(label, 0);
     auto* name = find_text(child_at(row, child_count(row) - 1), false);
     std::vector<std::byte> font;
@@ -4716,19 +4387,15 @@ std::uintptr_t __fastcall hooked_make_lift_label(std::uintptr_t mapWidget, std::
     const float height = font_height(font) * 0.9f;
     auto* slot = add_text(row, name, std::move(font), height, 1.f, L"\u00B7 " + hour.ToString());
     if (!slot) return result;
-    std::uint8_t centre = kAlignCentre;
-    MarginParam margin{4.f, 0.f, 0.f, 0.f};
-    slot->ProcessEvent(g_info.centreInRow, &centre);
-    slot->ProcessEvent(g_info.padInRow, &margin);
+    place_in_row(slot, 4.f);
     ++g_liftTimesAdded;
     return result;
 }
 
-// The altitude on a peak. The game still places it among the other labels, so
-// leave it without any size to keep it from pushing names aside.
+// Hides the altitude on a peak. The game places it among the other labels, so it gets no
+// size either, which would push names aside.
 void empty_peak_marker(RC::Unreal::UObject* marker) {
-    if (!g_borderClass || !g_borderSetPaddingFn || !g_along.setVisibility ||
-        !marker->IsA(g_borderClass)) return;
+    if (!marker->IsA(g_borderClass)) return;
     if (auto* text = child_at(marker, 0)) set_widget_visibility(text, kCollapsed);
     MarginParam none{};
     marker->ProcessEvent(g_borderSetPaddingFn, &none);
@@ -4736,48 +4403,47 @@ void empty_peak_marker(RC::Unreal::UObject* marker) {
     ++g_peaksHidden;
 }
 
-// Without a sign the small texts need more weight: all but the name become larger.
-void outline_hub_texts(RC::Unreal::UObject* widget, const RC::Unreal::UObject* name, int depth = 0) {
+// Takes the sign from behind a hub's texts, which become dark with a light edge. All but
+// the name get larger as well: without a sign, small texts are hard to read.
+void remove_hub_sign(RC::Unreal::UObject* label) {
     constexpr float kLarger = 1.15f;
     constexpr std::int32_t kOutline = 3;
-    if (!widget || depth > 6) return;
-    if (widget->IsA(g_textBlockClass)) {
+    std::vector<std::byte> brush;
+    if (!label->IsA(g_borderClass) || !copy_background(label, brush)) return;
+    brush[g_layout.brushDrawAs] = std::byte{0}; // nothing at all
+    label->ProcessEvent(g_borderSetBrushFn, brush.data());
+    bool name = true; // the first text
+    for_each_text(label, [&](RC::Unreal::UObject* text) {
         std::vector<std::byte> font;
-        if (widget != name && copy_text_font(widget, font)) {
+        if (!std::exchange(name, false) && copy_text_font(text, font)) {
             const float height = font_height(font) * kLarger;
             std::memcpy(font.data() + g_info.fontHeight, &height, sizeof(height));
-            widget->ProcessEvent(g_setFontFn, font.data());
+            text->ProcessEvent(g_setFontFn, font.data());
         }
-        apply_outlined_map_text(reinterpret_cast<std::uintptr_t>(widget), false, kOutline);
-        return;
-    }
-    const auto count = std::min(child_count(widget), 16);
-    for (std::int32_t i = 0; i < count; ++i) outline_hub_texts(child_at(widget, i), name, depth + 1);
-}
-
-// Takes the sign from behind a hub's texts, which become dark with a light edge.
-void remove_hub_sign(RC::Unreal::UObject* label) {
-    if (!g_borderClass || !g_borderSetBrushFn || !g_layout.ready || !label->IsA(g_borderClass)) return;
-    const auto* original = label->GetValuePtrByPropertyNameInChain<void>(STR("Background"));
-    std::vector<std::byte> brush(g_layout.brushSize);
-    if (!original || !safe_copy(brush.data(), original, brush.size())) return;
-    brush[g_layout.brushDrawAs] = std::byte{0}; // ESlateBrushDrawType::NoDrawType
-    label->ProcessEvent(g_borderSetBrushFn, brush.data());
-    outline_hub_texts(label, find_text(label, false)); // the name comes first
+        apply_outlined_map_text(text, false, kOutline);
+    });
     ++g_signsRemoved;
 }
 
+// Gives all texts in a widget a colour, and their outline another; that stays as it is if
+// there is none.
 void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& fill,
-                  const std::array<float, 4>* edge, int& changed, int depth = 0);
+                  const std::array<float, 4>* edge, int& changed) {
+    for_each_text(widget, [&](RC::Unreal::UObject* text) {
+        std::vector<std::byte> font;
+        if (!copy_text_font(text, font)) return;
+        if (edge) std::memcpy(font.data() + g_layout.fontOutlineColor, edge->data(), sizeof(*edge));
+        set_text_style(text, font, fill);
+        ++changed;
+    });
+}
 
-// The sign in the dark colour with light texts, so that it goes with the lift names.
+// Makes the sign of a hub dark and its texts light, like those of the lifts.
 void darken_hub_sign(RC::Unreal::UObject* label) {
-    if (!g_borderClass || !g_borderSetBrushFn || !g_layout.ready || !label->IsA(g_borderClass)) return;
-    const auto* original = label->GetValuePtrByPropertyNameInChain<void>(STR("Background"));
-    std::vector<std::byte> brush(g_layout.brushSize);
-    if (!original || !safe_copy(brush.data(), original, brush.size())) return;
-    std::memcpy(brush.data() + g_layout.brushTintColor, g_darkColor.data(), sizeof(float) * 4);
-    brush[g_layout.brushTintRule] = std::byte{0}; // ESlateColorStylingMode::UseColor_Specified
+    std::vector<std::byte> brush;
+    if (!label->IsA(g_borderClass) || !copy_background(label, brush)) return;
+    std::memcpy(brush.data() + g_layout.brushTintColor, g_darkColor.data(), sizeof(g_darkColor));
+    brush[g_layout.brushTintRule] = std::byte{0}; // this colour, not an inherited one
     label->ProcessEvent(g_borderSetBrushFn, brush.data());
     int changed = 0;
     colour_texts(label, g_lightColor, nullptr, changed);
@@ -4785,25 +4451,23 @@ void darken_hub_sign(RC::Unreal::UObject* label) {
 
 void add_facility_symbols(RC::Unreal::UObject* label, const Guid& id, bool onSign);
 
-std::uintptr_t __fastcall hooked_make_area_label(std::uintptr_t mapWidget, std::uintptr_t area,
-                                                 const RC::Unreal::FText* elevation) {
-    const auto result = g_originalMakeAreaLabel(mapWidget, area, elevation);
+std::uintptr_t __fastcall hooked_make_hub_label(std::uintptr_t mapWidget, std::uintptr_t hub,
+                                                const RC::Unreal::FText* elevation) {
+    const auto result = g_originalMakeHubLabel(mapWidget, hub, elevation);
     auto* label = reinterpret_cast<RC::Unreal::UObject*>(result);
-    ++g_areasSeen;
+    ++g_hubsSeen;
     Guid id{};
-    if (!label || !area || !read_at(area, id)) return result;
-    const auto found = g_areaCapabilities.find(id);
-    const bool onSign = map_left_alone() || !g_facilitiesKnown ||
-        (found != g_areaCapabilities.end() && (found->second & kTicketOffice));
-    if (g_areaFacilities == 1 && !g_symbolFont.empty()) add_facility_symbols(label, id, onSign);
+    if (!label || !hub || !read_at(hub, id)) return result;
+    const bool onSign = map_left_alone() || !g_facilitiesKnown || has_ticket_office(id);
+    if (g_hubFacilities == 1 && !g_symbolFont.empty()) add_facility_symbols(label, id, onSign);
     if (!onSign) remove_hub_sign(label);
     else if (!map_left_alone()) darken_hub_sign(label);
     return result;
 }
 
 void add_facility_symbols(RC::Unreal::UObject* label, const Guid& id, bool onSign) {
-    const auto capabilities = g_areaCapabilities.find(id);
-    if (capabilities == g_areaCapabilities.end()) return;
+    const auto capabilities = g_hubCapabilities.find(id);
+    if (capabilities == g_hubCapabilities.end()) return;
     std::vector<const wchar_t*> symbols;
     for (const auto& facility : kFacilitySymbols)
         if (capabilities->second & facility.capability) symbols.push_back(facility.symbol);
@@ -4813,8 +4477,8 @@ void add_facility_symbols(RC::Unreal::UObject* label, const Guid& id, bool onSig
     auto* nameText = find_text(name, false);
     if (symbols.empty() || !nameText) return;
 
-    // One row if it fits, otherwise two of about the same width. Widgets have no
-    // size yet at this point, so count in symbols: the altitude is as wide as three.
+    // One row if it fits, otherwise two of about the same width. Widgets have no size yet
+    // at this point, so this counts in symbols: the altitude is as wide as three.
     constexpr float kHeight = 13.f;
     const float spacing = onSign ? 4.f : 6.f; // room for the light edges
     constexpr std::size_t kWidest = 7;
@@ -4823,19 +4487,11 @@ void add_facility_symbols(RC::Unreal::UObject* label, const Guid& id, bool onSig
         ? symbols.size()
         : std::max<std::size_t>(2, (symbols.size() + 1 - lead) / 2);
     const auto add_row = [&]() -> RC::Unreal::UObject* {
-        auto* row = create_plate_widget(g_info.rowClass, column);
-        CanvasAddChildParams params{row, nullptr};
-        if (row) column->ProcessEvent(g_info.addChild, &params);
+        auto* row = create_widget(g_info.rowClass, column);
+        auto* slot = add_child(column, row);
         std::uint8_t centre = kAlignCentre;
-        if (params.result) params.result->ProcessEvent(g_info.centreInColumn, &centre);
-        return params.result ? row : nullptr;
-    };
-    const auto place = [](RC::Unreal::UObject* slot, float left) {
-        if (!slot) return;
-        std::uint8_t centre = kAlignCentre;
-        MarginParam margin{left, 0.f, 0.f, 0.f};
-        slot->ProcessEvent(g_info.centreInRow, &centre);
-        slot->ProcessEvent(g_info.padInRow, &margin);
+        if (slot) slot->ProcessEvent(g_info.centreInColumn, &centre);
+        return slot ? row : nullptr;
     };
     auto* row = add_row();
     if (!row) return;
@@ -4844,33 +4500,26 @@ void add_facility_symbols(RC::Unreal::UObject* label, const Guid& id, bool onSig
         // to a box takes it out of the one it was in.
         auto* altitudeText = find_text(altitude, false);
         std::vector<std::byte> font;
-        CanvasAddChildParams move{altitude, nullptr};
-        row->ProcessEvent(g_info.addChild, &move);
-        place(move.result, 0.f);
+        place_in_row(add_child(row, altitude), 0.f);
         if (onSign && altitudeText && copy_text_font(altitudeText, font)) {
             const float height = font_height(font);
-            place(add_text(row, altitudeText, std::move(font), height, 1.f, L"-"), spacing);
+            place_in_row(add_text(row, altitudeText, std::move(font), height, 1.f, L"-"), spacing);
         }
     }
     for (std::size_t i = 0; i < symbols.size(); ++i) {
         if (i == firstRow && !(row = add_row())) break;
         const float left = child_count(row) ? spacing : 0.f;
-        place(add_text(row, nameText, g_symbolFont, kHeight, 1.f, symbols[i]), left);
+        place_in_row(add_text(row, nameText, g_symbolFont, kHeight, 1.f, symbols[i]), left);
     }
-    ++g_areasMarked;
+    ++g_hubsMarked;
 }
 
-// The game's legend has a row for each difficulty: a symbol and its name. Put
-// the number and total length of its runs at the right-hand end.
+// The game's legend has a row for each difficulty: a symbol and its name. This puts the
+// number and total length of its runs at the right-hand end.
 void update_legend_totals(std::uintptr_t mapWidget) {
-    struct SlotSize { float value; std::uint8_t rule; std::uint8_t pad[3]; };
-    constexpr std::uint8_t kDifficultyRow = 0;
-    ArrayHeader rows{};
-    RC::Unreal::UObject* list = nullptr;
-    if (map_left_alone() || !g_info.textReady || !g_info.legendRows || !g_distanceText || !mapWidget ||
-        !read_at(mapWidget + kLegendRowCountOffset - 8, rows) || !rows.data || rows.num < 1 ||
-        rows.num > 64 || rows.max < rows.num || !read_at(mapWidget + g_info.legendRows, list) ||
-        !list || child_count(list) < rows.num) return;
+    const ArrayHeader rows = legend_rows(mapWidget);
+    auto* list = legend_row_list(mapWidget, rows);
+    if (map_left_alone() || !g_info.textReady || !g_distanceText || !list) return;
     std::array<int, 4> runs{};
     std::array<double, 4> lengths{};
     for (const auto& fact : g_trailFacts) {
@@ -4880,8 +4529,7 @@ void update_legend_totals(std::uintptr_t mapWidget) {
     }
     int written = 0;
     for (std::int32_t i = 0; i < rows.num; ++i) {
-        // 12-byte records: weak pointer to the row, kind, difficulty.
-        const auto record = rows.data + static_cast<std::uintptr_t>(i) * 12;
+        const auto record = rows.data + static_cast<std::size_t>(i) * kLegendRowBytes;
         std::uint8_t kind = 0xFF, difficulty = 0xFF;
         if (!read_at(record + 8, kind) || !read_at(record + 9, difficulty) ||
             kind != kDifficultyRow || difficulty >= runs.size()) continue;
@@ -4904,16 +4552,13 @@ void update_legend_totals(std::uintptr_t mapWidget) {
         const float height = font_height(font);
         auto* slot = add_text(row, name, std::move(font), height, 0.75f, value);
         if (!slot) continue;
-        SlotSize fill{1.f, 1, {}}; // take the rest of the row
-        std::uint8_t centre = kAlignCentre, right = kAlignRight;
-        MarginParam margin{14.f, 0.f, 0.f, 0.f};
-        slot->ProcessEvent(g_info.sizeInRow, &fill);
+        std::uint8_t right = kAlignRight;
+        take_rest_of_row(slot);
         slot->ProcessEvent(g_info.alignInRow, &right);
-        slot->ProcessEvent(g_info.centreInRow, &centre);
-        slot->ProcessEvent(g_info.padInRow, &margin);
+        place_in_row(slot, 14.f);
         ++written;
     }
-    if (g_totalPasses.fetch_add(1) < 8) {
+    if (g_totalPasses++ < 8) {
         double total = 0.0;
         for (const double length : lengths) total += length;
         write_status("TOTALS: rows=" + std::to_string(written) + " runs=" +
@@ -4923,9 +4568,9 @@ void update_legend_totals(std::uintptr_t mapWidget) {
     }
 }
 
-// The game's own total above the rows counts bowls differently. Show the sum of
-// the rows instead, so that the legend agrees with itself. The line is found by
-// the game's number in it; with imperial units it gives an area and is left alone.
+// The game's own total above the rows counts bowls differently. This shows the sum of the
+// rows, so that the legend agrees with itself. The line is found by the game's number in
+// it; with imperial units it gives an area and stays as it is.
 void update_legend_length(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
     constexpr std::size_t kTotalLengthOffset = 0x98; // centimetres
     constexpr double kShown = 10000.0;               // lengths are shown to 0.1 km
@@ -4944,100 +4589,60 @@ void update_legend_length(std::uintptr_t mapWidget, std::uintptr_t sourceContext
     g_distanceText(&before, gameTotal);
     g_distanceText(&after, total);
     const std::wstring old = before.ToString(), replacement = after.ToString();
-    const auto count = child_count(list);
     bool found = false, done = false;
-    for (std::int32_t i = 0; !old.empty() && !found && i < count; ++i) {
-        auto* text = find_text(child_at(list, i), false);
-        const auto* value = text
-            ? text->GetValuePtrByPropertyNameInChain<RC::Unreal::FText>(STR("Text")) : nullptr;
-        if (!value) continue;
-        std::wstring line = value->ToString();
-        const auto at = line.find(old);
+    for (auto* child : children_of(list, 64)) {
+        auto* text = find_text(child, false);
+        std::wstring line = shown_text(text);
+        const auto at = old.empty() ? std::wstring::npos : line.find(old);
         done = done || line.find(replacement) != std::wstring::npos;
         if (at == std::wstring::npos) continue;
         found = true;
         if (old != replacement) set_text(text, line.replace(at, old.size(), replacement));
+        break;
     }
-    if (g_informationPasses.load() < 8)
+    if (g_informationPasses < 8)
         write_status("LENGTH: game_metres=" + std::to_string(static_cast<long long>(gameTotal / 100.0)) +
                      " shown_metres=" + std::to_string(static_cast<long long>(total / 100.0)) +
                      " line=" + (found ? "replaced" : done ? "already replaced" : "not found"));
 }
 
-std::size_t parameter_bytes(RC::Unreal::UFunction* fn);
-
 void resolve_information_functions() {
-    using RC::Unreal::UObjectGlobals::StaticFindObject;
-    const auto find = [](RC::Unreal::UFunction*& target, const wchar_t* path, std::size_t bytes) {
-        target = StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, path);
-        return target && parameter_bytes(target) == bytes;
-    };
-    const auto field = [](const wchar_t* owner, const wchar_t* name, std::size_t size,
-                          std::size_t& offset) {
-        auto* type = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, owner);
-        auto* property = type ? type->GetPropertyByNameInChain(name) : nullptr;
-        if (!property || static_cast<std::size_t>(property->GetSize()) != size) return false;
-        offset = static_cast<std::size_t>(property->GetOffset_Internal());
-        return true;
-    };
-    if (!find(g_info.setOpacity, L"/Script/UMG.Widget:SetRenderOpacity", sizeof(float)))
-        g_info.setOpacity = nullptr;
-    if (!find(g_info.setScale, L"/Script/UMG.Widget:SetRenderScale", sizeof(Vector2D)))
-        g_info.setScale = nullptr;
-    g_info.textReady = g_layout.ready &&
-        find(g_info.setText, L"/Script/UMG.TextBlock:SetText", 0x10) &&
-        find(g_info.addChild, L"/Script/UMG.PanelWidget:AddChild", sizeof(CanvasAddChildParams)) &&
-        find(g_info.centreInColumn, L"/Script/UMG.VerticalBoxSlot:SetHorizontalAlignment", 1) &&
-        find(g_info.centreInRow, L"/Script/UMG.HorizontalBoxSlot:SetVerticalAlignment", 1) &&
-        find(g_info.alignInRow, L"/Script/UMG.HorizontalBoxSlot:SetHorizontalAlignment", 1) &&
-        find(g_info.padInRow, L"/Script/UMG.HorizontalBoxSlot:SetPadding", sizeof(MarginParam)) &&
-        find(g_info.sizeInRow, L"/Script/UMG.HorizontalBoxSlot:SetSize", 8) &&
-        field(L"/Script/SlateCore.SlateFontInfo", L"Size", sizeof(float), g_info.fontHeight) &&
+    g_info.setOpacity = find_function(L"/Script/UMG.Widget:SetRenderOpacity", sizeof(float));
+    g_info.setScale = find_function(L"/Script/UMG.Widget:SetRenderScale", sizeof(Vector2D));
+    g_info.setText = find_function(L"/Script/UMG.TextBlock:SetText", 0x10);
+    g_info.addChild = find_function(L"/Script/UMG.PanelWidget:AddChild", sizeof(CanvasAddChildParams));
+    g_info.centreInColumn = find_function(L"/Script/UMG.VerticalBoxSlot:SetHorizontalAlignment", 1);
+    g_info.centreInRow = find_function(L"/Script/UMG.HorizontalBoxSlot:SetVerticalAlignment", 1);
+    g_info.alignInRow = find_function(L"/Script/UMG.HorizontalBoxSlot:SetHorizontalAlignment", 1);
+    g_info.padInRow = find_function(L"/Script/UMG.HorizontalBoxSlot:SetPadding", sizeof(MarginParam));
+    g_info.sizeInRow = find_function(L"/Script/UMG.HorizontalBoxSlot:SetSize", 8);
+    g_info.rowClass = find_class(L"/Script/UMG.HorizontalBox");
+    g_info.columnClass = find_class(L"/Script/UMG.VerticalBox");
+    g_info.textReady = g_layout.ready && g_info.setText && g_info.addChild && g_info.centreInColumn &&
+        g_info.centreInRow && g_info.alignInRow && g_info.padInRow && g_info.sizeInRow &&
+        g_info.rowClass && g_info.columnClass &&
+        find_offset(L"/Script/SlateCore.SlateFontInfo", L"Size", sizeof(float), g_info.fontHeight) &&
         g_info.fontHeight + sizeof(float) <= g_layout.fontSize;
-    if (!field(L"/Script/SkiResortSimulator.ResortMapViewWidget", L"LegendRows", 8, g_info.legendRows))
-        g_info.legendRows = 0;
-    if (!field(L"/Script/SkiResortSimulator.ResortMapViewWidget", L"LegendStats", 8, g_info.legendStats))
-        g_info.legendStats = 0;
-    g_info.rowClass = StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr,
-                                                           L"/Script/UMG.HorizontalBox");
-    g_info.columnClass = StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr,
-                                                              L"/Script/UMG.VerticalBox");
-    if (!g_info.rowClass || !g_info.columnClass) g_info.textReady = false;
+    constexpr const wchar_t* kMap = L"/Script/SkiResortSimulator.ResortMapViewWidget";
+    find_offset(kMap, L"LegendRows", 8, g_info.legendRows);
+    find_offset(kMap, L"LegendStats", 8, g_info.legendStats);
     constexpr const wchar_t* kRegistry = L"/Script/SkiResortSimulator.PlaceableRegistrySubsystem";
     constexpr const wchar_t* kLift = L"/Script/SkiResortSimulator.LiftActor";
     constexpr const wchar_t* kBuilding = L"/Script/SkiResortSimulator.BuildingActor";
-    g_info.registryClass = StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, kRegistry);
-    const bool registry = g_info.registryClass && g_world.subsystemLibrary && g_world.getSubsystem &&
-        parameter_bytes(g_world.getSubsystem) == sizeof(WorldSubsystemParams);
-    g_info.liftsReady = registry &&
-        field(kRegistry, L"Lifts", sizeof(ArrayHeader), g_info.lifts) &&
-        field(kLift, L"OpenHour", sizeof(float), g_info.openHour) &&
-        field(kLift, L"CloseHour", sizeof(float), g_info.closeHour) &&
-        find(g_info.getPlaceableId, L"/Script/SkiResortSimulator.PlaceableActor:GetPlaceableId",
-             sizeof(Guid));
-    g_info.buildingsReady = registry && g_info.rowClass &&
-        field(kRegistry, L"Buildings", sizeof(ArrayHeader), g_info.buildings) &&
-        field(kBuilding, L"EffectiveCapabilities", sizeof(std::uint32_t), g_info.capabilities) &&
-        field(kBuilding, L"HubId", sizeof(Guid), g_info.areaId) &&
-        field(kBuilding, L"bIsPreview", 1, g_info.preview) &&
-        find(g_info.getLocation, L"/Script/Engine.Actor:K2_GetActorLocation", sizeof(Vector3D));
-}
-
-// Placement records hold weak handles. Match their object index to the label
-// canvas's own children instead of resolving the handle.
-std::unordered_map<std::uint32_t, RC::Unreal::UObject*> canvas_children(RC::Unreal::UObject* canvas) {
-    std::unordered_map<std::uint32_t, RC::Unreal::UObject*> result;
-    std::int32_t count = 0;
-    canvas->ProcessEvent(g_getChildrenCountFn, &count);
-    for (int i = 0; i < count && i < 2048; ++i) {
-        GetPanelChildParams child{i, 0, nullptr};
-        canvas->ProcessEvent(g_getChildAtFn, &child);
-        std::int32_t objectIndex = -1;
-        if (child.result &&
-            read_at(reinterpret_cast<std::uintptr_t>(child.result) + 0xC, objectIndex))
-            result[static_cast<std::uint32_t>(objectIndex)] = child.result;
-    }
-    return result;
+    g_info.registryClass = find_class(kRegistry);
+    g_info.getPlaceableId =
+        find_function(L"/Script/SkiResortSimulator.PlaceableActor:GetPlaceableId", sizeof(Guid));
+    g_info.getLocation = find_function(L"/Script/Engine.Actor:K2_GetActorLocation", sizeof(Vector3D));
+    const bool registry = g_info.registryClass && g_world.subsystemLibrary && g_world.getSubsystem;
+    g_info.liftsReady = registry && g_info.getPlaceableId &&
+        find_offset(kRegistry, L"Lifts", sizeof(ArrayHeader), g_info.lifts) &&
+        find_offset(kLift, L"OpenHour", sizeof(float), g_info.openHour) &&
+        find_offset(kLift, L"CloseHour", sizeof(float), g_info.closeHour);
+    g_info.buildingsReady = registry && g_info.rowClass && g_info.getLocation &&
+        find_offset(kRegistry, L"Buildings", sizeof(ArrayHeader), g_info.buildings) &&
+        find_offset(kBuilding, L"EffectiveCapabilities", sizeof(std::uint32_t), g_info.capabilities) &&
+        find_offset(kBuilding, L"HubId", sizeof(Guid), g_info.hubId) &&
+        find_offset(kBuilding, L"bIsPreview", 1, g_info.preview);
 }
 
 // --- Easiest way down ---------------------------------------------------------
@@ -5056,7 +4661,6 @@ struct TrailNetwork {
         std::vector<double> along;
         std::vector<Link> links; // sorted from top to bottom
     };
-    struct Hub { Guid id{}; Vector3D low{}, high{}; std::string name; std::wstring shownName; };
     bool built = false;
     std::vector<Trail> trails;
     std::vector<Hub> hubs;       // the first places; the junctions follow
@@ -5096,52 +4700,24 @@ std::pair<double, double> nearest_on_trail(const TrailNetwork::Trail& trail, con
 }
 
 void build_trail_network(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
-    constexpr double kHubMargin = 2000.0; // 20 m around a hub's box
-    constexpr double kLooseEnd = 4000.0;  // a trail's end this close to another trail joins it
+    constexpr double kLooseEnd = 4000.0; // a trail's end this close to another trail joins it
     TrailNetwork network;
-    ArrayHeader items{}, areas{}, nodes{};
-    if (!read_at(sourceContext + 0x70, items) || !items.data || items.num < 1 ||
-        items.num > kMaxSourceRecords || items.max < items.num ||
-        !read_at(sourceContext + kAreaRecordsOffset, areas) || !areas.data || areas.num < 1 ||
-        areas.num > 1024 || areas.max < areas.num) return;
-    WorldSubsystemParams params{reinterpret_cast<RC::Unreal::UObject*>(mapWidget),
-                                g_world.trailMapClass, nullptr};
-    g_world.subsystemLibrary->ProcessEvent(g_world.getSubsystem, &params);
-    if (!params.result ||
-        !read_at(reinterpret_cast<std::uintptr_t>(params.result) + g_world.junctions, nodes) ||
+    const ArrayHeader items = source_records(sourceContext);
+    network.hubs = read_hubs(sourceContext);
+    const auto subsystem = world_subsystem(mapWidget, g_world.trailMapClass);
+    ArrayHeader nodes{};
+    if (!items.num || network.hubs.empty() || !subsystem || !read_at(subsystem + g_world.junctions, nodes) ||
         nodes.num < 0 || nodes.num > 16384 || nodes.max < nodes.num || (nodes.num && !nodes.data)) return;
-
-    const auto narrow = [](const std::wstring& text) {
-        std::string result;
-        for (const wchar_t c : text) result.push_back(c < 128 ? static_cast<char>(c) : '?');
-        return result;
-    };
-    for (std::int32_t i = 0; i < areas.num; ++i) {
-        const auto record = areas.data + static_cast<std::uintptr_t>(i) * kAreaRecordBytes;
-        TrailNetwork::Hub hub;
-        if (!read_at(record, hub.id) || !read_at(record + kAreaBoxOffset, hub.low) ||
-            !read_at(record + kAreaBoxOffset + sizeof(Vector3D), hub.high)) return;
-        hub.name = narrow(ftext_to_label_name(reinterpret_cast<const RC::Unreal::FText*>(record + 0x78)));
-        hub.shownName = ftext_to_string(reinterpret_cast<const RC::Unreal::FText*>(record + 0x78));
-        network.hubs.push_back(std::move(hub));
-    }
-    const auto inside = [&](const TrailNetwork::Hub& hub, const Vector3D& p) {
-        return p.x >= hub.low.x - kHubMargin && p.x <= hub.high.x + kHubMargin &&
-               p.y >= hub.low.y - kHubMargin && p.y <= hub.high.y + kHubMargin;
-    };
 
     std::unordered_map<std::int32_t, int> byId; // the game's trail ID
     for (std::int32_t i = 0; i < items.num; ++i) {
         const auto* facts = trail_facts(i);
         if (!facts || !facts->trail) continue;
-        const auto record = items.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes;
-        ArrayHeader points{};
+        const auto record = source_record(items, i);
         std::uint8_t ringed = 0, closed = 0;
-        if (!read_at(record + 24, points) || !read_at(record + 40, ringed) ||
-            !read_at(record + 0x73, closed) || !points.data || points.num < 2 || points.num > 16384) continue;
-        std::vector<Vector3D> line(static_cast<std::size_t>(points.num));
-        if (!safe_copy(line.data(), reinterpret_cast<const void*>(points.data),
-                       line.size() * sizeof(Vector3D))) continue;
+        auto line = record_points(record);
+        if (line.size() < 2 || !read_at(record + kSourceRecordRingOffset, ringed) ||
+            !read_at(record + kSourceRecordClosedOffset, closed)) continue;
         TrailNetwork::Trail trail;
         trail.index = i;
         trail.closed = closed != 0;
@@ -5163,9 +4739,9 @@ void build_trail_network(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
             double first = std::numeric_limits<double>::infinity(), last = -1.0;
             const auto touch = [&](double at) { first = std::min(first, at); last = std::max(last, at); };
             for (std::size_t k = 0; k < trail.line.size(); ++k)
-                if (inside(network.hubs[h], trail.line[k])) touch(trail.along[k]);
+                if (in_hub(network.hubs[h], trail.line[k])) touch(trail.along[k]);
             for (const auto& p : ring)
-                if (inside(network.hubs[h], p)) touch(nearest_on_trail(trail, p).first);
+                if (in_hub(network.hubs[h], p)) touch(nearest_on_trail(trail, p).first);
             if (last < 0.0) continue;
             trail.links.push_back({first, static_cast<int>(h)});
             if (last > first) trail.links.push_back({last, static_cast<int>(h)});
@@ -5227,12 +4803,10 @@ void build_trail_network(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
             network.places[static_cast<std::size_t>(links[i].place)].push_back({static_cast<int>(t), i});
     }
     network.built = true;
-    int bases = 0, closed = 0;
-    for (const auto& hub : network.hubs) {
-        const auto found = g_areaCapabilities.find(hub.id);
-        if (found != g_areaCapabilities.end() && (found->second & kTicketOffice)) ++bases;
-    }
-    for (const auto& trail : network.trails) if (trail.closed) ++closed;
+    const auto bases = std::count_if(network.hubs.begin(), network.hubs.end(),
+                                     [](const Hub& hub) { return has_ticket_office(hub.id); });
+    const auto closed = std::count_if(network.trails.begin(), network.trails.end(),
+                                      [](const auto& trail) { return trail.closed; });
     write_status("WAY DOWN network: trails=" + std::to_string(network.trails.size()) +
                  " with_id=" + std::to_string(byId.size()) + " closed=" + std::to_string(closed) +
                  " hubs=" + std::to_string(network.hubs.size()) + " bases=" + std::to_string(bases) +
@@ -5251,10 +4825,7 @@ using WayCost = std::array<double, 5>; // closed, black, red, blue, green: centi
 bool find_way_down(std::size_t start, std::size_t choice) {
     const auto& network = g_network;
     if (start >= network.hubs.size()) return false;
-    const auto is_base = [&](std::size_t hub) {
-        const auto found = g_areaCapabilities.find(network.hubs[hub].id);
-        return found != g_areaCapabilities.end() && (found->second & kTicketOffice);
-    };
+    const auto is_base = [&](std::size_t hub) { return has_ticket_office(network.hubs[hub].id); };
     if (is_base(start)) return false;
 
     // Number the vertices: the places, then every link of every trail.
@@ -5346,7 +4917,7 @@ bool find_way_down(std::size_t start, std::size_t choice) {
     g_wayDown.choice = choice % goals.size();
     g_wayDown.ends.clear();
     for (const std::size_t to : goals) {
-        WayEnd end{network.hubs[to].shownName};
+        WayEnd end{network.hubs[to].name};
         end.closed = cost[to][0] > 0.0;
         for (int level = 0; level < 4; ++level) {
             const double length = cost[to][static_cast<std::size_t>(4 - level)];
@@ -5355,13 +4926,13 @@ bool find_way_down(std::size_t start, std::size_t choice) {
         }
         g_wayDown.ends.push_back(std::move(end));
     }
-    static std::atomic<unsigned int> reports{0};
-    if (reports.fetch_add(1) < 80) {
+    static int reports = 0;
+    if (reports++ < 80) {
         std::string way;
         for (auto name = names.rbegin(); name != names.rend(); ++name) way += " " + *name;
         const auto& c = cost[goal];
         const auto metres = [](double v) { return std::to_string(static_cast<int>(v / 100.0)); };
-        write_status("WAY DOWN: " + network.hubs[start].name + " -> " + network.hubs[goal].name +
+        write_status("WAY DOWN: " + ascii(network.hubs[start].name) + " -> " + ascii(network.hubs[goal].name) +
                      " green=" + metres(c[4]) + " blue=" + metres(c[3]) + " red=" + metres(c[2]) +
                      " black=" + metres(c[1]) + " closed=" + metres(c[0]) + " way=" + std::to_string(g_wayDown.choice + 1) + "/" +
                      std::to_string(g_wayDown.ends.size()) + " trails(index:level)=" + way);
@@ -5373,6 +4944,10 @@ bool find_way_down(std::size_t start, std::size_t choice) {
 void project_way_down(std::uintptr_t mapWidget) {
     if (!g_wayDown.active || g_wayDown.mapWidget != mapWidget) return;
     const auto camera = map_camera(mapWidget);
+    if (g_wayDown.version && camera == g_wayDown.camera) return;
+    static std::uint64_t versions = 0;
+    g_wayDown.camera = camera;
+    g_wayDown.version = ++versions;
     for (auto& [index, part] : g_wayDown.parts) {
         part.projected.clear();
         if (!camera) continue;
@@ -5383,14 +4958,14 @@ void project_way_down(std::uintptr_t mapWidget) {
     }
 }
 
-// The mouse is on a hub. Let the game highlight the trails of the way down as if
-// they belonged to a legend row: while it looks through the records, its list of
-// rows is a single "terrain park" row of our own.
+// The mouse is on a hub. The game highlights the trails of the way down as if they belonged
+// to a legend row: while it looks through the records, its list of rows is a single
+// "terrain park" row of this mod's.
 bool highlight_way_down(std::uintptr_t mapWidget) {
     std::uint8_t kind = 0;
     std::int32_t hub = -1, row = -1;
     if (g_easiestWay != 1 || !g_hubTargetReadable || !g_world.junctionsReady ||
-        !read_at(mapWidget + kTargetKindOffset, kind) || kind != kAreaLabel ||
+        !read_at(mapWidget + kTargetKindOffset, kind) || kind != kHubLabel ||
         !read_at(mapWidget + kTargetKindOffset + 4, hub) || hub < 0 ||
         !read_at(mapWidget + kHoveredLegendRowOffset, row) || row >= 0) return false;
     const auto source = g_resolveWeakObject(mapWidget + kLegendSourceOffset);
@@ -5409,8 +4984,8 @@ bool highlight_way_down(std::uintptr_t mapWidget) {
     project_way_down(mapWidget);
 
     struct Row { std::int32_t object = -1, serial = 0; std::uint8_t kind = kTerrainParkRow, rest[3]{}; } mine;
-    static_assert(sizeof(Row) == 12);
-    const auto list = mapWidget + kLegendRowCountOffset - 8;
+    static_assert(sizeof(Row) == kLegendRowBytes);
+    const auto list = mapWidget + kLegendRowsOffset;
     ArrayHeader rows{};
     const std::int32_t first = 0, none = -1;
     if (!read_at(list, rows)) return false;
@@ -5422,15 +4997,13 @@ bool highlight_way_down(std::uintptr_t mapWidget) {
     safe_copy(reinterpret_cast<void*>(list), &rows, sizeof(rows));
     safe_copy(reinterpret_cast<void*>(mapWidget + kHoveredLegendRowOffset), &none, sizeof(none));
 
-    // The game dims every hub's name for a legend row. Bring back both ends.
-    RC::Unreal::UObject* canvas = nullptr;
+    // The game dims every hub's name for a legend row. This brings back both ends.
+    auto* canvas = label_canvas(mapWidget);
     std::vector<PlacedLabel> placed;
-    if (!g_info.setOpacity || !g_info.setScale || !read_placed_labels(mapWidget, placed) ||
-        !read_at(mapWidget + kMapLabelCanvasOffset, canvas) || !canvas ||
-        !canvas->IsA(g_panelWidgetClass)) return true;
+    if (!g_info.setOpacity || !g_info.setScale || !canvas || !read_placed_labels(mapWidget, placed)) return true;
     const auto children = canvas_children(canvas);
     for (const auto& item : placed) {
-        if (item.category != kAreaLabel ||
+        if (item.category != kHubLabel ||
             (item.index != g_wayDown.start && item.index != g_wayDown.goal)) continue;
         const auto child = children.find(static_cast<std::uint32_t>(item.handle));
         if (child == children.end()) continue;
@@ -5443,46 +5016,19 @@ bool highlight_way_down(std::uintptr_t mapWidget) {
 }
 
 // --- Trail names in their trail's colour --------------------------------------
-// Without an edge colour, the texts keep the one they have.
-void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& fill,
-                  const std::array<float, 4>* edge, int& changed, int depth) {
-    if (!widget || depth > 6) return;
-    if (widget->IsA(g_textBlockClass)) {
-        std::vector<std::byte> font;
-        if (!copy_text_font(widget, font)) return;
-        if (edge)
-            std::memcpy(font.data() + g_layout.fontOutlineColor, edge->data(), sizeof(float) * 4);
-        set_text_style(widget, font, fill);
-        ++changed;
-        return;
-    }
-    if (!widget->IsA(g_panelWidgetClass)) return;
-    std::int32_t count = 0;
-    widget->ProcessEvent(g_getChildrenCountFn, &count);
-    for (int i = 0; i < count && i < 16; ++i) {
-        GetPanelChildParams child{i, 0, nullptr};
-        widget->ProcessEvent(g_getChildAtFn, &child);
-        if (child.result) colour_texts(child.result, fill, edge, changed, depth + 1);
-    }
-}
-
-std::atomic<unsigned int> g_colourPasses{0};
+int g_colourPasses = 0;
 
 void colour_trail_names(std::uintptr_t mapWidget) {
     if (g_nameColour != 1 || !g_layout.ready || !mapWidget) return;
-    std::uintptr_t layer = 0, canvasAddress = 0;
+    auto* canvas = label_canvas(mapWidget);
+    std::uintptr_t layer = 0;
     ArrayHeader strokes{};
     std::vector<PlacedLabel> placed;
-    if (!read_at(mapWidget + kMapStrokeLayerOffset, layer) || !layer ||
-        !read_at(mapWidget + kMapLabelCanvasOffset, canvasAddress) || !canvasAddress ||
-        !read_at(layer + 0x328, strokes) || !strokes.data || strokes.num < 1 ||
-        strokes.num > 16384 || strokes.max < strokes.num ||
+    if (!canvas || !read_at(mapWidget + kMapStrokeLayerOffset, layer) || !read_stroke_list(layer, strokes) ||
         !read_placed_labels(mapWidget, placed)) return;
-    auto* canvas = reinterpret_cast<RC::Unreal::UObject*>(canvasAddress);
-    if (!canvas->IsA(g_panelWidgetClass)) return;
     std::unordered_map<std::int32_t, std::array<float, 4>> colours;
     for (int i = 0; i < strokes.num; ++i) {
-        const auto record = strokes.data + static_cast<std::uintptr_t>(i) * 72;
+        const auto record = strokes.data + static_cast<std::uintptr_t>(i) * kStrokeBytes;
         std::int32_t index = -1;
         std::array<float, 4> color{};
         if (read_at(record + 0x38, index) && read_at(record + 0x20, color)) colours[index] = color;
@@ -5493,7 +5039,7 @@ void colour_trail_names(std::uintptr_t mapWidget) {
         const auto* facts = trail_facts(item.index);
         const auto colour = colours.find(item.index);
         const auto child = children.find(static_cast<std::uint32_t>(item.handle));
-        if (item.category != 1 || !facts || !facts->trail || colour == colours.end() ||
+        if (item.category != kLineLabel || !facts || !facts->trail || colour == colours.end() ||
             child == children.end()) continue;
         // Inverted bowl names keep light letters and take a coloured outline.
         const bool outline = g_textStyle == TextStyle::Inverted && index_is_replaced_bowl(item.index);
@@ -5501,7 +5047,7 @@ void colour_trail_names(std::uintptr_t mapWidget) {
         const auto &fill = outline ? g_lightColor : colour->second, &edge = outline ? colour->second : g_lightColor;
         colour_texts(child->second, fill, &edge, changed);
     }
-    if (g_colourPasses.fetch_add(1) < 4)
+    if (g_colourPasses++ < 4)
         write_status("COLOUR: trail_names=" + std::to_string(names) +
                      " texts=" + std::to_string(changed));
 }
@@ -5539,8 +5085,7 @@ bool make_letters(AlongLabel& label) {
     auto* text = find_text(label.name, false);
     std::vector<std::byte> font;
     if (!g_info.textReady || !text || !copy_text_font(text, font)) return false;
-    const auto parts = split_letters(ftext_to_string(
-        text->GetValuePtrByPropertyNameInChain<RC::Unreal::FText>(STR("Text"))));
+    const auto parts = split_letters(shown_text(text));
     if (parts.size() < 2 || parts.size() > 64) return false;
     // The game shrinks long names with a scale box around the text.
     const Vector2D textSize = desired_size(text);
@@ -5549,16 +5094,15 @@ bool make_letters(AlongLabel& label) {
     if (!(scale > 0.3 && scale < 1.5)) return false;
 
     const bool horizontal = label.root->IsA(g_info.rowClass);
-    label.row = create_plate_widget(g_info.rowClass, label.root);
+    label.row = create_widget(g_info.rowClass, label.root);
     if (!label.row) return false;
-    CanvasAddChildParams add{label.row, nullptr};
-    label.root->ProcessEvent(g_info.addChild, &add);
-    if (!add.result) {
+    auto* rowSlot = add_child(label.root, label.row);
+    if (!rowSlot) {
         label.row = nullptr;
         return false;
     }
     std::uint8_t centre = kAlignCentre;
-    add.result->ProcessEvent(horizontal ? g_info.centreInRow : g_info.centreInColumn, &centre);
+    rowSlot->ProcessEvent(horizontal ? g_info.centreInRow : g_info.centreInColumn, &centre);
     const float height = font_height(font) * static_cast<float>(scale);
     bool complete = true;
     for (const auto& part : parts) {
@@ -5614,9 +5158,8 @@ void show_curved(AlongLabel& label, const NamePlace& place) {
     }
     Vector2D corner{place.whole.cx - label.curvedSize.x / 2, place.whole.cy - label.curvedSize.y / 2};
     label.slot->ProcessEvent(g_along.setPosition, &corner);
-    const auto move = [&](RC::Unreal::UObject* widget, const Vector2D& centre, const Vector2D& to) {
-        Vector2D shift{to.x - corner.x - centre.x, to.y - corner.y - centre.y};
-        widget->ProcessEvent(g_along.setTranslation, &shift);
+    const auto shift_to = [&](const Vector2D& place, const Vector2D& centre) {
+        return Vector2D{place.x - corner.x - centre.x, place.y - corner.y - centre.y};
     };
     const double start = kNameEndMargin + label.size.x - label.nameWidth; // after a kept dot
     for (const auto& letter : label.letters) {
@@ -5624,35 +5167,33 @@ void show_curved(AlongLabel& label, const NamePlace& place) {
         const double reach = std::max(letter.width, label.size.y) / 2;
         const Vector2D a = place.at(start + letter.along - reach);
         const Vector2D b = place.at(start + letter.along + reach);
-        float angle = static_cast<float>(std::atan2(b.y - a.y, b.x - a.x) *
-                                         180.0 / 3.14159265358979323846);
-        letter.widget->ProcessEvent(g_along.setAngle, &angle);
-        move(letter.widget, letter.centre, place.at(start + letter.along));
+        WidgetTransform transform{shift_to(place.at(start + letter.along), letter.centre)};
+        transform.angle = degrees(std::atan2(b.y - a.y, b.x - a.x));
+        letter.widget->ProcessEvent(g_along.setTransform, &transform);
     }
-    if (label.keepDot)
-        move(label.dots.front().first, label.dotCentre,
-             place.at(kNameEndMargin + label.dotSize.x / 2));
+    if (label.keepDot) {
+        Vector2D shift = shift_to(place.at(kNameEndMargin + label.dotSize.x / 2), label.dotCentre);
+        label.dots.front().first->ProcessEvent(g_along.setTranslation, &shift);
+    }
 }
 
-// Go back from separate letters to the whole name.
+// Shows the whole name again instead of its letters.
 void show_whole_name(AlongLabel& label) {
     if (label.shown != AlongLabel::Shown::Curved) return;
     set_widget_visibility(label.row, kCollapsed);
     set_widget_visibility(label.name, kHitTestInvisible);
 }
 
-// Move every trail name onto its freshly projected line. Runs after a full map
-// rebuild (settled) and after each camera movement; in both cases the game has
-// just put its labels at their normal positions.
+// Moves the names onto their lines as the camera now sees them, after the map was built
+// (`settled`) and whenever the camera has moved. In both cases the game has just put its
+// labels at its own places for them.
 void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult) {
     g_nameGaps.clear();
     if (g_alongLabels.empty() || mapWidget != g_alongMapWidget) return;
     std::vector<PlacedLabel> placed;
-    std::uintptr_t layer = 0;
-    if (!read_placed_labels(mapWidget, placed) ||
-        !read_at(mapWidget + kMapStrokeLayerOffset, layer) || !layer) return;
+    if (!read_placed_labels(mapWidget, placed) || !have_map_lines(mapWidget)) return;
 
-    // Only touch widgets the game still lists: the label canvas owns those.
+    // Only widgets that the game still lists, as those exist.
     std::unordered_map<std::uint64_t, const PlacedLabel*> current;
     for (const auto& label : placed) current[label.handle] = &label;
     std::erase_if(g_alongLabels, [&](const AlongLabel& label) {
@@ -5664,17 +5205,16 @@ void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult)
     for (const auto& label : placed)
         if (!movable.count(label.handle) && !g_coveredLabels.count(label.handle))
             fixedBoxes.push_back(label.box);
-    RC::Unreal::UObject* canvas = nullptr;
-    read_at(mapWidget + kMapLabelCanvasOffset, canvas);
+    auto* canvas = label_canvas(mapWidget);
     const auto legend = legend_area(mapWidget, canvas);
     if (legend) fixedBoxes.push_back(*legend);
     if (const auto slider = panel_area(distance_slider_panel(mapWidget), canvas)) fixedBoxes.push_back(*slider);
 
     // A trail split into several strokes uses the one with the most points.
-    const auto strokes = read_stroke_paths(layer);
     std::unordered_map<std::int32_t, const StrokePath*> strokeByIndex;
-    for (const auto* source : {&strokes, &bowl_name_paths()}) {
+    for (const auto* source : {&lines_in_reach(), &bowls_in_reach()}) {
         for (const auto& stroke : *source) {
+            if (stroke.points.empty()) continue;
             auto& best = strokeByIndex[stroke.index];
             if (!best || stroke.points.size() > best->points.size()) best = &stroke;
         }
@@ -5687,12 +5227,8 @@ void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult)
         // Names with the least room to move choose first.
         std::unordered_map<std::uint64_t, double> slack;
         for (const auto& label : g_alongLabels) {
-            double length = 0.0;
-            if (const auto* stroke = stroke_of(label))
-                for (std::size_t i = 1; i < stroke->points.size(); ++i)
-                    length += std::hypot(stroke->points[i].x - stroke->points[i - 1].x,
-                                         stroke->points[i].y - stroke->points[i - 1].y);
-            slack[label.handle] = length / label.size.x;
+            const auto* stroke = stroke_of(label);
+            slack[label.handle] = stroke ? path_length(stroke->points) / label.size.x : 0.0;
         }
         std::stable_sort(g_alongLabels.begin(), g_alongLabels.end(),
             [&](const AlongLabel& a, const AlongLabel& b) {
@@ -5701,10 +5237,11 @@ void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult)
 
     AlongSurroundings around;
     around.viewport = map_viewport(mapWidget);
-    std::optional<LineMap> lineMap;
+    static LineMap lineMap; // static to keep its memory
+    bool built = false;
     around.lines = [&]() -> const LineMap& {
-        if (!lineMap) lineMap.emplace(strokes, around.viewport);
-        return *lineMap;
+        if (!std::exchange(built, true)) lineMap.build(lines_in_reach(), around.viewport);
+        return lineMap;
     };
     struct Choice { bool rejected = false; AlongResult result{}; NamePlace place{}; double fraction = -1.0; };
     std::vector<Choice> choices(g_alongLabels.size());
@@ -5717,7 +5254,7 @@ void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult)
     const int passes = settled ? 4 : 1;
     for (int pass = 0; pass < passes; ++pass) {
         around.boxes = fixedBoxes;
-        around.discs.clear();
+        around.names.clear();
         for (std::size_t i = 0; i < choices.size(); ++i)
             if (choices[i].rejected && !is_covered(i)) around.boxes.push_back(current[g_alongLabels[i].handle]->box);
         bool again = false;
@@ -5745,8 +5282,7 @@ void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult)
                 // A straight name may cut across kinks that a curved one cannot follow.
                 if (choice.result == AlongResult::NoRoom && label.name) choose(false);
                 if (choice.result == AlongResult::Placed) {
-                    for (const auto& disc : name_discs(choice.place, label.size))
-                        around.discs.push_back(disc);
+                    around.names.push_back(name_discs(choice.place, label.size));
                     continue;
                 }
                 ++counts[static_cast<int>(choice.result)];
@@ -5780,7 +5316,7 @@ void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult)
         const NameGap& gap = choice.place.whole;
         set_dots_hidden(label, !label.keepDot);
         g_alongFractions[label.sourceIndex] = choice.fraction;
-        g_nameGaps[label.sourceIndex] = choice.place.parts();
+        g_nameGaps[label.sourceIndex] = name_gaps(choice.place.parts());
         if (!choice.place.curve.empty()) {
             ++curvedNames;
             show_curved(label, choice.place);
@@ -5795,7 +5331,7 @@ void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult)
                 label.dots.front().first->ProcessEvent(g_along.setTranslation, &label.dotShift);
             label.shown = AlongLabel::Shown::Straight;
         }
-        float angle = static_cast<float>(std::atan2(gap.uy, gap.ux) * 180.0 / 3.14159265358979323846);
+        float angle = degrees(std::atan2(gap.uy, gap.ux));
         label.root->ProcessEvent(g_along.setAngle, &angle);
         Vector2D position{
             gap.cx + gap.ux * label.anchorShift - label.anchor.x,
@@ -5811,7 +5347,7 @@ void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult)
             " too_short=" + std::to_string(counts[1]) +
             " no_room=" + std::to_string(counts[2]) + " crowded=" + std::to_string(counts[3]) +
             " no_stroke=" + std::to_string(missing) +
-            " hidden_bowl_lines=" + std::to_string(g_hiddenBowlPaths.size()) +
+            " hidden_bowl_lines=" + std::to_string(g_mapLines.bowls.size()) +
             " other_labels=" + std::to_string(fixedBoxes.size() - (legend ? 1 : 0)) +
             (legend ? " legend=" + std::to_string(static_cast<int>(legend->left)) + "," +
                       std::to_string(static_cast<int>(legend->top)) + "-" +
@@ -5825,8 +5361,8 @@ void update_along_labels(std::uintptr_t mapWidget, bool settled, bool logResult)
     }
 }
 
-// Collect the trail and lift labels of a newly rebuilt map and place them. A
-// lift keeps its plate and icon; the whole label turns onto its line.
+// Collects the trail and lift labels of a map that was just built, and places them. A lift
+// keeps its plate and symbol: the whole label turns onto its line.
 void rebuild_along_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
     g_alongLabels.clear();
     g_nameGaps.clear();
@@ -5836,23 +5372,17 @@ void rebuild_along_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext
     if (mapWidget != g_alongMapWidget) g_alongFractions.clear();
     g_alongMapWidget = mapWidget;
 
-    ArrayHeader geometry{};
+    const ArrayHeader records = source_records(sourceContext);
+    auto* canvas = label_canvas(mapWidget);
     std::vector<PlacedLabel> placed;
-    std::uintptr_t canvasAddress = 0;
-    if (!read_at(sourceContext + 0x70, geometry) || !geometry.data || geometry.num < 1 ||
-        geometry.num > kMaxSourceRecords || geometry.max < geometry.num ||
-        !read_placed_labels(mapWidget, placed) ||
-        !read_at(mapWidget + kMapLabelCanvasOffset, canvasAddress) || !canvasAddress) return;
-    auto* canvas = reinterpret_cast<RC::Unreal::UObject*>(canvasAddress);
-    if (!canvas->IsA(g_panelWidgetClass)) return;
+    if (!records.num || !canvas || !read_placed_labels(mapWidget, placed)) return;
     g_nameGapsShown = true;
 
     const auto childByIndex = canvas_children(canvas);
     for (const auto& item : placed) {
         std::uint8_t shape = 0xFF; // 0 = trail or bowl, 1 = lift
-        if (item.category != 1 || item.index < 0 || item.index >= geometry.num ||
-            !read_at(geometry.data + static_cast<std::uintptr_t>(item.index) * kSourceRecordBytes,
-                     shape) ||
+        if (item.category != kLineLabel || item.index < 0 || item.index >= records.num ||
+            !read_at(source_record(records, item.index), shape) ||
             !(shape == 0 ? g_trailNamePosition != 0 : shape == 1 && liftsAlong)) continue;
         const auto found = childByIndex.find(static_cast<std::uint32_t>(item.handle));
         if (found == childByIndex.end()) continue;
@@ -5860,31 +5390,24 @@ void rebuild_along_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext
         label.handle = item.handle;
         label.sourceIndex = item.index;
         label.root = found->second;
-        if (!contains_text(label.root) ||
-            !read_at(reinterpret_cast<std::uintptr_t>(label.root) + g_layout.widgetSlot, label.slot) ||
-            !label.slot || !label.slot->IsA(g_canvasSlotClass)) continue;
-        if (shape == 0 && label.root->IsA(g_panelWidgetClass)) {
-            std::int32_t parts = 0;
-            label.root->ProcessEvent(g_getChildrenCountFn, &parts);
-            for (int i = 0; i < parts && i < 8; ++i) {
-                GetPanelChildParams child{i, 0, nullptr};
-                label.root->ProcessEvent(g_getChildAtFn, &child);
-                if (!child.result) continue;
-                if (contains_text(child.result)) {
-                    // Not a name on a plate, which has to stay straight.
-                    if (g_trailNamePosition == kNamesCurved && !(g_textStyle == TextStyle::WhitePlate &&
-                            index_is_replaced_bowl(item.index)) &&
-                        (label.root->IsA(g_info.rowClass) || label.root->IsA(g_info.columnClass)))
-                        label.name = child.result;
+        label.slot = canvas_slot_of(label.root);
+        if (!label.slot || !contains_text(label.root)) continue;
+        if (shape == 0) {
+            // A name on a plate has to stay straight.
+            const bool plate = g_textStyle == TextStyle::WhitePlate && index_is_replaced_bowl(item.index);
+            const bool bends = g_trailNamePosition == kNamesCurved && !plate &&
+                (label.root->IsA(g_info.rowClass) || label.root->IsA(g_info.columnClass));
+            for (auto* child : children_of(label.root, 8)) {
+                if (contains_text(child)) {
+                    if (bends) label.name = child;
                     continue;
                 }
                 std::uint8_t visibility = 0;
-                child.result->ProcessEvent(g_along.getVisibility, &visibility);
-                label.dots.emplace_back(child.result, visibility);
+                child->ProcessEvent(g_along.getVisibility, &visibility);
+                label.dots.emplace_back(child, visibility);
             }
         }
-        // Measure the same way the game measures its labels: first with the
-        // dot (if it stays), then the name alone.
+        // Measured as the game does it: with the dot, if that stays, and then the name alone.
         Vector2D dotSize{};
         if (hides_bowl_lines(g_strokeStyle) && index_is_replaced_bowl(item.index) &&
             label.dots.size() == 1) {
@@ -5905,9 +5428,9 @@ void rebuild_along_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext
         label.nameWidth = label.size.x;
         label.dotSize = dotSize;
         if (label.keepDot && label.rootSize.y > label.size.y + dotSize.y / 2) {
-            // The game stacks a bowl's dot above its name. Put it to the left
-            // instead, so that both follow the trail: the name's own centre
-            // goes on the line and the dot is drawn beside it.
+            // The game puts a bowl's dot above its name. Here it goes to the left, so that
+            // both follow the trail: the middle of the name is on the line, and the dot
+            // is drawn beside it.
             constexpr double kDotSpacing = 4.0; // as for the game's trail labels
             const Vector2D name = label.size;
             label.size.x = dotSize.x + kDotSpacing + name.x;
@@ -5923,14 +5446,13 @@ void rebuild_along_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext
         }
         g_alongLabels.push_back(std::move(label));
     }
-    update_along_labels(mapWidget, true, g_alongPasses.fetch_add(1) < 60);
+    update_along_labels(mapWidget, true, g_alongPasses++ < 60);
 }
 
-// Called by the game every frame while the map is open. When the camera has
-// moved it installs newly projected strokes and repositions its own labels.
+// The game runs this for every frame while the map is open. If the camera has moved, it
+// hands over new lines and places its labels again.
 using UpdateMapCameraFn = void(__fastcall*)(std::uintptr_t mapWidget, float deltaSeconds);
 UpdateMapCameraFn g_originalUpdateMapCamera = nullptr;
-void* g_updateMapCameraAddress = nullptr;
 
 void update_ground_shading(std::uintptr_t mapWidget);
 void update_map_look(std::uintptr_t mapWidget, float deltaSeconds);
@@ -5950,10 +5472,10 @@ private:
         std::vector<std::int32_t> indices;
     };
     void replace(List& list, std::uintptr_t address, const ArrayHeader& original);
-    List m_items, m_areas;
+    List m_items, m_hubs;
 };
-void hide_covered_labels(std::uintptr_t mapWidget);
-void hide_covered_places(std::uintptr_t mapWidget);
+void hide_covered_labels(std::uintptr_t mapWidget, const Vector3D& eye);
+void hide_covered_places(std::uintptr_t mapWidget, const Vector3D& eye);
 void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 void read_resort_ground(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 bool update_clean_view(std::uintptr_t mapWidget);
@@ -5962,7 +5484,7 @@ bool update_distance_slider(std::uintptr_t mapWidget);
 void update_way_panel(std::uintptr_t mapWidget);
 void put_back_labels(std::uintptr_t mapWidget);
 
-void update_area_sight(std::uintptr_t mapWidget);
+void update_park_sight(std::uintptr_t mapWidget);
 
 void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSeconds) {
     g_strokesInstalled = false;
@@ -5978,11 +5500,12 @@ void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSe
         // The game only does this when the camera moves.
         if (!g_strokesInstalled) put_back_labels(mapWidget);
     }
-    update_area_sight(mapWidget);
+    update_park_sight(mapWidget);
     update_ground_shading(mapWidget);
     const bool moved = g_strokesInstalled || slid;
     if (!moved && (g_alongLabels.empty() || mapWidget != g_alongMapWidget)) return;
-    if (moved) hide_covered_labels(mapWidget);
+    const auto camera = moved ? map_camera(mapWidget) : std::nullopt;
+    if (camera) hide_covered_labels(mapWidget, camera->origin);
     if (!g_alongLabels.empty() && mapWidget == g_alongMapWidget) {
         std::uintptr_t canvas = 0;
         std::uint8_t visibility = kCollapsed;
@@ -5991,21 +5514,16 @@ void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSe
             visibility != kCollapsed && visibility != kHidden && !clean_view_hides_names();
         if (moved) update_along_labels(mapWidget, false, false);
     }
-    if (moved) hide_covered_places(mapWidget);
+    if (camera) hide_covered_places(mapWidget, camera->origin);
     g_strokesInstalled = false;
 }
 
-// Run the final label styling pass after native rebuild has completed.
-// The native function returns double and takes three pointer-sized arguments.
+// The game builds the map when it opens, and for every other face of the resort. What this
+// needs to know comes first; then its labels are changed and placed.
 double __fastcall hooked_full_map_rebuild(std::uintptr_t mapWidget,
                                           std::uintptr_t a2,
                                           std::uintptr_t a3) {
     reload_visual_settings_if_changed();
-    if (g_idLabelStyleEnabled) {
-        std::lock_guard<std::mutex> lock(g_mapAttachmentMutex);
-        g_mapAttachmentByObjectIndex.clear();
-    }
-    g_captureMapAttachments.store(g_idLabelStyleEnabled, std::memory_order_release);
     g_wayDown = {};
     g_wayTurn = {};
     g_network = {};
@@ -6022,54 +5540,13 @@ double __fastcall hooked_full_map_rebuild(std::uintptr_t mapWidget,
     update_legend_length(mapWidget, a2);
     raise_summit_labels(mapWidget, a2);
     find_checked_labels(mapWidget, a2);
-    hide_covered_labels(mapWidget);
-    g_captureMapAttachments.store(false, std::memory_order_release);
-    if (g_idLabelStyleEnabled) {
-        apply_id_label_style_pass(mapWidget, a2);
-        // No stale widget pointers/object indexes should survive a rebuild.
-        std::lock_guard<std::mutex> lock(g_mapAttachmentMutex);
-        g_mapAttachmentByObjectIndex.clear();
-    } else {
-        apply_map_label_style_pass(mapWidget, "rebuild-end");
-    }
+    const auto camera = map_camera(mapWidget);
+    if (camera) hide_covered_labels(mapWidget, camera->origin);
+    style_bowl_labels(mapWidget, a2);
     colour_trail_names(mapWidget);
     rebuild_along_labels(mapWidget, a2);
-    hide_covered_places(mapWidget);
+    if (camera) hide_covered_places(mapWidget, camera->origin);
     return result;
-}
-
-// The StrokeLayer's circle markers come from its native-owned stroke records.
-// Change only Num fields, AFTER map labels have been computed from the intact
-// generator output. Preserve Data/Max, record count and source indexes so the
-// game can still free all allocations normally and other trails remain intact.
-int suppress_hidden_bowl_strokes(
-    std::uintptr_t installedStrokeArray,
-    const std::array<std::uint64_t, 8>& replacedIndices) {
-    if (!installedStrokeArray) return -1;
-    ArrayHeader strokes{};
-    if (!read_at(installedStrokeArray, strokes) || !strokes.data || strokes.num < 0 ||
-        strokes.num > 16384 || strokes.max < strokes.num) return -1;
-    int suppressed = 0;
-    constexpr std::int32_t zero = 0;
-    for (int i = 0; i < strokes.num; ++i) {
-        const auto record = strokes.data + static_cast<std::uintptr_t>(i) * 72;
-        std::int32_t sourceIndex = -1;
-        ArrayHeader points{}, flags{};
-        if (!read_at(record + 0x38, sourceIndex) ||
-            !read_at(record, points) || !read_at(record + 0x10, flags))
-            return -1;
-        if (sourceIndex < 0 || sourceIndex >= kMaxSourceRecords ||
-            !(replacedIndices[static_cast<std::size_t>(sourceIndex) / 64] &
-              (1ULL << (static_cast<std::size_t>(sourceIndex) % 64)))) continue;
-        if (points.num < 0 || points.num > 4096 || points.max < points.num ||
-            flags.num < 0 || flags.num > 4096 || flags.max < flags.num)
-            return -1;
-        if (!safe_copy(reinterpret_cast<void*>(record + 8), &zero, sizeof(zero)) ||
-            !safe_copy(reinterpret_cast<void*>(record + 0x18), &zero, sizeof(zero)))
-            return -1;
-        ++suppressed;
-    }
-    return suppressed;
 }
 
 bool plausible_geometry(const std::vector<Vector3D>& p) {
@@ -6081,10 +5558,9 @@ bool plausible_geometry(const std::vector<Vector3D>& p) {
     return true;
 }
 
-// For each elevation slice through the perimeter, intersect the 3-D boundary
-// edges with that Z level, then take the midpoint of the widest intersecting
-// pair. This produces descending centreline vertices, without modifying world
-// trails or needing a navmesh. It is an approximation for highly concave bowls.
+// The line down the middle of a bowl, from top to bottom. At each of a number of heights it
+// goes through the middle between those two places on the outline that are furthest apart.
+// For a bowl with deep bays this is only roughly its middle.
 std::vector<Vector3D> slice_centerline(const std::vector<Vector3D>& ring) {
     std::vector<Vector3D> result;
     if (!plausible_geometry(ring)) return result;
@@ -6098,7 +5574,7 @@ std::vector<Vector3D> slice_centerline(const std::vector<Vector3D>& ring) {
 
     struct Cross { double x, y; };
     for (int s = 0; s < kCenterlineSlices; ++s) {
-        // Avoid apex/end degeneracy, so two boundary intersections are available.
+        // Not quite from the very top to the very bottom, where the outline is only a point.
         const double fraction = 0.02 + 0.96 * static_cast<double>(s) / (kCenterlineSlices - 1);
         const double elevation = maxZ - relief * fraction;
         std::vector<Cross> intersections;
@@ -6133,210 +5609,159 @@ std::vector<Vector3D> slice_centerline(const std::vector<Vector3D>& ring) {
         result.push_back({center.x, center.y, elevation});
     }
     if (result.size() < 8) return {};
-    // Softly smooth XY, preserving strict top-to-bottom elevation order.
+    // Smoothed on the level only, so that it keeps going down.
     std::vector<Vector3D> smooth = result;
     for (std::size_t i = 1; i + 1 < result.size(); ++i) {
         smooth[i].x = (result[i-1].x + 2 * result[i].x + result[i+1].x) * 0.25;
         smooth[i].y = (result[i-1].y + 2 * result[i].y + result[i+1].y) * 0.25;
     }
-    // Reject impossible output rather than forwarding it to native renderer.
     for (const auto& p : smooth) {
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return {};
     }
     return smooth;
 }
 
-// Check the *live* geometry-record fields before changing any data. A wrong
-// table stride usually produces many invalid TArray headers or bool flags.
-// This is intentionally tolerant of empty records and unknown shape types;
-// individual bowls are still checked with plausible_geometry().
-bool plausible_source_record_table(const std::vector<std::byte>& records,
-                                   std::int32_t count, int& malformed) {
+// Whether the copied records are what they should be. If their size was another one, most
+// would have impossible lists of points or flags. What is in a list is checked later.
+bool plausible_source_records(const std::vector<std::byte>& records, std::int32_t count, int& malformed) {
     malformed = 0;
-    if (count < 1 || count > kMaxSourceRecords ||
-        records.size() != static_cast<std::size_t>(count) * kSourceRecordBytes)
-        return false;
-    for (int i = 0; i < count; ++i) {
+    for (std::int32_t i = 0; i < count; ++i) {
         const auto* record = records.data() + static_cast<std::size_t>(i) * kSourceRecordBytes;
         ArrayHeader points{};
-        std::uint8_t closed = 0;
-        std::memcpy(&points, record + 24, sizeof(points));
-        std::memcpy(&closed, record + 40, sizeof(closed));
-        if (closed > 1 || points.num < 0 || points.max < points.num ||
-            points.max > 1000000 ||
-            (points.num > 0 && (points.data < 0x10000 || (points.data & 7) != 0)))
-            ++malformed;
+        std::uint8_t ring = 0;
+        std::memcpy(&points, record + kSourceRecordPointsOffset, sizeof(points));
+        std::memcpy(&ring, record + kSourceRecordRingOffset, sizeof(ring));
+        if (ring > 1 || points.num < 0 || points.max < points.num || points.max > 1000000 ||
+            (points.num > 0 && (points.data < 0x10000 || (points.data & 7) != 0))) ++malformed;
     }
-    return malformed <= std::max(3, count / 4);
+    return malformed * 4 <= count;
 }
 
-// Every invocation is synchronous. Build private shallow copies of the source
-// context + 144-byte record table, with owned centreline arrays. Never modify
-// the game's actual input array, world geometry, or persistent resort data.
+// The line down the middle of each bowl, kept for as long as its outline stays the same.
+struct BowlShape { std::vector<Vector3D> outline, centreline; };
+std::unordered_map<std::int32_t, BowlShape> g_bowlShapes; // by source-record index
+
+// Null if a record's points are not the outline of a bowl that can be drawn as a line.
+const BowlShape* bowl_shape(std::int32_t index, const ArrayHeader& points) {
+    auto& shape = g_bowlShapes[index];
+    const auto count = static_cast<std::size_t>(points.num);
+    const std::size_t bytes = count * sizeof(Vector3D);
+    if (shape.outline.size() != count || !same_bytes(shape.outline.data(), points.data, bytes)) {
+        shape.outline.resize(count);
+        if (!safe_copy(shape.outline.data(), reinterpret_cast<const void*>(points.data), bytes)) {
+            shape = {};
+            return nullptr;
+        }
+        shape.centreline = slice_centerline(shape.outline);
+    }
+    return shape.centreline.size() >= 2 ? &shape : nullptr;
+}
+
+void set_bowl_rings(std::vector<BowlRing> rings) {
+    if (rings == g_bowlRings) return;
+    g_bowlRings = std::move(rings);
+    ++g_bowlRingsVersion;
+}
+
+// The game makes the lines of its map from its data, for every frame in which the camera
+// moves. It gets a copy of the data in which every bowl is a line down its middle instead of
+// an outline. The game's own data stays as it is: its labels are placed by that.
 unsigned char __fastcall hooked_generator(std::uintptr_t mapWidget,
                                           std::uintptr_t sourceContext,
                                           unsigned char rebuildMode,
                                           std::uintptr_t output) {
-    reload_visual_settings_if_changed();
-    // This is the native map's dedicated LabelCanvas, not a global UMG panel.
-    std::uintptr_t labelCanvas = 0;
-    if (mapWidget && read_at(mapWidget + kMapLabelCanvasOffset, labelCanvas) && labelCanvas)
-        g_activeLabelCanvas.store(labelCanvas, std::memory_order_release);
-    // Native ID mode does not need per-record FText name extraction.
-    if (!g_idLabelStyleEnabled) refresh_bowl_names(sourceContext);
-    if (map_left_alone()) g_bowlRings.clear();
-    if (!sourceContext || map_left_alone()) {
-        publish_bowl_indices({});
-        return g_original(mapWidget, sourceContext, rebuildMode, output);
+    reload_visual_settings_if_changed(0.5);
+    const auto leave_as_it_is = [&] {
+        g_drawnBowls.reset();
+        return g_originalGenerator(mapWidget, sourceContext, rebuildMode, output);
+    };
+    if (map_left_alone()) {
+        set_bowl_rings({});
+        return leave_as_it_is();
     }
-
-    ArrayHeader originals{};
-    if (!read_at(sourceContext + 112, originals) || !originals.data ||
-        originals.num < 5 || originals.num > kMaxSourceRecords ||
-        originals.max < originals.num) {
-        publish_bowl_indices({});
-        return g_original(mapWidget, sourceContext, rebuildMode, output);
-    }
+    const ArrayHeader originals = source_records(sourceContext);
     alignas(16) std::array<std::byte, kSourceContextBytes> context{};
     std::vector<std::byte> records(static_cast<std::size_t>(originals.num) * kSourceRecordBytes);
-    if (!safe_copy(context.data(), reinterpret_cast<const void*>(sourceContext), context.size()) ||
-        !safe_copy(records.data(), reinterpret_cast<const void*>(originals.data), records.size())) {
-        publish_bowl_indices({});
-        return g_original(mapWidget, sourceContext, rebuildMode, output);
+    if (!originals.num ||
+        !safe_copy(context.data(), reinterpret_cast<const void*>(sourceContext), context.size()) ||
+        !safe_copy(records.data(), reinterpret_cast<const void*>(originals.data), records.size()))
+        return leave_as_it_is();
+    if (int malformed = 0; !plausible_source_records(records, originals.num, malformed)) {
+        write_status("WARNING: The map is left as it is: " + std::to_string(malformed) + " of " +
+                     std::to_string(originals.num) + " records are not as expected.");
+        return leave_as_it_is();
     }
 
-    int malformedSourceRecords = 0;
-    if (!plausible_source_record_table(records, originals.num, malformedSourceRecords)) {
-        publish_bowl_indices({});
-        write_status("LAYOUT runtime source-record check failed: malformed=" +
-                     std::to_string(malformedSourceRecords) +
-                     " of " + std::to_string(originals.num) +
-                     "; passing map through unchanged.");
-        return g_original(mapWidget, sourceContext, rebuildMode, output);
-    }
-    std::vector<std::vector<Vector3D>> paths(static_cast<std::size_t>(originals.num));
-    int bowlCount = 0, replaced = 0;
-    std::array<std::uint64_t, 8> replacedIndices{};
-    g_bowlRings.clear();
+    int bowls = 0;
+    std::bitset<kMaxSourceRecords> drawn;
+    std::vector<BowlRing> rings;
     g_parkRecords.clear();
-    for (int i = 0; i < originals.num; ++i) {
+    g_parkLinesVersion = 0;
+    for (std::int32_t i = 0; i < originals.num; ++i) {
         auto* record = records.data() + static_cast<std::size_t>(i) * kSourceRecordBytes;
-        std::uint8_t shape = 0, closed = 0;
+        std::uint8_t shape = 0, ring = 0;
         ArrayHeader points{};
-        std::memcpy(&shape, record, 1);
-        std::memcpy(&points, record + 24, sizeof(points));
-        std::memcpy(&closed, record + 40, 1);
         std::int32_t park = 0;
-        std::memcpy(&park, record + 0x80, sizeof(park));
+        std::memcpy(&shape, record, sizeof(shape));
+        std::memcpy(&points, record + kSourceRecordPointsOffset, sizeof(points));
+        std::memcpy(&ring, record + kSourceRecordRingOffset, sizeof(ring));
+        std::memcpy(&park, record + kSourceRecordParkOffset, sizeof(park));
         if (park != 0) g_parkRecords.insert(i);
-        // Closed multi-point records represent bowls; two-point shape-1
-        // records represent lift paths in the supported native layout.
-        if (shape != 0 || closed != 1 || points.num < 8 ||
-            points.num > kMaxCenterlineBowlPoints || points.max < points.num ||
-            !points.data) continue;
-        ++bowlCount;
-        std::vector<Vector3D> ring(static_cast<std::size_t>(points.num));
-        if (!safe_copy(ring.data(), reinterpret_cast<const void*>(points.data),
-                       ring.size() * sizeof(Vector3D)) || !plausible_geometry(ring)) continue;
-
-        auto& path = paths[static_cast<std::size_t>(i)];
-        path = slice_centerline(ring);
-        if (path.size() < 2 || path.size() > 512) continue;
-
+        // A bowl is a trail whose line is closed.
+        if (shape != 0 || ring != 1 || points.num < 8 || points.num > kMaxCenterlineBowlPoints ||
+            points.max < points.num || !points.data) continue;
+        ++bowls;
+        const auto* bowl = bowl_shape(i, points);
+        if (!bowl) continue;
         if (shades_bowls(g_strokeStyle)) {
             constexpr std::size_t kMostPoints = 64; // plenty for a tinted area
-            BowlRing outline{i, {}};
-            const std::size_t step = (ring.size() + kMostPoints - 1) / kMostPoints;
-            for (std::size_t k = 0; k < ring.size(); k += step) outline.points.push_back(ring[k]);
-            g_bowlRings.push_back(std::move(outline));
+            auto& outline = rings.emplace_back(BowlRing{i, {}});
+            const std::size_t step = (bowl->outline.size() + kMostPoints - 1) / kMostPoints;
+            for (std::size_t k = 0; k < bowl->outline.size(); k += step) outline.points.push_back(bowl->outline[k]);
         }
-        const std::uintptr_t newData = reinterpret_cast<std::uintptr_t>(path.data());
-        const auto newCount = static_cast<std::int32_t>(path.size());
-        const std::uint8_t open = 0;
-        std::memcpy(record + 24, &newData, sizeof(newData));
-        std::memcpy(record + 32, &newCount, sizeof(newCount));
-        std::memcpy(record + 36, &newCount, sizeof(newCount));
-        std::memcpy(record + 40, &open, sizeof(open));
-        ++replaced;
-        replacedIndices[static_cast<std::size_t>(i) / 64] |=
-            1ULL << (static_cast<std::size_t>(i) % 64);
+        const ArrayHeader line = array_header(bowl->centreline);
+        constexpr std::uint8_t kOpen = 0;
+        std::memcpy(record + kSourceRecordPointsOffset, &line, sizeof(line));
+        std::memcpy(record + kSourceRecordRingOffset, &kOpen, sizeof(kOpen));
+        drawn.set(static_cast<std::size_t>(i));
     }
+    set_bowl_rings(std::move(rings));
 
-    auto patched = originals;
-    patched.data = reinterpret_cast<std::uintptr_t>(records.data());
-    patched.max = originals.num;
-    std::memcpy(context.data() + 112, &patched, sizeof(patched));
-    const auto call = g_mapCalls.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (call <= 12) {
-        write_status("Map call " + std::to_string(call) +
-                     ": closed_bowls=" + std::to_string(bowlCount) +
-                     ", replaced=" + std::to_string(replaced) +
-                     ", view_mode=" + std::to_string(static_cast<int>(rebuildMode)));
-    }
-    // The original function consumes these arrays synchronously and generates
-    // the game's own map stroke objects. All temporary storage is still alive.
-    const auto result = g_original(mapWidget,
-        reinterpret_cast<std::uintptr_t>(context.data()), rebuildMode, output);
-    if (result != 0) {
-        // CRITICAL: do not blank point arrays here. The parent map full-rebuild
-        // function still reads them to place trail-name labels. Hidden-mode
-        // suppression is deferred to hooked_install_map_strokes instead.
-        publish_bowl_indices(replacedIndices);
-        std::uintptr_t layer = 0;
-        if (read_at(mapWidget + kMapStrokeLayerOffset, layer) && layer)
-            g_mapStrokeLayer.store(layer, std::memory_order_release);
-    } else {
-        publish_bowl_indices({});
-    }
+    const ArrayHeader patched{reinterpret_cast<std::uintptr_t>(records.data()), originals.num, originals.num};
+    std::memcpy(context.data() + kSourceRecordsOffset, &patched, sizeof(patched));
+    static int logs = 0;
+    if (logs++ < 12)
+        write_status("Bowls: " + std::to_string(drawn.count()) + " of " + std::to_string(bowls) +
+                     " drawn as a line, mode " + std::to_string(rebuildMode));
+    const auto result = g_originalGenerator(mapWidget, reinterpret_cast<std::uintptr_t>(context.data()),
+                                            rebuildMode, output);
+    if (result) g_drawnBowls = drawn;
+    else g_drawnBowls.reset();
+    std::uintptr_t layer = 0;
+    if (result && read_at(mapWidget + kMapStrokeLayerOffset, layer) && layer) g_mapStrokeLayer = layer;
     return result;
 }
 
-// Size of a reflected function's parameters, including its return value.
-std::size_t parameter_bytes(RC::Unreal::UFunction* fn) {
-    std::size_t end = 0;
-    // Parameters are the function's own properties (no super class).
-    for (RC::Unreal::FProperty* property : RC::Unreal::TFieldRange<RC::Unreal::FProperty>(
-             fn, RC::Unreal::EFieldIterationFlags::IncludeDeprecated))
-        end = std::max(end, static_cast<std::size_t>(property->GetOffset_Internal() +
-                                                     property->GetSize()));
-    return end;
-}
-
-// Look up what is needed to find the legend panel on screen. Optional: if
-// anything is missing, names may be drawn over the legend.
+// Finds what tells where the legend's panel is on the screen. Without it, names along
+// trails may cover the legend.
 void resolve_legend_functions() {
-    const auto find = [](const wchar_t* path) {
-        return RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(
-            nullptr, nullptr, path);
-    };
-    g_along.getGeometry = find(L"/Script/UMG.Widget:GetCachedGeometry");
-    g_along.getLocalSize = find(L"/Script/UMG.SlateBlueprintLibrary:GetLocalSize");
-    g_along.localToAbsolute = find(L"/Script/UMG.SlateBlueprintLibrary:LocalToAbsolute");
-    g_along.absoluteToLocal = find(L"/Script/UMG.SlateBlueprintLibrary:AbsoluteToLocal");
-    g_along.slateLibrary = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UObject*>(
-        nullptr, nullptr, STR("/Script/UMG.Default__SlateBlueprintLibrary"));
-    auto* mapClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.ResortMapViewWidget"));
-    auto* legend = mapClass ? mapClass->GetPropertyByNameInChain(STR("LegendPanel")) : nullptr;
+    g_along.getGeometry = find_object<RC::Unreal::UFunction>(L"/Script/UMG.Widget:GetCachedGeometry");
     const std::size_t bytes = g_along.getGeometry ? parameter_bytes(g_along.getGeometry) : 0;
-    if (!legend || !g_along.slateLibrary || !g_along.getLocalSize || !g_along.localToAbsolute ||
-        !g_along.absoluteToLocal || bytes < 16 || bytes % 8 != 0 || bytes > 0xC0 ||
-        parameter_bytes(g_along.getLocalSize) != bytes + sizeof(Vector2D) ||
-        parameter_bytes(g_along.localToAbsolute) != bytes + 2 * sizeof(Vector2D) ||
-        parameter_bytes(g_along.absoluteToLocal) != bytes + 2 * sizeof(Vector2D)) {
-        write_status("WARNING: Legend panel lookup unavailable; trail names may cover the legend.");
-        return;
-    }
-    g_along.legendOffset = static_cast<std::size_t>(legend->GetOffset_Internal());
-    g_along.geometryBytes = bytes;
+    g_along.getLocalSize = find_function(L"/Script/UMG.SlateBlueprintLibrary:GetLocalSize", bytes + sizeof(Vector2D));
+    g_along.localToAbsolute =
+        find_function(L"/Script/UMG.SlateBlueprintLibrary:LocalToAbsolute", bytes + 2 * sizeof(Vector2D));
+    g_along.absoluteToLocal =
+        find_function(L"/Script/UMG.SlateBlueprintLibrary:AbsoluteToLocal", bytes + 2 * sizeof(Vector2D));
+    g_along.slateLibrary = find_object(L"/Script/UMG.Default__SlateBlueprintLibrary");
+    if (g_along.slateLibrary && g_along.getLocalSize && g_along.localToAbsolute && g_along.absoluteToLocal &&
+        bytes >= 16 && bytes % 8 == 0 && bytes <= 0xC0 &&
+        find_offset(L"/Script/SkiResortSimulator.ResortMapViewWidget", L"LegendPanel", 0, g_along.legendOffset))
+        g_along.geometryBytes = bytes;
+    else
+        write_status("WARNING: Names along trails may cover the legend.");
 }
 
-// Look up what shaded bowls and the trail register need. Each part is
-// optional: without it the matching option has no effect.
-struct MapTilt {
-    RC::Unreal::UFunction* getPawn = nullptr;
-    RC::Unreal::UClass* pawnClass = nullptr;
-    bool ready = false;
+struct TiltedCamera {
     std::uintptr_t pawn = 0;
     std::size_t field = 0;           // the camera's pitch, yaw and roll, in degrees
     std::set<std::size_t> rejected;  // places that turned out to be something else
@@ -6346,272 +5771,180 @@ struct MapTilt {
     double base = 0.0;               // the game's own pitch
     double offset = 0.0;             // degrees added to it; more is flatter
     double written = 0.0;
+};
+struct MapTilt : TiltedCamera {
+    RC::Unreal::UFunction* getPawn = nullptr;
+    RC::Unreal::UClass* pawnClass = nullptr;
+    bool ready = false;
     std::int32_t face = -1;
     POINT mouse{};
     bool dragging = false;
     int logs = 0, gameMoves = 0;
 } g_tilt;
 
+// Finds the camera, the trails and the junctions of the resort. Each is optional: without
+// it the options that need it have no effect.
 void resolve_world_functions() {
-    using RC::Unreal::UObjectGlobals::StaticFindObject;
-    const auto find = [](const wchar_t* path) {
-        return StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, path);
-    };
-    const auto sized = [](RC::Unreal::UFunction* fn, std::size_t bytes) {
-        return fn && parameter_bytes(fn) == bytes;
-    };
-    g_world.getOwningPlayer = find(L"/Script/UMG.Widget:GetOwningPlayer");
-    g_world.getCameraManager = find(L"/Script/Engine.GameplayStatics:GetPlayerCameraManager");
-    g_tilt.getPawn = find(L"/Script/Engine.Controller:K2_GetPawn");
-    g_tilt.pawnClass = StaticFindObject<RC::Unreal::UClass*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.SkiResortCameraPawn"));
-    g_world.getCameraLocation = find(L"/Script/Engine.PlayerCameraManager:GetCameraLocation");
-    g_world.getCameraRotation = find(L"/Script/Engine.PlayerCameraManager:GetCameraRotation");
-    g_world.project = find(L"/Script/Engine.GameplayStatics:ProjectWorldToScreen");
-    g_world.gameplay = StaticFindObject<RC::Unreal::UObject*>(
-        nullptr, nullptr, STR("/Script/Engine.Default__GameplayStatics"));
-    g_world.projectionReady = g_world.gameplay && sized(g_world.getOwningPlayer, 8) &&
-        sized(g_world.getCameraManager, sizeof(CameraManagerParams)) &&
-        sized(g_world.getCameraLocation, sizeof(Vector3D)) &&
-        sized(g_world.getCameraRotation, sizeof(Vector3D)) &&
-        sized(g_world.project, offsetof(ProjectParams, result) + 1);
-    if (!g_world.projectionReady) {
-        const auto bytes = [](RC::Unreal::UFunction* fn) {
-            return fn ? std::to_string(parameter_bytes(fn)) : std::string("missing");
-        };
-        write_status("Projection lookups (parameter bytes): player=" + bytes(g_world.getOwningPlayer) +
-                     " manager=" + bytes(g_world.getCameraManager) +
-                     " location=" + bytes(g_world.getCameraLocation) +
-                     " rotation=" + bytes(g_world.getCameraRotation) +
-                     " project=" + bytes(g_world.project) +
-                     " library=" + std::to_string(g_world.gameplay != nullptr));
-    }
+    g_world.getOwningPlayer = find_function(L"/Script/UMG.Widget:GetOwningPlayer", 8);
+    g_world.getCameraManager =
+        find_function(L"/Script/Engine.GameplayStatics:GetPlayerCameraManager", sizeof(CameraManagerParams));
+    g_world.getCameraLocation = find_function(L"/Script/Engine.PlayerCameraManager:GetCameraLocation", sizeof(Vector3D));
+    g_world.getCameraRotation = find_function(L"/Script/Engine.PlayerCameraManager:GetCameraRotation", sizeof(Vector3D));
+    g_world.project =
+        find_function(L"/Script/Engine.GameplayStatics:ProjectWorldToScreen", offsetof(ProjectParams, result) + 1);
+    g_world.gameplay = find_object(L"/Script/Engine.Default__GameplayStatics");
+    g_world.projectionReady = g_world.gameplay && g_world.getOwningPlayer && g_world.getCameraManager &&
+        g_world.getCameraLocation && g_world.getCameraRotation && g_world.project;
 
-    g_tilt.ready = g_world.projectionReady && sized(g_tilt.getPawn, 8) && g_tilt.pawnClass;
-    write_status(std::string("Map tilt: ") + (g_tilt.ready ? "ready" : "unavailable"));
+    g_tilt.getPawn = find_function(L"/Script/Engine.Controller:K2_GetPawn", 8);
+    g_tilt.pawnClass = find_class(L"/Script/SkiResortSimulator.SkiResortCameraPawn");
+    g_tilt.ready = g_world.projectionReady && g_tilt.getPawn && g_tilt.pawnClass;
 
-    g_world.getSubsystem = find(L"/Script/Engine.SubsystemBlueprintLibrary:GetWorldSubsystem");
-    g_world.subsystemLibrary = StaticFindObject<RC::Unreal::UObject*>(
-        nullptr, nullptr, STR("/Script/Engine.Default__SubsystemBlueprintLibrary"));
-    g_world.trailMapClass = StaticFindObject<RC::Unreal::UClass*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.TrailMapSubsystem"));
-    auto* info = StaticFindObject<RC::Unreal::UStruct*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.TrailInfo"));
-    auto* curve = StaticFindObject<RC::Unreal::UStruct*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.TrailCurve"));
-    // size 0 = do not check
-    const auto field = [](RC::Unreal::UStruct* owner, const wchar_t* name, std::size_t size,
-                          std::size_t& offset) {
-        auto* property = owner ? owner->GetPropertyByNameInChain(name) : nullptr;
-        if (!property || (size && static_cast<std::size_t>(property->GetSize()) != size)) return false;
-        offset = static_cast<std::size_t>(property->GetOffset_Internal());
-        return true;
-    };
+    g_world.getSubsystem = find_function(L"/Script/Engine.SubsystemBlueprintLibrary:GetWorldSubsystem",
+                                         sizeof(WorldSubsystemParams));
+    g_world.subsystemLibrary = find_object(L"/Script/Engine.Default__SubsystemBlueprintLibrary");
+    g_world.trailMapClass = find_class(L"/Script/SkiResortSimulator.TrailMapSubsystem");
+    auto* info = find_object<RC::Unreal::UStruct>(L"/Script/SkiResortSimulator.TrailInfo");
+    auto* junction = find_object<RC::Unreal::UStruct>(L"/Script/SkiResortSimulator.TrailNode");
     std::size_t id = 1, start = 0;
-    g_world.trailsReady = g_world.subsystemLibrary &&
-        sized(g_world.getSubsystem, sizeof(WorldSubsystemParams)) &&
-        field(g_world.trailMapClass, STR("RegisteredTrails"), 0x50, g_world.trails) &&
-        field(info, STR("TrailId"), 4, id) && id == 0 &&
-        field(info, STR("DisplayName"), 0, g_world.name) &&
-        field(info, STR("Curve"), 0, g_world.curveStart) &&
-        field(curve, STR("StartPoint"), sizeof(Vector3D), start) &&
-        field(info, STR("bIsGroomed"), 1, g_world.groomed) &&
-        field(info, STR("bNightSkiing"), 1, g_world.night);
+    g_world.trailsReady = g_world.subsystemLibrary && g_world.getSubsystem &&
+        find_offset(g_world.trailMapClass, L"RegisteredTrails", 0x50, g_world.trails) &&
+        find_offset(info, L"TrailId", 4, id) && id == 0 &&
+        find_offset(info, L"DisplayName", 0, g_world.name) &&
+        find_offset(info, L"Curve", 0, g_world.curveStart) &&
+        find_offset(L"/Script/SkiResortSimulator.TrailCurve", L"StartPoint", sizeof(Vector3D), start) &&
+        find_offset(info, L"bIsGroomed", 1, g_world.groomed) &&
+        find_offset(info, L"bNightSkiing", 1, g_world.night);
     if (g_world.trailsReady) {
-        if (!field(info, STR("Length"), sizeof(float), g_world.length)) g_world.length = 0;
+        find_offset(info, L"Length", sizeof(float), g_world.length);
         g_world.curveStart += start;
         g_world.trailSize = static_cast<std::size_t>(info->GetStructureSize());
         g_world.trailsReady = g_world.trailSize > g_world.night && g_world.trailSize % 8 == 0 &&
                               g_world.trailSize <= 0x1000;
     }
-    auto* junction = StaticFindObject<RC::Unreal::UStruct*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.TrailNode"));
     g_world.junctionsReady = g_world.trailsReady &&
-        field(g_world.trailMapClass, STR("TrailNodes"), sizeof(ArrayHeader), g_world.junctions) &&
-        field(junction, STR("WorldPosition"), sizeof(Vector3D), g_world.junctionPosition) &&
-        field(junction, STR("ConnectedTrailIds"), sizeof(ArrayHeader), g_world.junctionTrails);
+        find_offset(g_world.trailMapClass, L"TrailNodes", sizeof(ArrayHeader), g_world.junctions) &&
+        find_offset(junction, L"WorldPosition", sizeof(Vector3D), g_world.junctionPosition) &&
+        find_offset(junction, L"ConnectedTrailIds", sizeof(ArrayHeader), g_world.junctionTrails);
     if (g_world.junctionsReady) {
         g_world.junctionSize = static_cast<std::size_t>(junction->GetStructureSize());
         g_world.junctionsReady = g_world.junctionSize % 8 == 0 && g_world.junctionSize <= 0x400 &&
             g_world.junctionSize >= g_world.junctionTrails + sizeof(ArrayHeader) &&
             g_world.junctionSize >= g_world.junctionPosition + sizeof(Vector3D);
     }
-    write_status(std::string("Trail junctions: ") + (g_world.junctionsReady ? "ready" : "unavailable") +
-                 ", record=" + std::to_string(g_world.junctionSize) + " bytes");
-    write_status(std::string("Piste-map lookups: projection=") +
-                 (g_world.projectionReady ? "ready" : "unavailable") + ", trail register=" +
-                 (g_world.trailsReady ? "ready" : "unavailable") +
-                 ", trail record=" + std::to_string(g_world.trailSize) + " bytes");
+    const auto state = [](bool ready) { return ready ? "ready" : "unavailable"; };
+    write_status(std::string("Resort: camera ") + state(g_world.projectionReady) + ", tilt " + state(g_tilt.ready) +
+                 ", trails " + state(g_world.trailsReady) + ", junctions " + state(g_world.junctionsReady));
 }
 
-// Look up what names along trails need beyond the bowl-label styling. Returns
-// false (leaving the game's label positions alone) if anything is missing.
+// Finds what moves labels. False if anything is missing.
 bool resolve_along_label_functions() {
-    if (!g_layout.ready) return false;
-    struct Lookup { RC::Unreal::UFunction** target; const wchar_t* path; std::size_t bytes; };
-    const Lookup lookups[] = {
-        {&g_along.setAngle, L"/Script/UMG.Widget:SetRenderTransformAngle", sizeof(float)},
-        {&g_along.setPivot, L"/Script/UMG.Widget:SetRenderTransformPivot", sizeof(Vector2D)},
-        {&g_along.setTranslation, L"/Script/UMG.Widget:SetRenderTranslation", sizeof(Vector2D)},
-        {&g_along.setVisibility, L"/Script/UMG.Widget:SetVisibility", 1},
-        {&g_along.getVisibility, L"/Script/UMG.Widget:GetVisibility", 1},
-        {&g_along.prepass, L"/Script/UMG.Widget:ForceLayoutPrepass", 0},
-        {&g_along.getDesiredSize, L"/Script/UMG.Widget:GetDesiredSize", sizeof(Vector2D)},
-        {&g_along.setPosition, L"/Script/UMG.CanvasPanelSlot:SetPosition", sizeof(Vector2D)},
-        {&g_along.getViewportSize, L"/Script/UMG.WidgetLayoutLibrary:GetViewportSize",
-         sizeof(ViewportSizeParams)},
-        {&g_along.getViewportScale, L"/Script/UMG.WidgetLayoutLibrary:GetViewportScale",
-         offsetof(ViewportScaleParams, result) + sizeof(float)},
-    };
-    for (const auto& item : lookups) {
-        *item.target = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(
-            nullptr, nullptr, item.path);
-        if (!*item.target || parameter_bytes(*item.target) != item.bytes) {
-            std::string name;
-            for (const wchar_t* c = item.path; *c; ++c) name.push_back(static_cast<char>(*c));
-            write_status("WARNING: " + name + " missing or changed; trail names keep the "
-                         "game's positions.");
-            return false;
-        }
-    }
-    g_along.layoutLibrary = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UObject*>(
-        nullptr, nullptr, STR("/Script/UMG.Default__WidgetLayoutLibrary"));
-    auto* widgetClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-        nullptr, nullptr, STR("/Script/UMG.Widget"));
-    auto* visibility = widgetClass ? widgetClass->GetPropertyByNameInChain(STR("Visibility")) : nullptr;
-    if (!g_along.layoutLibrary || !visibility) {
-        write_status("WARNING: UMG layout library or Widget.Visibility missing; trail names "
-                     "keep the game's positions.");
-        return false;
-    }
-    g_along.visibilityOffset = static_cast<std::size_t>(visibility->GetOffset_Internal());
+    g_along.setAngle = find_function(L"/Script/UMG.Widget:SetRenderTransformAngle", sizeof(float));
+    g_along.setPivot = find_function(L"/Script/UMG.Widget:SetRenderTransformPivot", sizeof(Vector2D));
+    g_along.setTranslation = find_function(L"/Script/UMG.Widget:SetRenderTranslation", sizeof(Vector2D));
+    g_along.setTransform = find_function(L"/Script/UMG.Widget:SetRenderTransform", sizeof(WidgetTransform));
+    g_along.setVisibility = find_function(L"/Script/UMG.Widget:SetVisibility", 1);
+    g_along.getVisibility = find_function(L"/Script/UMG.Widget:GetVisibility", 1);
+    g_along.prepass = find_function(L"/Script/UMG.Widget:ForceLayoutPrepass", 0);
+    g_along.getDesiredSize = find_function(L"/Script/UMG.Widget:GetDesiredSize", sizeof(Vector2D));
+    g_along.setPosition = find_function(L"/Script/UMG.CanvasPanelSlot:SetPosition", sizeof(Vector2D));
+    g_along.getViewportSize =
+        find_function(L"/Script/UMG.WidgetLayoutLibrary:GetViewportSize", sizeof(ViewportSizeParams));
+    g_along.getViewportScale = find_function(L"/Script/UMG.WidgetLayoutLibrary:GetViewportScale",
+                                             offsetof(ViewportScaleParams, result) + sizeof(float));
+    g_along.layoutLibrary = find_object(L"/Script/UMG.Default__WidgetLayoutLibrary");
     resolve_legend_functions();
-    return true;
+    return g_along.setAngle && g_along.setPivot && g_along.setTranslation && g_along.setTransform &&
+           g_along.setVisibility && g_along.getVisibility && g_along.prepass && g_along.getDesiredSize &&
+           g_along.setPosition && g_along.getViewportSize && g_along.getViewportScale && g_along.layoutLibrary &&
+           find_offset(L"/Script/UMG.Widget", L"Visibility", 0, g_along.visibilityOffset);
 }
 
-// Read the UMG/Slate layouts that label styling depends on from reflection,
-// and check that each reflected UMG function's parameters have the size the
-// parameter buffers below assume. Any failure leaves label styling off (the
-// map line features are unaffected) and logs what did not match.
+// Finds the engine's widget classes, and the properties and functions that styling labels
+// and making panels needs. False if anything is missing or not laid out as expected.
 bool resolve_engine_layout() {
-    using RC::Unreal::FStructProperty;
     using RC::Unreal::UStruct;
-    std::string failure;
-    const auto fail = [&](const std::string& what) {
-        if (failure.empty()) failure = what;
-        return false;
-    };
-    // Offset (and optionally size) of a named property of a class or struct.
-    const auto narrow = [](const wchar_t* text) {
-        std::string out;
-        for (; *text; ++text) out.push_back(*text < 128 ? static_cast<char>(*text) : '?');
-        return out;
-    };
-    const auto field = [&](UStruct* owner, const wchar_t* name, std::size_t& offset,
-                           std::size_t* size = nullptr, UStruct** inner = nullptr) {
-        auto* property = owner ? owner->GetPropertyByNameInChain(name) : nullptr;
-        if (!property) return fail("missing property " + narrow(name));
-        offset = static_cast<std::size_t>(property->GetOffset_Internal());
-        if (size) *size = static_cast<std::size_t>(property->GetSize());
-        if (inner) {
-            auto* asStruct = RC::Unreal::CastField<FStructProperty>(property);
-            *inner = asStruct ? static_cast<UStruct*>(asStruct->GetStruct().Get()) : nullptr;
-            if (!*inner) return fail("property is not a struct: " + narrow(name));
-        }
-        return true;
-    };
-    const auto cls = [](const wchar_t* path) {
-        return RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, path);
-    };
-    auto* widgetTreeClass = cls(STR("/Script/UMG.WidgetTree"));
-    auto* widgetClass = cls(STR("/Script/UMG.Widget"));
+    g_textBlockClass = find_class(L"/Script/UMG.TextBlock");
+    g_panelWidgetClass = find_class(L"/Script/UMG.PanelWidget");
+    g_canvasPanelClass = find_class(L"/Script/UMG.CanvasPanel");
+    g_canvasSlotClass = find_class(L"/Script/UMG.CanvasPanelSlot");
+    g_borderClass = find_class(L"/Script/UMG.Border");
+    g_contentWidgetClass = find_class(L"/Script/UMG.ContentWidget");
+    if (!g_textBlockClass || !g_panelWidgetClass || !g_canvasPanelClass || !g_canvasSlotClass ||
+        !g_borderClass || !g_contentWidgetClass) return false;
 
+    // Where a property is and, if asked for, how large it is and its type if that is a struct.
+    const auto field = [](UStruct* owner, const wchar_t* name, std::size_t& offset,
+                          std::size_t* size = nullptr, UStruct** inner = nullptr) {
+        if (!find_offset(owner, name, 0, offset)) return false;
+        auto* property = owner->GetPropertyByNameInChain(name);
+        if (size) *size = static_cast<std::size_t>(property->GetSize());
+        if (!inner) return true;
+        auto* holder = RC::Unreal::CastField<RC::Unreal::FStructProperty>(property);
+        *inner = holder ? static_cast<UStruct*>(holder->GetStruct().Get()) : nullptr;
+        return *inner != nullptr;
+    };
     EngineLayout layout{};
-    UStruct* fontStruct = nullptr;
-    UStruct* fontOutline = nullptr;
-    UStruct* brushStruct = nullptr;
-    UStruct* tintStruct = nullptr;
-    UStruct* brushOutline = nullptr;
+    UStruct *font = nullptr, *fontOutline = nullptr, *brush = nullptr, *tint = nullptr, *brushOutline = nullptr;
     std::size_t fontOutlineOffset = 0, outlineSizeOffset = 0, outlineColorOffset = 0;
     std::size_t tintOffset = 0, specifiedOffset = 0, ruleOffset = 0;
     std::size_t brushOutlineOffset = 0, radiiOffset = 0, widthOffset = 0;
     std::size_t ignored = 0;
-    bool ok =
-        field(g_userWidgetClass, STR("WidgetTree"), layout.userWidgetTree) &&
-        field(widgetTreeClass, STR("RootWidget"), layout.widgetTreeRoot) &&
-        field(widgetClass, STR("Slot"), layout.widgetSlot) &&
-        field(g_canvasSlotClass, STR("LayoutData"), layout.slotLayout, &layout.slotLayoutSize) &&
-        field(g_canvasSlotClass, STR("bAutoSize"), layout.slotAutoSize) &&
-        field(g_canvasSlotClass, STR("ZOrder"), layout.slotZOrder) &&
-        field(g_textBlockClass, STR("Font"), ignored, &layout.fontSize, &fontStruct) &&
-        field(fontStruct, STR("OutlineSettings"), fontOutlineOffset, nullptr, &fontOutline) &&
-        field(fontOutline, STR("OutlineSize"), outlineSizeOffset) &&
-        field(fontOutline, STR("OutlineColor"), outlineColorOffset) &&
-        field(g_borderClass, STR("Background"), ignored, &layout.brushSize, &brushStruct) &&
-        field(brushStruct, STR("TintColor"), tintOffset, nullptr, &tintStruct) &&
-        field(tintStruct, STR("SpecifiedColor"), specifiedOffset) &&
-        field(tintStruct, STR("ColorUseRule"), ruleOffset) &&
-        field(brushStruct, STR("DrawAs"), layout.brushDrawAs) &&
-        field(brushStruct, STR("OutlineSettings"), brushOutlineOffset, nullptr, &brushOutline) &&
-        field(brushOutline, STR("CornerRadii"), radiiOffset, &layout.brushCornerRadiiSize) &&
-        field(brushOutline, STR("Width"), widthOffset);
-    if (ok) {
-        layout.fontOutlineSize = fontOutlineOffset + outlineSizeOffset;
-        layout.fontOutlineColor = fontOutlineOffset + outlineColorOffset;
-        layout.brushTintColor = tintOffset + specifiedOffset;
-        layout.brushTintRule = tintOffset + ruleOffset;
-        layout.brushCornerRadii = brushOutlineOffset + radiiOffset;
-        layout.brushOutlineWidth = brushOutlineOffset + widthOffset;
-        // Every write into the font and brush buffers must fit inside them,
-        // and FSlateColor must still be colour + rule (SlateColorParam).
-        ok = (layout.fontSize >= layout.fontOutlineColor + 16 &&
-              layout.fontSize >= layout.fontOutlineSize + 4 && layout.fontSize <= 0x400 &&
-              layout.brushSize >= layout.brushTintColor + 16 &&
-              layout.brushSize > layout.brushTintRule && layout.brushSize > layout.brushDrawAs &&
-              layout.brushSize >= layout.brushCornerRadii + layout.brushCornerRadiiSize &&
-              layout.brushSize >= layout.brushOutlineWidth + 4 && layout.brushSize <= 0x400 &&
-              layout.slotLayoutSize > 0 && layout.slotLayoutSize <= 0x200 &&
-              specifiedOffset == 0 && ruleOffset == offsetof(SlateColorParam, colorUseRule))
-            || fail("unexpected font/brush/slate-colour layout");
-    }
-    // Parameter sizes of every reflected UMG function the plugin calls.
-    const auto params = [&](RC::Unreal::UFunction* fn, const char* name, std::size_t expected) {
-        if (!fn) return fail(std::string("missing function ") + name);
-        const std::size_t end = parameter_bytes(fn);
-        if (end != expected)
-            return fail(std::string(name) + " parameters are " + std::to_string(end) +
-                        " bytes, expected " + std::to_string(expected));
-        return true;
-    };
-    ok = ok &&
-        params(g_setFontFn, "TextBlock.SetFont", layout.fontSize) &&
-        params(g_setColorFn, "TextBlock.SetColorAndOpacity", sizeof(SlateColorParam)) &&
-        params(g_getParentFn, "Widget.GetParent", sizeof(void*)) &&
-        params(g_getChildrenCountFn, "PanelWidget.GetChildrenCount", sizeof(std::int32_t)) &&
-        params(g_getChildAtFn, "PanelWidget.GetChildAt", sizeof(GetPanelChildParams)) &&
-        params(g_panelRemoveChildFn, "PanelWidget.RemoveChild",
-               offsetof(RemoveChildParams, result) + 1) &&
-        params(g_canvasAddChildFn, "CanvasPanel.AddChildToCanvas", sizeof(CanvasAddChildParams)) &&
-        params(g_borderSetContentFn, "ContentWidget.SetContent", sizeof(CanvasAddChildParams)) &&
-        params(g_borderSetBrushFn, "Border.SetBrush", layout.brushSize) &&
-        params(g_borderSetPaddingFn, "Border.SetPadding", sizeof(MarginParam)) &&
-        params(g_canvasSlotSetLayoutFn, "CanvasPanelSlot.SetLayout", layout.slotLayoutSize) &&
-        params(g_canvasSlotSetAutoSizeFn, "CanvasPanelSlot.SetAutoSize", 1) &&
-        params(g_canvasSlotSetZOrderFn, "CanvasPanelSlot.SetZOrder", sizeof(std::int32_t));
-    if (!ok) {
-        write_status("WARNING: Engine layout check failed (" + failure +
-                     "); bowl label styling disabled. Map lines are unaffected.");
+    if (!field(g_panelWidgetClass, L"Slot", layout.widgetSlot) || // that of any widget
+        !field(g_canvasSlotClass, L"LayoutData", layout.slotLayout, &layout.slotLayoutSize) ||
+        !field(g_canvasSlotClass, L"bAutoSize", layout.slotAutoSize) ||
+        !field(g_canvasSlotClass, L"ZOrder", layout.slotZOrder) ||
+        !field(g_textBlockClass, L"Font", ignored, &layout.fontSize, &font) ||
+        !field(font, L"OutlineSettings", fontOutlineOffset, nullptr, &fontOutline) ||
+        !field(fontOutline, L"OutlineSize", outlineSizeOffset) ||
+        !field(fontOutline, L"OutlineColor", outlineColorOffset) ||
+        !field(g_borderClass, L"Background", ignored, &layout.brushSize, &brush) ||
+        !field(brush, L"TintColor", tintOffset, nullptr, &tint) ||
+        !field(tint, L"SpecifiedColor", specifiedOffset) ||
+        !field(tint, L"ColorUseRule", ruleOffset) ||
+        !field(brush, L"DrawAs", layout.brushDrawAs) ||
+        !field(brush, L"OutlineSettings", brushOutlineOffset, nullptr, &brushOutline) ||
+        !field(brushOutline, L"CornerRadii", radiiOffset, &layout.brushCornerRadiiSize) ||
+        !field(brushOutline, L"Width", widthOffset)) return false;
+    layout.fontOutlineSize = fontOutlineOffset + outlineSizeOffset;
+    layout.fontOutlineColor = fontOutlineOffset + outlineColorOffset;
+    layout.brushTintColor = tintOffset + specifiedOffset;
+    layout.brushTintRule = tintOffset + ruleOffset;
+    layout.brushCornerRadii = brushOutlineOffset + radiiOffset;
+    layout.brushOutlineWidth = brushOutlineOffset + widthOffset;
+    // Everything written into a copy of a font or brush has to fit in it, and a Slate
+    // colour has to be a colour and its rule, as in SlateColorParam.
+    if (!(layout.fontSize >= layout.fontOutlineColor + 16 &&
+          layout.fontSize >= layout.fontOutlineSize + 4 && layout.fontSize <= 0x400 &&
+          layout.brushSize >= layout.brushTintColor + 16 &&
+          layout.brushSize > layout.brushTintRule && layout.brushSize > layout.brushDrawAs &&
+          layout.brushSize >= layout.brushCornerRadii + layout.brushCornerRadiiSize &&
+          layout.brushSize >= layout.brushOutlineWidth + 4 && layout.brushSize <= 0x400 &&
+          layout.slotLayoutSize > 0 && layout.slotLayoutSize <= 0x200 &&
+          specifiedOffset == 0 && ruleOffset == offsetof(SlateColorParam, colorUseRule))) {
+        write_status("WARNING: The engine's fonts, brushes or colours are not laid out as expected.");
         return false;
     }
-    layout.ready = true;
+
+    g_setFontFn = find_function(L"/Script/UMG.TextBlock:SetFont", layout.fontSize);
+    g_setColorFn = find_function(L"/Script/UMG.TextBlock:SetColorAndOpacity", sizeof(SlateColorParam));
+    g_getParentFn = find_function(L"/Script/UMG.Widget:GetParent", sizeof(void*));
+    g_getChildrenCountFn = find_function(L"/Script/UMG.PanelWidget:GetChildrenCount", sizeof(std::int32_t));
+    g_getChildAtFn = find_function(L"/Script/UMG.PanelWidget:GetChildAt", sizeof(GetPanelChildParams));
+    g_panelRemoveChildFn =
+        find_function(L"/Script/UMG.PanelWidget:RemoveChild", offsetof(RemoveChildParams, result) + 1);
+    g_canvasAddChildFn = find_function(L"/Script/UMG.CanvasPanel:AddChildToCanvas", sizeof(CanvasAddChildParams));
+    g_setContentFn = find_function(L"/Script/UMG.ContentWidget:SetContent", sizeof(CanvasAddChildParams));
+    g_borderSetBrushFn = find_function(L"/Script/UMG.Border:SetBrush", layout.brushSize);
+    g_borderSetPaddingFn = find_function(L"/Script/UMG.Border:SetPadding", sizeof(MarginParam));
+    g_canvasSlotSetLayoutFn = find_function(L"/Script/UMG.CanvasPanelSlot:SetLayout", layout.slotLayoutSize);
+    g_canvasSlotSetAutoSizeFn = find_function(L"/Script/UMG.CanvasPanelSlot:SetAutoSize", 1);
+    g_canvasSlotSetZOrderFn = find_function(L"/Script/UMG.CanvasPanelSlot:SetZOrder", sizeof(std::int32_t));
+    layout.ready = g_setFontFn && g_setColorFn && g_getParentFn && g_getChildrenCountFn && g_getChildAtFn &&
+        g_panelRemoveChildFn && g_canvasAddChildFn && g_setContentFn && g_borderSetBrushFn &&
+        g_borderSetPaddingFn && g_canvasSlotSetLayoutFn && g_canvasSlotSetAutoSizeFn && g_canvasSlotSetZOrderFn;
     g_layout = layout;
-    const auto hex = [](std::size_t v) { std::ostringstream ss; ss << "0x" << std::hex << v; return ss.str(); };
-    write_status("Engine layout from reflection: WidgetTree=" + hex(layout.userWidgetTree) +
-                 " Root=" + hex(layout.widgetTreeRoot) + " Slot=" + hex(layout.widgetSlot) +
-                 " CanvasSlot=" + hex(layout.slotLayout) + "/" + hex(layout.slotAutoSize) +
-                 "/" + hex(layout.slotZOrder) + " Font=" + hex(layout.fontSize) +
-                 " Brush=" + hex(layout.brushSize) + "; 13 UMG parameter checks passed.");
-    return true;
+    return layout.ready;
 }
 
 // --- Ground shading --------------------------------------------------------------
@@ -6694,13 +6027,15 @@ struct GroundShading {
     RC::Unreal::UClass* actorClass = nullptr;
     std::size_t meshOffset = 0;
     std::vector<GroundBowl> bowls;
-    std::uint64_t shape = 0; // fingerprint of the outlines that are laid out
+    std::uint64_t rings = 0; // g_bowlRingsVersion of the outlines that are laid out
+    StrokeStyle style = StrokeStyle::Hatched;
     bool active = false;
     int idleTicks = 0, frames = 0;
     double milliseconds = 0.0, longest = 0.0;
     std::size_t next = 0; // whose turn it is when there is more work than time
     int cuts = 0;
-    GroundObject changedMaterial; // its depth test is switched on while the map is open
+    GroundObject source;          // the material that the bowls' own ones are made from
+    GroundObject changedMaterial; // the same, while its depth test is switched on
 } g_ground;
 
 GroundObject ground_object(RC::Unreal::UObject* object) {
@@ -6716,10 +6051,6 @@ bool ground_object_alive(const GroundObject& held) {
            held.object->GetNamePrivate() == held.name;
 }
 
-RC::Unreal::FBoolProperty* ground_flag(RC::Unreal::UObject* material, const wchar_t* name) {
-    return RC::Unreal::CastField<RC::Unreal::FBoolProperty>(material->GetPropertyByNameInChain(name));
-}
-
 void remove_ground_shading(const char* reason) {
     if (!g_ground.active) return;
     int built = 0, removed = 0;
@@ -6733,7 +6064,7 @@ void remove_ground_shading(const char* reason) {
     // Give the game its own material back the way it was.
     bool restored = false;
     if (ground_object_alive(g_ground.changedMaterial))
-        if (auto* flag = ground_flag(g_ground.changedMaterial.object, STR("bDisableDepthTest"))) {
+        if (auto* flag = find_flag(g_ground.changedMaterial.object->GetClassPrivate(), L"bDisableDepthTest")) {
             flag->SetPropertyValueInContainer(g_ground.changedMaterial.object, true);
             restored = flag->GetPropertyValueInContainer(g_ground.changedMaterial.object);
         }
@@ -6753,18 +6084,15 @@ double ground_height(RC::Unreal::UObject* context, double x, double y) {
 }
 
 // --- Names in sight ------------------------------------------------------------
-// The game has lists of areas, lifts and trails for each face of the resort. It
-// shows those names even with a mountain in front, but never the others. Two
-// settings change the lists while the map is built: area and lift names can be
-// listed on every face, and whatever is behind a mountain can be left out. Names
-// that go behind a mountain while the camera moves are hidden as well; the game
-// decides again which labels show each time the camera moves.
-// The game calls these areas hubs, and so do the settings.
-enum class LabelKind { Area, Lift, Trail };
+// The game has lists of the hubs, lifts and trails to name on each face of the resort. It
+// shows those names even with a mountain in front. While the map is built, whatever is
+// behind a mountain is left out of the lists. Names that go behind one while the camera
+// moves are hidden as well; the game decides again which labels show each time it moves.
+enum class LabelKind { Hub, Lift, Trail };
 struct CheckedLabel {
     std::uint64_t handle = 0;
     RC::Unreal::UObject* widget = nullptr;
-    LabelKind kind = LabelKind::Area;
+    LabelKind kind = LabelKind::Hub;
     Vector3D low{}, high{}; // a hub's box
     bool ticketOffice = false;
 };
@@ -6773,39 +6101,70 @@ std::unordered_set<std::uint64_t> g_raisedSummits, g_yieldingHubs;
 std::vector<CheckedLabel> g_checkedLabels;
 std::uintptr_t g_checkedMapWidget = 0;
 
-bool hides_covered() { return g_coveredLines == 1; }
-std::unordered_map<std::uint64_t, float> g_terrainHeights; // corners of a coarse grid
+// Terrain heights at the corners of a grid of squares. Each is asked from the game when it
+// is first needed, and is 0 where the game has no terrain.
+class HeightGrid {
+public:
+    explicit HeightGrid(double square) : m_square(square) {}
+    double square() const { return m_square; }
+    static std::int32_t floor_of(double v) {
+        const auto whole = static_cast<std::int32_t>(v);
+        return whole - (whole > v);
+    }
+    double corner(RC::Unreal::UObject* context, std::int32_t column, std::int32_t row) {
+        const std::int32_t x = column >> kBits, y = row >> kBits;
+        if (!m_tile || x != m_x || y != m_y) {
+            if (m_tiles.size() >= kMostTiles) clear();
+            auto& tile = m_tiles[(static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) |
+                                 static_cast<std::uint32_t>(y)];
+            if (!tile) {
+                tile = std::make_unique<Tile>();
+                tile->fill(kUnknown);
+            }
+            m_tile = tile.get();
+            m_x = x;
+            m_y = y;
+        }
+        constexpr std::int32_t kWithin = (1 << kBits) - 1;
+        float& height = (*m_tile)[static_cast<std::size_t>(((row & kWithin) << kBits) | (column & kWithin))];
+        if (height == kUnknown)
+            height = static_cast<float>(ground_height(context, column * m_square, row * m_square));
+        return height;
+    }
+    void clear() {
+        m_tiles.clear();
+        m_tile = nullptr;
+    }
 
-std::unordered_map<std::uint64_t, float> g_edgeHeights; // every 5 m, only where the terrain ends
+private:
+    static constexpr int kBits = 5; // 32 by 32 corners in a tile
+    static constexpr std::size_t kMostTiles = 4096;
+    static constexpr float kUnknown = -1e30f;
+    using Tile = std::array<float, std::size_t{1} << (2 * kBits)>;
+    double m_square;
+    std::unordered_map<std::uint64_t, std::unique_ptr<Tile>> m_tiles;
+    Tile* m_tile = nullptr; // the last one used, often the next one too
+    std::int32_t m_x = 0, m_y = 0;
+};
+HeightGrid g_terrainHeights(4000.0); // every 40 m
+HeightGrid g_edgeHeights(500.0);     // every 5 m, only used where the terrain ends
 
 // The exact height for finding where the terrain ends; 0 past the end.
 double edge_height(RC::Unreal::UObject* context, double x, double y) {
-    constexpr double kCell = 500.0;
-    const auto column = static_cast<std::int32_t>(std::floor(x / kCell));
-    const auto row = static_cast<std::int32_t>(std::floor(y / kCell));
-    const auto key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(column)) << 32) |
-                     static_cast<std::uint32_t>(row);
-    if (g_edgeHeights.size() > 200000) g_edgeHeights.clear();
-    const auto [entry, added] = g_edgeHeights.try_emplace(key, 0.f);
-    if (added) entry->second = static_cast<float>(ground_height(context, column * kCell, row * kCell));
-    return entry->second;
+    const double square = g_edgeHeights.square();
+    return g_edgeHeights.corner(context, HeightGrid::floor_of(x / square), HeightGrid::floor_of(y / square));
 }
 
-// Terrain height from that grid; nothing where the game has no terrain.
+// Terrain height between the corners of the coarse grid; nothing where the game has no terrain.
 std::optional<double> coarse_height(RC::Unreal::UObject* context, double x, double y) {
-    constexpr double kCell = 4000.0; // 40 m
-    const double column = std::floor(x / kCell), row = std::floor(y / kCell);
-    const auto corner = [&](double c, double r) {
-        const auto key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(static_cast<std::int32_t>(c))) << 32) |
-                         static_cast<std::uint32_t>(static_cast<std::int32_t>(r));
-        const auto [entry, added] = g_terrainHeights.try_emplace(key, 0.f);
-        if (added) entry->second = static_cast<float>(ground_height(context, c * kCell, r * kCell));
-        return static_cast<double>(entry->second);
-    };
-    const double a = corner(column, row), b = corner(column + 1, row);
-    const double c = corner(column, row + 1), d = corner(column + 1, row + 1);
+    const double across = x / g_terrainHeights.square(), down = y / g_terrainHeights.square();
+    const auto column = HeightGrid::floor_of(across), row = HeightGrid::floor_of(down);
+    const double a = g_terrainHeights.corner(context, column, row);
+    const double b = g_terrainHeights.corner(context, column + 1, row);
+    const double c = g_terrainHeights.corner(context, column, row + 1);
+    const double d = g_terrainHeights.corner(context, column + 1, row + 1);
     if (a == 0.0 || b == 0.0 || c == 0.0 || d == 0.0) return std::nullopt;
-    const double u = x / kCell - column, v = y / kCell - row;
+    const double u = across - column, v = down - row;
     return (a * (1 - u) + b * u) * (1 - v) + (c * (1 - u) + d * u) * v;
 }
 
@@ -6814,26 +6173,30 @@ bool behind_terrain(RC::Unreal::UObject* context, const Vector3D& from, const Ve
                     double margin) {
     constexpr double kStep = 3000.0; // look at the terrain every 30 m
     constexpr double kNear = 6000.0; // the place's own slope does not count
-    const double distance = std::hypot(to.x - from.x, to.y - from.y);
-    if (!std::isfinite(distance) || distance > 1e7) return false;
-    for (double at = distance - kNear; at > kStep; at -= kStep) {
-        const double part = at / distance;
-        const auto height = coarse_height(context, from.x + (to.x - from.x) * part,
-                                          from.y + (to.y - from.y) * part);
-        if (height && *height > from.z + (to.z - from.z) * part + margin) return true;
+    const double dx = to.x - from.x, dy = to.y - from.y, dz = to.z - from.z;
+    const double level = std::hypot(dx, dy);
+    if (!std::isfinite(level) || level > 1e7) return false;
+    for (double at = level - kNear; at > kStep; at -= kStep) {
+        const double part = at / level;
+        const auto height = coarse_height(context, from.x + dx * part, from.y + dy * part);
+        if (height && *height > from.z + dz * part + margin) return true;
     }
     return false;
 }
 
 // Where the park trails are on the map now, and which of their points are in sight.
-void update_area_sight(std::uintptr_t mapWidget) {
+void update_park_sight(std::uintptr_t mapWidget) {
+    if (g_parkRecords.empty() || (!hides_covered() && !g_farLimit.on) || !have_map_lines(mapWidget)) {
+        g_parkLines.clear();
+        g_parkLinesVersion = 0;
+        return;
+    }
+    if (g_parkLinesVersion == g_mapLines.version) return;
+    g_parkLinesVersion = g_mapLines.version;
     g_parkLines.clear();
-    std::uintptr_t layer = 0;
-    if ((g_coveredLines != 1 && !g_farLimit.on) || g_parkRecords.empty() ||
-        !read_at(mapWidget + kMapStrokeLayerOffset, layer) || !layer) return;
-    for (auto& path : read_stroke_paths(layer))
-        if (g_parkRecords.count(path.index))
-            g_parkLines.push_back({std::move(path.points), std::move(path.visible)});
+    g_areasInSight.clear();
+    for (const auto& line : lines_in_reach())
+        if (g_parkRecords.count(line.index)) g_parkLines.push_back({line.points, line.visible});
     static bool logged = false;
     if (!logged && !g_parkLines.empty()) {
         logged = true;
@@ -6843,47 +6206,49 @@ void update_area_sight(std::uintptr_t mapWidget) {
 }
 
 constexpr double kRidgeMargin = 500.0; // 5 m, so that names do not flicker on a ridge
-// Areas count as seen from 20 m above the ground: their rooftops.
+// Hubs count as seen from 20 m above the ground: their rooftops.
 Vector3D rooftops(const Vector3D& ground) { return {ground.x, ground.y, ground.z + 2000.0}; }
 
-bool has_ticket_office(std::uintptr_t area) {
-    Guid id{};
-    if (!read_at(area, id)) return false;
-    const auto found = g_areaCapabilities.find(id);
-    return found != g_areaCapabilities.end() && (found->second & kTicketOffice);
+// Whether at least `share` of some places can be seen, also if there are none.
+bool enough_in_sight(RC::Unreal::UObject* context, const Vector3D& eye,
+                     const std::vector<Vector3D>& places, double share) {
+    const auto count = static_cast<double>(places.size());
+    double seen = 0.0, most = count; // so far, and if all the others can be seen
+    for (const auto& place : places) {
+        if (behind_terrain(context, eye, place, 0.0)) most -= 1.0;
+        else seen += 1.0;
+        if (seen / count >= share) return true;
+        if (most / count < share) return false;
+    }
+    return true;
 }
 
-// The part of a hub that can be seen, from 0 to 1: of its area or of its buildings,
-// whichever is less. The area often takes in a lot of open slope around them.
-double hub_in_sight(RC::Unreal::UObject* context, const Vector3D& eye, const Vector3D& low,
-                    const Vector3D& high) {
+// Whether at least `share` of a hub can be seen: both of its area, which often takes in
+// a lot of open slope, and of its buildings.
+bool hub_in_sight(RC::Unreal::UObject* context, const Vector3D& eye, const Vector3D& low,
+                  const Vector3D& high, double share) {
     constexpr int kSide = 5;
-    int seen = 0, known = 0;
+    std::vector<Vector3D> places;
     for (int i = 0; i < kSide; ++i)
         for (int j = 0; j < kSide; ++j) {
             const double x = low.x + (high.x - low.x) * (i + 0.5) / kSide;
             const double y = low.y + (high.y - low.y) * (j + 0.5) / kSide;
-            const auto ground = coarse_height(context, x, y);
-            if (!ground) continue;
-            ++known;
-            if (!behind_terrain(context, eye, {x, y, *ground + 400.0}, 0.0)) ++seen;
+            if (const auto ground = coarse_height(context, x, y)) places.push_back({x, y, *ground + 400.0});
         }
-    const double area = known ? static_cast<double>(seen) / known : 1.0;
-    seen = known = 0;
-    for (const auto& place : g_buildingPlaces) {
-        if (place.x < low.x || place.x > high.x || place.y < low.y || place.y > high.y) continue;
-        ++known;
-        if (!behind_terrain(context, eye, {place.x, place.y, place.z + 500.0}, 0.0)) ++seen;
-    }
-    return known ? std::min(area, static_cast<double>(seen) / known) : area;
+    if (!enough_in_sight(context, eye, places, share)) return false;
+    places.clear();
+    for (const auto& place : g_buildingPlaces)
+        if (place.x >= low.x && place.x <= high.x && place.y >= low.y && place.y <= high.y)
+            places.push_back({place.x, place.y, place.z + 500.0});
+    return enough_in_sight(context, eye, places, share);
 }
 
-// A hub with a ticket office is a place with buildings all over it: it needs
-// about half of it in sight. Others are small and count by their middle. `before`:
-// already hidden, so that a label does not flicker.
+// A hub with a ticket office is a place with buildings all over it: about half of it has to
+// be in sight. Others are small and count by their middle. `before`: it is hidden already,
+// which makes a small difference so that a label does not flicker.
 bool hub_covered(RC::Unreal::UObject* context, const Vector3D& eye, const Vector3D& centre,
                  const Vector3D& low, const Vector3D& high, bool ticketOffice, bool before) {
-    if (ticketOffice) return hub_in_sight(context, eye, low, high) < (before ? 0.60 : 0.50);
+    if (ticketOffice) return !hub_in_sight(context, eye, low, high, before ? 0.60 : 0.50);
     return behind_terrain(context, eye, rooftops(centre), before ? 0.0 : kRidgeMargin);
 }
 
@@ -6921,7 +6286,7 @@ std::optional<std::vector<std::int32_t>> read_face_list(const ArrayHeader& list,
     return result;
 }
 
-// Log what was covered, when that changes.
+// Logs what is behind a mountain when that changes.
 struct SightReport {
     const char* title;
     std::string last, covered;
@@ -6929,8 +6294,7 @@ struct SightReport {
     void begin() { covered.clear(); }
     void note(std::uintptr_t nameText) {
         if (!covered.empty()) covered += ", ";
-        for (const wchar_t c : ftext_to_label_name(reinterpret_cast<const RC::Unreal::FText*>(nameText)))
-            covered += c < 128 ? static_cast<char>(c) : '?';
+        covered += ascii(text_at(nameText));
     }
     void end(std::int32_t face) {
         const std::string line = std::string(title) + ": face=" + std::to_string(face) +
@@ -6950,84 +6314,64 @@ void LabelsInSight::replace(List& list, std::uintptr_t address, const ArrayHeade
 
 LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
     constexpr std::size_t kFacesOffset = 0xA0, kCurrentFaceOffset = 0xB0, kFaceBytes = 96;
-    constexpr std::size_t kFaceItemsOffset = 0x40, kFaceAreasOffset = 0x50, kAreaNameOffset = 0x78;
-    static SightReport areaReport{"HUBS"}, liftReport{"LIFTS"};
-    g_terrainHeights.clear(); // the terrain may have been reshaped
+    constexpr std::size_t kFaceItemsOffset = 0x40, kFaceHubsOffset = 0x50;
+    static SightReport hubReport{"HUBS"}, liftReport{"LIFTS"};
+    g_terrainHeights.clear(); // the terrain may have changed
     g_edgeHeights.clear();
-    ArrayHeader faces{};
+    const ArrayHeader faces = read_list(sourceContext ? sourceContext + kFacesOffset : 0, 64);
     std::int32_t face = -1;
-    if (!hides_covered() || !g_faceListsKnown || !g_ground.terrain ||
-        !g_ground.height || !mapWidget || !sourceContext ||
-        !read_at(sourceContext + kFacesOffset, faces) ||
-        !read_at(sourceContext + kCurrentFaceOffset, face) || !faces.data || faces.num < 1 ||
-        faces.num > 64 || faces.max < faces.num || face < 0 || face >= faces.num) return;
+    if (!hides_covered() || !g_faceListsKnown || !g_ground.terrain || !g_ground.height || !mapWidget ||
+        !faces.num || !read_at(sourceContext + kCurrentFaceOffset, face) || face < 0 || face >= faces.num) return;
     const auto camera = map_camera(mapWidget);
     if (!camera) return;
     auto* context = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
     const auto faceAddress = faces.data + static_cast<std::uintptr_t>(face) * kFaceBytes;
-    // The records and the face's list of them; false if anything looks wrong.
-    const auto read_lists = [&](std::size_t recordsOffset, std::size_t listOffset, std::int32_t most,
-                                ArrayHeader& records, ArrayHeader& listed, std::set<std::int32_t>& before) {
-        if (!read_at(sourceContext + recordsOffset, records) || !records.data || records.num < 1 ||
-            records.num > most || records.max < records.num ||
-            !read_at(faceAddress + listOffset, listed)) return false;
+    // The face's list of some records; false if it is not as expected.
+    const auto read_listed = [&](const ArrayHeader& records, std::size_t offset, ArrayHeader& listed,
+                                 std::set<std::int32_t>& before) {
+        if (!records.num || !read_at(faceAddress + offset, listed)) return false;
         const auto indices = read_face_list(listed, records.num);
         if (!indices) return false;
-        before.insert(indices->begin(), indices->end());
+        before = {indices->begin(), indices->end()};
         return true;
     };
 
-    ArrayHeader areas{}, listedAreas{};
+    const ArrayHeader hubs = hub_records(sourceContext);
+    ArrayHeader listedHubs{};
     std::set<std::int32_t> before;
-    if (read_lists(kAreaRecordsOffset, kFaceAreasOffset, 1024, areas, listedAreas, before)) {
+    if (read_listed(hubs, kFaceHubsOffset, listedHubs, before)) {
         bool readable = true;
-        areaReport.begin();
-        for (std::int32_t i = 0; i < areas.num && readable; ++i) {
-            if (!before.count(i)) continue;
-            const auto record = areas.data + static_cast<std::uintptr_t>(i) * kAreaRecordBytes;
+        hubReport.begin();
+        for (const std::int32_t i : before) {
+            const auto record = hub_record(hubs, i);
             Vector3D low{}, high{};
-            readable = read_at(record + kAreaBoxOffset, low) &&
-                       read_at(record + kAreaBoxOffset + sizeof(Vector3D), high);
+            readable = read_at(record + kHubBoxOffset, low) &&
+                       read_at(record + kHubBoxOffset + sizeof(Vector3D), high);
             if (!readable) break;
             Vector3D place{(low.x + high.x) / 2, (low.y + high.y) / 2, 0.0};
             place.z = ground_height(context, place.x, place.y);
-            const bool ticketOffice = has_ticket_office(record);
-            const bool hidden =
-                hub_covered(context, camera->origin, place, low, high, ticketOffice, false);
-            if (static std::atomic<unsigned int> reports{0}; ticketOffice && reports.fetch_add(1) < 400)
-                write_status("HUB " + std::to_string(i) + " in sight: " + std::to_string(static_cast<int>(
-                    100.0 * hub_in_sight(context, camera->origin, low, high))) + "% of " +
-                    std::to_string(static_cast<int>((high.x - low.x) / 100.0)) + "x" +
-                    std::to_string(static_cast<int>((high.y - low.y) / 100.0)) + "m" + (hidden ? ", hidden" : ""));
-            if (hidden) areaReport.note(record + kAreaNameOffset);
-            else m_areas.indices.push_back(i);
+            if (hub_covered(context, camera->origin, place, low, high, has_ticket_office(record), false))
+                hubReport.note(record + kHubNameOffset);
+            else m_hubs.indices.push_back(i);
         }
         if (readable) {
-            areaReport.end(face);
-            replace(m_areas, faceAddress + kFaceAreasOffset, listedAreas);
+            hubReport.end(face);
+            replace(m_hubs, faceAddress + kFaceHubsOffset, listedHubs);
         }
     }
 
     // Trails and lifts share a list.
-    ArrayHeader items{}, listedItems{};
-    before.clear();
-    if (!read_lists(0x70, kFaceItemsOffset, kMaxSourceRecords, items, listedItems, before))
-        return;
+    const ArrayHeader items = source_records(sourceContext);
+    ArrayHeader listedItems{};
+    if (!read_listed(items, kFaceItemsOffset, listedItems, before)) return;
     liftReport.begin();
-    for (std::int32_t i = 0; i < items.num; ++i) {
-        const auto record = items.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes;
-        if (!before.count(i)) continue;
+    for (const std::int32_t i : before) {
+        const auto record = source_record(items, i);
         std::uint8_t shape = 0xFF; // 0 = trail or bowl, 1 = lift
-        ArrayHeader points{};
         std::vector<Vector3D> path;
-        if (read_at(record, shape) && shape <= 1 && read_at(record + 0x18, points) && points.data &&
-            points.num >= 2 && points.num <= 4096 && points.max >= points.num) {
-            path.resize(static_cast<std::size_t>(points.num));
-            if (!safe_copy(path.data(), reinterpret_cast<const void*>(points.data),
-                           path.size() * sizeof(Vector3D))) path.clear();
-        }
+        if (read_at(record, shape) && shape <= 1) path = record_points(record);
         const bool lift = shape == 1;
-        const bool seen = path.empty() || line_in_sight(context, camera->origin, path, lift ? 2 : 1);
+        const bool seen = path.size() < 2 || line_in_sight(context, camera->origin, path, lift ? 2 : 1);
         if (seen) m_items.indices.push_back(i);
         if (lift && !seen) liftReport.note(record + kSourceRecordNameOffset);
     }
@@ -7036,98 +6380,87 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
 }
 
 LabelsInSight::~LabelsInSight() {
-    for (const auto* list : {&m_items, &m_areas})
+    for (const auto* list : {&m_items, &m_hubs})
         if (list->address)
             std::memcpy(reinterpret_cast<void*>(list->address), &list->original, sizeof(list->original));
 }
 
-// Collect the labels of a newly rebuilt map that may have to be hidden.
+// Collects the labels of a map that was just built which may have to be hidden.
 void find_checked_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
     g_checkedLabels.clear();
     g_coveredLabels.clear();
     g_checkedMapWidget = mapWidget;
     std::vector<PlacedLabel> placed;
-    ArrayHeader items{}, areas{};
-    RC::Unreal::UObject* canvas = nullptr;
-    if ((!hides_covered() && g_raisedSummits.empty() && map_left_alone()) || !g_along.ready || !g_ground.terrain || !g_ground.height || !mapWidget ||
-        !sourceContext || !read_at(sourceContext + 0x70, items) || !read_placed_labels(mapWidget, placed) ||
-        !read_at(mapWidget + kMapLabelCanvasOffset, canvas) || !canvas ||
-        !canvas->IsA(g_panelWidgetClass)) return;
-    if (!read_at(sourceContext + kAreaRecordsOffset, areas) || areas.num < 0 || areas.num > 1024 ||
-        areas.max < areas.num) areas = {};
+    auto* canvas = label_canvas(mapWidget);
+    if ((!hides_covered() && g_raisedSummits.empty() && map_left_alone()) || !g_along.ready ||
+        !g_ground.terrain || !g_ground.height || !canvas || !read_placed_labels(mapWidget, placed)) return;
+    const ArrayHeader items = source_records(sourceContext), hubs = hub_records(sourceContext);
     const auto children = canvas_children(canvas);
     for (const auto& item : placed) {
-        LabelKind kind = LabelKind::Area;
+        LabelKind kind = LabelKind::Hub;
         if (item.category == kLineLabel) {
             std::uint8_t shape = 0xFF;
-            if (!items.data || item.index < 0 || item.index >= items.num ||
-                !read_at(items.data + static_cast<std::uintptr_t>(item.index) * kSourceRecordBytes, shape) ||
-                shape > 1) continue;
+            if (item.index < 0 || item.index >= items.num ||
+                !read_at(source_record(items, item.index), shape) || shape > 1) continue;
             kind = shape == 1 ? LabelKind::Lift : LabelKind::Trail;
-        } else if (item.category != kAreaLabel) {
+        } else if (item.category != kHubLabel) {
             continue;
         }
         const auto child = children.find(static_cast<std::uint32_t>(item.handle));
         if (child == children.end()) continue;
         CheckedLabel label{item.handle, child->second, kind};
-        if (kind == LabelKind::Area && areas.data && item.index >= 0 && item.index < areas.num) {
-            const auto area = areas.data + static_cast<std::uintptr_t>(item.index) * kAreaRecordBytes;
-            label.ticketOffice = read_at(area + kAreaBoxOffset, label.low) &&
-                                 read_at(area + kAreaBoxOffset + sizeof(Vector3D), label.high) &&
-                                 has_ticket_office(area);
+        if (kind == LabelKind::Hub && item.index >= 0 && item.index < hubs.num) {
+            const auto hub = hub_record(hubs, item.index);
+            label.ticketOffice = read_at(hub + kHubBoxOffset, label.low) &&
+                                 read_at(hub + kHubBoxOffset + sizeof(Vector3D), label.high) &&
+                                 has_ticket_office(hub);
         }
         g_checkedLabels.push_back(label);
     }
 }
 
-// Call `use` with each label to check that the game still lists: those widgets exist.
-template<class Use>
-void each_checked_label(std::uintptr_t mapWidget, const Use& use) {
+// The labels to check that the game still lists, so that their widgets exist.
+struct ListedLabel { PlacedLabel item; const CheckedLabel* label; };
+std::vector<ListedLabel> listed_checked_labels(std::uintptr_t mapWidget) {
+    std::vector<ListedLabel> result;
     std::vector<PlacedLabel> placed;
-    if (g_checkedLabels.empty() || mapWidget != g_checkedMapWidget) return;
-    const auto camera = map_camera(mapWidget);
-    if (!camera || !read_placed_labels(mapWidget, placed)) return;
+    if (g_checkedLabels.empty() || mapWidget != g_checkedMapWidget ||
+        !read_placed_labels(mapWidget, placed)) return result;
     std::unordered_map<std::uint64_t, const CheckedLabel*> known;
     for (const auto& label : g_checkedLabels) known[label.handle] = &label;
     for (const auto& item : placed)
         if (const auto found = known.find(item.handle); found != known.end())
-            use(item, *found->second, camera->origin);
+            result.push_back({item, found->second});
+    return result;
 }
 
-// Hide areas behind terrain, and names whose line is (almost) all behind terrain.
-// Names along lines are placed after this, around the labels that are left.
-void hide_covered_labels(std::uintptr_t mapWidget) {
+// Hides hubs behind terrain, and names whose line is (almost) all behind terrain. Names
+// along lines are placed after this, around the labels that are left.
+void hide_covered_labels(std::uintptr_t mapWidget, const Vector3D& eye) {
     constexpr double kEnough = 0.1; // part of a line that has to be in sight
+    const auto labels = listed_checked_labels(mapWidget);
+    if (labels.empty()) return;
     auto* context = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
-    std::uintptr_t layer = 0;
     std::unordered_map<std::int32_t, std::pair<double, double>> lengths; // in sight, in all
-    if (!g_checkedLabels.empty() &&
-        read_at(mapWidget + kMapStrokeLayerOffset, layer) && layer) {
-        const auto strokes = read_stroke_paths(layer);
-        for (const auto* source : {&strokes, &bowl_name_paths()})
+    if (have_map_lines(mapWidget)) {
+        for (const auto* source : {&lines_in_reach(), &bowls_in_reach()})
             for (const auto& stroke : *source) {
+                if (stroke.points.empty()) continue;
                 auto& [seen, all] = lengths[stroke.index];
                 for (std::size_t i = 1; i < stroke.points.size(); ++i) {
-                    const double length = std::hypot(stroke.points[i].x - stroke.points[i - 1].x,
-                                                     stroke.points[i].y - stroke.points[i - 1].y);
+                    const double length = distance(stroke.points[i - 1], stroke.points[i]);
                     all += length;
                     if (stroke.visible[i - 1] && stroke.visible[i]) seen += length;
                 }
             }
     }
     std::vector<LabelBox> summits; // the raised labels in sight
-    const auto each_kind = [&](bool yielding, const auto& use) {
-        each_checked_label(mapWidget, [&](const PlacedLabel& item, const CheckedLabel& label,
-                                          const Vector3D& eye) {
-            if ((g_yieldingHubs.count(item.handle) != 0) == yielding) use(item, label, eye);
-        });
-    };
-    const auto check = [&](const PlacedLabel& item, const CheckedLabel& label, const Vector3D& eye) {
-        bool covered = label.kind == LabelKind::Area &&
+    const auto show_or_hide = [&](const PlacedLabel& item, const CheckedLabel& label) {
+        bool covered = label.kind == LabelKind::Hub &&
                        g_farLimit.shown(item.anchor.x, item.anchor.y) < 0.5;
-        if (covered || (!hides_covered() && (!g_farLimit.on || label.kind == LabelKind::Area))) {
-            // Only make room for the summits.
-        } else if (label.kind == LabelKind::Area) {
+        if (covered || (!hides_covered() && (!g_farLimit.on || label.kind == LabelKind::Hub))) {
+            // It only has to make room for the summits.
+        } else if (label.kind == LabelKind::Hub) {
             const bool before = g_coveredLabels.count(item.handle) != 0;
             covered = hub_covered(context, eye, item.anchor, label.low, label.high, label.ticketOffice, before);
         } else if (const auto line = lengths.find(item.index); line != lengths.end()) {
@@ -7135,9 +6468,8 @@ void hide_covered_labels(std::uintptr_t mapWidget) {
         }
         if (!covered && g_raisedSummits.count(item.handle)) summits.push_back(item.box);
         if (!covered && g_yieldingHubs.count(item.handle))
-            covered = std::any_of(summits.begin(), summits.end(), [&](const LabelBox& box) {
-                return box.left < item.box.right && item.box.left < box.right &&
-                       box.top < item.box.bottom && item.box.top < box.bottom; });
+            covered = std::any_of(summits.begin(), summits.end(),
+                                  [&](const LabelBox& box) { return overlap(box, item.box); });
         if (covered) {
             g_coveredLabels.insert(item.handle);
             set_widget_visibility(label.widget, kHidden);
@@ -7145,66 +6477,61 @@ void hide_covered_labels(std::uintptr_t mapWidget) {
             g_coveredLabels.erase(item.handle);
         }
     };
-    each_kind(false, check); // the summits first
-    each_kind(true, check);
+    for (const bool yielding : {false, true}) // the summits first
+        for (const auto& [item, label] : labels)
+            if ((g_yieldingHubs.count(item.handle) != 0) == yielding) show_or_hide(item, *label);
 }
 
-// A name that was not put along its line stays at the game's place for it. Hide it
-// if that place is behind terrain, or under the label of a summit.
-void hide_covered_places(std::uintptr_t mapWidget) {
+// A name that was not put along its line stays at the game's place for it. This hides it if
+// that place is behind terrain, or under the label of a summit.
+void hide_covered_places(std::uintptr_t mapWidget, const Vector3D& eye) {
+    const auto labels = listed_checked_labels(mapWidget);
     std::vector<LabelBox> summits;
-    each_checked_label(mapWidget, [&](const PlacedLabel& item, const CheckedLabel&, const Vector3D&) {
+    for (const auto& [item, label] : labels)
         if (g_raisedSummits.count(item.handle) && !g_coveredLabels.count(item.handle))
             summits.push_back(item.box);
-    });
-    const auto under_summit = [&](const LabelBox& a) {
-        return std::any_of(summits.begin(), summits.end(), [&](const LabelBox& b) {
-            return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom; });
-    };
     auto* context = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
-    each_checked_label(mapWidget, [&](const PlacedLabel& item, const CheckedLabel& label,
-                                      const Vector3D& eye) {
-        if (label.kind != LabelKind::Area && !g_nameGaps.count(item.index) &&
-            !g_coveredLabels.count(item.handle) &&
-            (under_summit(item.box) || g_farLimit.shown(item.anchor.x, item.anchor.y) < 0.5 ||
-             (hides_covered() && behind_terrain(context, eye, item.anchor, kRidgeMargin))))
-            set_widget_visibility(label.widget, kHidden);
-    });
+    for (const auto& [item, label] : labels) {
+        if (label->kind == LabelKind::Hub || g_nameGaps.count(item.index) ||
+            g_coveredLabels.count(item.handle)) continue;
+        const bool underSummit = std::any_of(summits.begin(), summits.end(),
+            [&, &box = item.box](const LabelBox& summit) { return overlap(box, summit); });
+        if (underSummit || g_farLimit.shown(item.anchor.x, item.anchor.y) < 0.5 ||
+            (hides_covered() && behind_terrain(context, eye, item.anchor, kRidgeMargin)))
+            set_widget_visibility(label->widget, kHidden);
+    }
 }
 
 // --- Slopes that face away ------------------------------------------------------
-// From high up you look over a ridge at the slope behind it. The trails there are
-// in sight, but so flattened that they run together and seem to belong to the near
-// side. Fade a trail where the ground falls away from the camera and is seen at a
-// narrow angle. Lifts keep their strength.
+// From high up you look over a ridge at the slope behind it. The trails there are in sight,
+// but so flattened that they run together and seem to belong to the near side. So a trail
+// fades where the ground falls away from the camera and is seen at a narrow angle. Lifts
+// keep their strength.
 struct GroundPoint { Vector3D place{}; double slopeX = 0.0, slopeY = 0.0; };
-struct TrailGround { int points = 0; Vector3D first{}, last{}; std::vector<GroundPoint> line; };
+struct TrailGround { std::size_t points = 0; Vector3D first{}, last{}; std::vector<GroundPoint> line; };
 std::unordered_map<std::int32_t, TrailGround> g_trailGround; // by source-record index
 std::vector<Vector3D> g_resortPoints; // spread over all trails and lifts
+struct { std::optional<MapCamera> camera; double distance = 0.0; } g_furthestPoint; // of those, from a camera
 std::unordered_map<std::int32_t, std::vector<Vector3D>> g_itemLines; // a point every 25 m at most
-std::atomic<unsigned int> g_facingLogs{0};
 
-// Before the map is built: the slope of the ground along every trail.
+// Before the map is built: where its trails and lifts are, and the slope of the ground along
+// every trail.
 void read_resort_ground(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
     constexpr double kStep = 2500.0, kReach = 6000.0; // a point every 25 m, slopes over 120 m
     g_resortPoints.clear();
+    g_furthestPoint = {};
     g_itemLines.clear();
-    ArrayHeader items{};
-    if (map_left_alone() || !g_ground.terrain || !g_ground.height || !mapWidget || !sourceContext ||
-        !read_at(sourceContext + 0x70, items) || !items.data || items.num < 1 ||
-        items.num > kMaxSourceRecords || items.max < items.num) return g_trailGround.clear();
+    const ArrayHeader items = source_records(sourceContext);
+    if (map_left_alone() || !g_ground.terrain || !g_ground.height || !mapWidget || !items.num)
+        return g_trailGround.clear();
     auto* context = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
     std::unordered_map<std::int32_t, TrailGround> result;
     for (std::int32_t i = 0; i < items.num; ++i) {
-        const auto record = items.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes;
-        ArrayHeader points{};
+        const auto record = source_record(items, i);
         std::uint8_t shape = 0xFF, ringed = 0;
-        if (!read_at(record, shape) || shape > 1 || !read_at(record + 24, points) ||
-            !read_at(record + 40, ringed) || !points.data || points.num < 2 || points.num > 16384 ||
-            points.max < points.num) continue;
-        std::vector<Vector3D> line(static_cast<std::size_t>(points.num));
-        if (!safe_copy(line.data(), reinterpret_cast<const void*>(points.data),
-                       line.size() * sizeof(Vector3D))) continue;
+        if (!read_at(record, shape) || shape > 1 || !read_at(record + kSourceRecordRingOffset, ringed)) continue;
+        const auto line = record_points(record);
+        if (line.size() < 2) continue;
         for (std::size_t k = 0; k < line.size(); k += 8) g_resortPoints.push_back(line[k]);
         g_resortPoints.push_back(line.back());
         auto& along = g_itemLines[i];
@@ -7221,13 +6548,12 @@ void read_resort_ground(std::uintptr_t mapWidget, std::uintptr_t sourceContext) 
         if (shape != 0 || ringed || index_is_replaced_bowl(i)) continue;
         TrailGround trail;
         if (const auto known = g_trailGround.find(i); known != g_trailGround.end() &&
-            known->second.points == points.num &&
-            std::memcmp(&known->second.first, &line.front(), sizeof(Vector3D)) == 0 &&
-            std::memcmp(&known->second.last, &line.back(), sizeof(Vector3D)) == 0) {
+            known->second.points == line.size() && known->second.first == line.front() &&
+            known->second.last == line.back()) {
             result[i] = std::move(known->second);
             continue;
         }
-        trail.points = points.num;
+        trail.points = line.size();
         trail.first = line.front();
         trail.last = line.back();
         for (std::size_t k = 0; k < line.size(); ++k) {
@@ -7253,13 +6579,13 @@ double turned_away(const GroundPoint& ground, const Vector3D& eye) {
         return t * t * (3.0 - 2.0 * t);
     };
     const double dx = eye.x - ground.place.x, dy = eye.y - ground.place.y, dz = eye.z - ground.place.z;
-    const double level = std::hypot(dx, dy), distance = std::hypot(level, dz);
+    const double level = std::sqrt(dx * dx + dy * dy), apart = std::sqrt(dx * dx + dy * dy + dz * dz);
     if (!(level > 1.0)) return 0.0;
     // How steeply the ground rises towards the camera: that is, falls away from it.
     const double away = (ground.slopeX * dx + ground.slopeY * dy) / level;
     // The sine of the angle at which the ground is seen.
     const double seen = (dz - ground.slopeX * dx - ground.slopeY * dy) /
-                        (distance * std::sqrt(1.0 + ground.slopeX * ground.slopeX + ground.slopeY * ground.slopeY));
+                        (apart * std::sqrt(1.0 + ground.slopeX * ground.slopeX + ground.slopeY * ground.slopeY));
     return smooth(0.07, 0.25, away) * (1.0 - smooth(0.20, 0.50, seen));
 }
 
@@ -7290,15 +6616,10 @@ using MapMousePressFn = std::uintptr_t(__fastcall*)(std::uintptr_t mapWidget, st
                                                     std::uintptr_t geometry, std::uintptr_t event);
 MapMousePressFn g_originalMapMousePress = nullptr;
 
-RC::Unreal::UFunction* slider_function(const wchar_t* path, std::size_t bytes) {
-    auto* found = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, path);
-    return found && parameter_bytes(found) == bytes ? found : nullptr;
-}
-
 // Runs before the widgets on the map get a click. With this byte off the map passes it on.
 std::uintptr_t __fastcall hooked_map_mouse_press(std::uintptr_t mapWidget, std::uintptr_t reply,
                                                  std::uintptr_t geometry, std::uintptr_t event) {
-    static auto* isHovered = slider_function(L"/Script/UMG.Widget:IsHovered", 1);
+    static auto* isHovered = find_function(L"/Script/UMG.Widget:IsHovered", 1);
     std::uint8_t hovered = 0, takes = 0;
     if (isHovered && mapWidget == g_slider.map && !g_slider.collapsed && ground_object_alive(g_slider.panel))
         g_slider.panel.object->ProcessEvent(isHovered, &hovered);
@@ -7314,8 +6635,7 @@ std::uintptr_t __fastcall hooked_map_mouse_press(std::uintptr_t mapWidget, std::
 // A plain round shape in the map's dark colour for one part of a widget's style.
 // False if the engine's types are not as expected.
 bool shape_style(std::byte* style, RC::Unreal::UStruct* styleType, const wchar_t* name, float side, float strength) {
-    auto* brushType = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UStruct*>(
-        nullptr, nullptr, STR("/Script/SlateCore.SlateBrush"));
+    auto* brushType = find_object<RC::Unreal::UStruct>(L"/Script/SlateCore.SlateBrush");
     if (!style || !styleType || !brushType) return false;
     auto* size = brushType->GetPropertyByNameInChain(STR("ImageSize"));
     auto* resource = brushType->GetPropertyByNameInChain(STR("ResourceName"));
@@ -7326,7 +6646,7 @@ bool shape_style(std::byte* style, RC::Unreal::UStruct* styleType, const wchar_t
     const std::array<float, 2> image{side, side};
     const LinearColorParam tint{g_darkColor[0], g_darkColor[1], g_darkColor[2], strength};
     const float none = 0.f;
-    brush[g_layout.brushDrawAs] = std::byte{4}; // ESlateBrushDrawType::RoundedBox
+    brush[g_layout.brushDrawAs] = std::byte{4}; // a rounded box
     std::memcpy(brush + size->GetOffset_Internal(), &image, sizeof(image));
     std::memset(brush + resource->GetOffset_Internal(), 0, 8); // no picture
     std::memcpy(brush + g_layout.brushTintColor, &tint, sizeof(tint));
@@ -7345,9 +6665,8 @@ bool shape_style(std::byte* style, RC::Unreal::UStruct* styleType, const wchar_t
 
 // Only values of a new widget that has not been drawn yet are changed, here and below.
 void style_slider(RC::Unreal::UObject* slider) {
-    using RC::Unreal::UObjectGlobals::StaticFindObject;
     auto* style = slider->GetValuePtrByPropertyNameInChain<std::byte>(STR("WidgetStyle"));
-    auto* styleType = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, STR("/Script/SlateCore.SliderStyle"));
+    auto* styleType = find_object<RC::Unreal::UStruct>(L"/Script/SlateCore.SliderStyle");
     auto* thickness = styleType ? styleType->GetPropertyByNameInChain(STR("BarThickness")) : nullptr;
     if (!style || !thickness || thickness->GetSize() != 4) return;
     for (const wchar_t* name : {STR("NormalBarImage"), STR("HoveredBarImage")})
@@ -7365,21 +6684,25 @@ std::wstring slider_caption() {
 
 const wchar_t* sun_caption() { return g_slider.afternoon ? L"Sun: Afternoon" : L"Sun: Morning"; }
 
+// Clicking this widget will not take the keyboard away from the map.
+void leave_keyboard(RC::Unreal::UObject* widget) {
+    if (auto* focus = find_flag(widget->GetClassPrivate(), L"IsFocusable"))
+        focus->SetPropertyValueInContainer(widget, false);
+}
+
 // A button in a box of the slider's panel. It is a tick box that looks like a button, as
 // that remembers being clicked. The map works without it, so nothing is lost if it cannot
 // be made. Returns the button and its slot.
 std::pair<RC::Unreal::UObject*, RC::Unreal::UObject*> add_map_button(
     RC::Unreal::UObject* box, RC::Unreal::UObject* like, const std::vector<std::byte>& font,
     const wchar_t* caption, bool checked) {
-    using RC::Unreal::UObjectGlobals::StaticFindObject;
-    auto* styleType = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, STR("/Script/SlateCore.CheckBoxStyle"));
+    auto* styleType = find_object<RC::Unreal::UStruct>(L"/Script/SlateCore.CheckBoxStyle");
     auto* kind = styleType ? styleType->GetPropertyByNameInChain(STR("CheckBoxType")) : nullptr;
     auto* inside = styleType ? styleType->GetPropertyByNameInChain(STR("Padding")) : nullptr;
-    auto* setChecked = slider_function(L"/Script/UMG.CheckBox:SetIsChecked", 1);
+    auto* setChecked = find_function(L"/Script/UMG.CheckBox:SetIsChecked", 1);
     if (!kind || kind->GetSize() != 1 || !inside || inside->GetSize() != sizeof(MarginParam) || !setChecked ||
-        !slider_function(L"/Script/UMG.CheckBox:IsChecked", 1)) return {};
-    auto* button = create_plate_widget(
-        StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, STR("/Script/UMG.CheckBox")), box);
+        !find_function(L"/Script/UMG.CheckBox:IsChecked", 1)) return {};
+    auto* button = create_widget(find_class(L"/Script/UMG.CheckBox"), box);
     auto* style = button ? button->GetValuePtrByPropertyNameInChain<std::byte>(STR("WidgetStyle")) : nullptr;
     auto* across = button ? button->GetValuePtrByPropertyNameInChain<std::uint8_t>(STR("HorizontalAlignment")) : nullptr;
     if (!style || !across) return {};
@@ -7390,10 +6713,9 @@ std::pair<RC::Unreal::UObject*, RC::Unreal::UObject*> add_map_button(
         if (!shape_style(style, styleType, name, 8.f, strength)) return {};
     const MarginParam room{8.f, 2.f, 8.f, 2.f};
     std::memcpy(style + inside->GetOffset_Internal(), &room, sizeof(room));
-    style[kind->GetOffset_Internal()] = std::byte{1}; // ESlateCheckBoxType::ToggleButton
+    style[kind->GetOffset_Internal()] = std::byte{1}; // looks like a button, not like a tick box
     *across = kAlignCentre;
-    // Clicking it must not take the keyboard away from the map.
-    if (auto* focus = ground_flag(button, STR("IsFocusable"))) focus->SetPropertyValueInContainer(button, false);
+    leave_keyboard(button);
     button->ProcessEvent(setChecked, &checked);
 
     if (!add_text(button, like, font, font_height(font), 1.f, caption)) return {};
@@ -7403,14 +6725,12 @@ std::pair<RC::Unreal::UObject*, RC::Unreal::UObject*> add_map_button(
     if (!colour || !safe_copy(&tint, colour, sizeof(tint))) return {};
     tint.r = g_lightColor[0]; tint.g = g_lightColor[1]; tint.b = g_lightColor[2]; tint.a = 1.f;
     text->ProcessEvent(g_setColorFn, &tint);
-    CanvasAddChildParams child{button, nullptr};
-    box->ProcessEvent(g_info.addChild, &child);
-    if (!child.result) return {};
-    return {button, child.result};
+    auto* slot = add_child(box, button);
+    return slot ? std::pair{button, slot} : std::pair<RC::Unreal::UObject*, RC::Unreal::UObject*>{};
 }
 
 void space_above(RC::Unreal::UObject* slot) {
-    static auto* setPadding = slider_function(L"/Script/UMG.VerticalBoxSlot:SetPadding", sizeof(MarginParam));
+    static auto* setPadding = find_function(L"/Script/UMG.VerticalBoxSlot:SetPadding", sizeof(MarginParam));
     MarginParam above{0.f, 6.f, 0.f, 0.f};
     if (setPadding) slot->ProcessEvent(setPadding, &above);
 }
@@ -7427,8 +6747,8 @@ RC::Unreal::UObject* add_sun_button(RC::Unreal::UObject* column, RC::Unreal::UOb
 RC::Unreal::UObject* find_plaque(RC::Unreal::UObject* widget, int depth = 0) {
     if (!widget || depth > 6 || !widget->IsA(g_panelWidgetClass)) return nullptr;
     if (widget->IsA(g_borderClass) && find_text(widget, false)) return widget;
-    for (std::int32_t i = 0; i < std::min(child_count(widget), 16); ++i)
-        if (auto* found = find_plaque(child_at(widget, i), depth + 1)) return found;
+    for (auto* child : children_of(widget))
+        if (auto* found = find_plaque(child, depth + 1)) return found;
     return nullptr;
 }
 
@@ -7437,23 +6757,19 @@ std::wstring hide_caption(int stage);
 // "Hide UI" and a picture of its key, H, like the game's Q / E in the legend.
 RC::Unreal::UObject* add_hide_button(RC::Unreal::UObject* column, RC::Unreal::UObject* like,
                                      const std::vector<std::byte>& font, RC::Unreal::UObject* keyHint) {
-    struct SlotSize { float value; std::uint8_t rule; std::uint8_t pad[3]; };
-    auto* row = create_plate_widget(g_info.rowClass, column);
+    auto* row = create_widget(g_info.rowClass, column);
     if (!row) return nullptr;
     const auto [button, slot] = add_map_button(row, like, font, hide_caption(0).c_str(), false);
     if (!button) return nullptr;
-    SlotSize fill{1.f, 1, {}};
-    std::uint8_t centre = kAlignCentre;
-    slot->ProcessEvent(g_info.sizeInRow, &fill);
-    slot->ProcessEvent(g_info.centreInRow, &centre);
+    take_rest_of_row(slot);
+    place_in_row(slot, 0.f);
 
     auto* original = find_plaque(keyHint);
     auto* originalText = find_text(original, false);
-    std::vector<std::byte> look(g_layout.brushSize), keyFont;
-    const auto* brush = original ? original->GetValuePtrByPropertyNameInChain<void>(STR("Background")) : nullptr;
+    std::vector<std::byte> look, keyFont;
     RC::Unreal::UObject* keySlot = nullptr;
-    if (brush && originalText && safe_copy(look.data(), brush, look.size()) && copy_text_font(originalText, keyFont)) {
-        auto* key = create_plate_widget(g_borderClass, row);
+    if (copy_background(original, look) && copy_text_font(originalText, keyFont)) {
+        auto* key = create_widget(g_borderClass, row);
         if (!key) return nullptr;
         key->ProcessEvent(g_borderSetBrushFn, look.data());
         const auto* from = original->GetValuePtrByPropertyNameInChain<LinearColorParam>(STR("BrushColor"));
@@ -7464,21 +6780,16 @@ RC::Unreal::UObject* add_hide_button(RC::Unreal::UObject* column, RC::Unreal::UO
         key->ProcessEvent(g_borderSetPaddingFn, &padding);
         const float height = font_height(keyFont);
         if (!add_text(key, originalText, keyFont, height, 1.f, L"H")) return nullptr;
-        CanvasAddChildParams child{key, nullptr};
-        row->ProcessEvent(g_info.addChild, &child);
-        keySlot = child.result;
+        keySlot = add_child(row, key);
     } else {
         write_status("WARNING: The game's picture of a key was not found; H is shown as text.");
         keySlot = add_text(row, like, font, font_height(font), 1.f, L"H");
     }
     if (!keySlot) return nullptr;
-    MarginParam left{8.f, 0.f, 0.f, 0.f};
-    keySlot->ProcessEvent(g_info.centreInRow, &centre);
-    keySlot->ProcessEvent(g_info.padInRow, &left);
-    CanvasAddChildParams add{row, nullptr};
-    column->ProcessEvent(g_info.addChild, &add);
-    if (!add.result) return nullptr;
-    space_above(add.result);
+    place_in_row(keySlot, 8.f);
+    auto* rowSlot = add_child(column, row);
+    if (!rowSlot) return nullptr;
+    space_above(rowSlot);
     return button;
 }
 
@@ -7495,13 +6806,12 @@ double slider_panel_height() {
 
 // The button is only for the Painted look, which has a sun of its own.
 void update_sun_button() {
-    static auto* isChecked = slider_function(L"/Script/UMG.CheckBox:IsChecked", 1);
-    static auto* size = slider_function(L"/Script/UMG.CanvasPanelSlot:SetSize", 16);
+    static auto* isChecked = find_function(L"/Script/UMG.CheckBox:IsChecked", 1);
+    static auto* size = find_function(L"/Script/UMG.CanvasPanelSlot:SetSize", 16);
     if (!g_slider.sun || !isChecked || !size) return;
     if (const bool show = g_mapLook == 2; show != g_slider.sunShown) {
-        RC::Unreal::UObject* slot = nullptr;
-        if (!read_at(reinterpret_cast<std::uintptr_t>(g_slider.panel.object) + g_layout.widgetSlot, slot) ||
-            !slot || !slot->IsA(g_canvasSlotClass)) return;
+        auto* slot = canvas_slot_of(g_slider.panel.object);
+        if (!slot) return;
         g_slider.sunShown = show;
         Vector2D area{kSliderPanelWidth, slider_panel_height()};
         slot->ProcessEvent(size, &area);
@@ -7515,78 +6825,85 @@ void update_sun_button() {
     if (g_slider.sunText) set_text(g_slider.sunText, sun_caption());
 }
 
-bool create_distance_slider(std::uintptr_t mapWidget) {
-    using RC::Unreal::UObjectGlobals::StaticFindObject;
-    auto* widget = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
-    const auto part = [&](const wchar_t* name) -> RC::Unreal::UObject* {
-        auto* held = widget->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(name);
-        return held ? *held : nullptr;
-    };
-    auto *canvas = part(STR("RootCanvas")), *legend = part(STR("LegendPanel")), *stats = part(STR("LegendStats"));
-    if (!canvas || !canvas->IsA(g_panelWidgetClass) || !legend || !legend->IsA(g_borderClass) || !stats) return false;
-    auto* like = find_text(stats, false); // there once the legend is filled
-    std::vector<std::byte> font;
-    const auto* brush = legend->GetValuePtrByPropertyNameInChain<void>(STR("Background"));
-    auto* sliderClass = StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, STR("/Script/UMG.Slider"));
-    auto* setValue = slider_function(L"/Script/UMG.Slider:SetValue", 4);
-    auto* setLeast = slider_function(L"/Script/UMG.Slider:SetMinValue", 4);
-    auto* anchors = slider_function(L"/Script/UMG.CanvasPanelSlot:SetAnchors", 32);
-    auto* alignment = slider_function(L"/Script/UMG.CanvasPanelSlot:SetAlignment", 16);
-    auto* size = slider_function(L"/Script/UMG.CanvasPanelSlot:SetSize", 16);
-    auto* order = slider_function(L"/Script/UMG.CanvasPanelSlot:SetZOrder", 4);
-    if (!like || !copy_text_font(like, font) || !brush || !sliderClass || !setValue || !setLeast || !anchors ||
-        !alignment || !size || !order || !g_info.textReady || !g_borderSetContentFn || !g_borderSetBrushFn ||
-        !g_borderSetPaddingFn) return false;
+// A panel for the top right corner of the map that looks like the legend, with a column for
+// what goes in it.
+struct CornerPanel {
+    RC::Unreal::UObject *canvas = nullptr, *panel = nullptr, *column = nullptr;
+    RC::Unreal::UObject* like = nullptr; // a text in the legend, for the look of others
+    std::vector<std::byte> font;         // of that text
+};
+constexpr double kCornerEdge = 24.0; // from the edges of the screen
 
-    auto* panel = create_plate_widget(g_borderClass, widget);
-    auto* column = panel ? create_plate_widget(g_info.columnClass, panel) : nullptr;
-    auto* slider = column ? create_plate_widget(sliderClass, column) : nullptr;
-    if (!slider) return false;
-    std::vector<std::byte> look(g_layout.brushSize);
-    if (!safe_copy(look.data(), brush, look.size())) return false;
-    panel->ProcessEvent(g_borderSetBrushFn, look.data());
+// False if the map or its legend are not ready for it.
+bool make_corner_panel(std::uintptr_t mapWidget, CornerPanel& corner) {
+    corner.canvas = map_part(mapWidget, STR("RootCanvas"));
+    corner.like = find_text(map_part(mapWidget, STR("LegendStats")), false);
+    auto* legend = map_part(mapWidget, STR("LegendPanel"));
+    std::vector<std::byte> look;
+    if (!g_info.textReady || !corner.canvas || !corner.canvas->IsA(g_panelWidgetClass) || !legend ||
+        !legend->IsA(g_borderClass) || !copy_background(legend, look) ||
+        !copy_text_font(corner.like, corner.font)) return false;
+    corner.panel = create_widget(g_borderClass, reinterpret_cast<RC::Unreal::UObject*>(mapWidget));
+    corner.column = create_widget(g_info.columnClass, corner.panel);
+    if (!corner.column) return false;
     MarginParam padding{10.f, 6.f, 10.f, 6.f};
-    panel->ProcessEvent(g_borderSetPaddingFn, &padding);
+    corner.panel->ProcessEvent(g_borderSetBrushFn, look.data());
+    corner.panel->ProcessEvent(g_borderSetPaddingFn, &padding);
+    return true;
+}
+
+// Puts it on the map once it is filled. Returns its slot; null if it fails.
+RC::Unreal::UObject* add_corner_panel(const CornerPanel& corner) {
+    static auto* anchors = find_function(L"/Script/UMG.CanvasPanelSlot:SetAnchors", 32);
+    static auto* alignment = find_function(L"/Script/UMG.CanvasPanelSlot:SetAlignment", 16);
+    if (!anchors || !alignment || !set_content(corner.panel, corner.column)) return nullptr;
+    auto* slot = add_child(corner.canvas, corner.panel);
+    if (!slot || !slot->IsA(g_canvasSlotClass)) return nullptr;
+    std::array<double, 4> topRight{1.0, 0.0, 1.0, 0.0};
+    Vector2D by{1.0, 0.0}, position{-kCornerEdge, kCornerEdge};
+    std::int32_t above = 5;
+    slot->ProcessEvent(anchors, topRight.data());
+    slot->ProcessEvent(alignment, &by);
+    slot->ProcessEvent(g_along.setPosition, &position);
+    slot->ProcessEvent(g_canvasSlotSetZOrderFn, &above);
+    return slot;
+}
+
+bool create_distance_slider(std::uintptr_t mapWidget) {
+    auto* setValue = find_function(L"/Script/UMG.Slider:SetValue", 4);
+    auto* setLeast = find_function(L"/Script/UMG.Slider:SetMinValue", 4);
+    auto* size = find_function(L"/Script/UMG.CanvasPanelSlot:SetSize", 16);
+    CornerPanel corner;
+    if (!setValue || !setLeast || !size || !make_corner_panel(mapWidget, corner)) return false;
+    auto* column = corner.column;
+    auto* slider = create_widget(find_class(L"/Script/UMG.Slider"), column);
+    if (!slider) return false;
     g_slider.value = 1.f;
-    const float height = font_height(font);
-    if (!add_text(column, like, font, height, 1.f, slider_caption())) return false;
+    if (!add_text(column, corner.like, corner.font, font_height(corner.font), 1.f, slider_caption())) return false;
     style_slider(slider);
-    // Clicking it must not take the keyboard away from the map.
-    if (auto* focus = ground_flag(slider, STR("IsFocusable")))
-        focus->SetPropertyValueInContainer(slider, false);
+    leave_keyboard(slider);
     float least = 0.05f, all = 1.f;
     slider->ProcessEvent(setLeast, &least);
     slider->ProcessEvent(setValue, &all);
-    CanvasAddChildParams child{slider, nullptr};
-    column->ProcessEvent(g_info.addChild, &child);
-    if (!child.result) return false;
-    auto* sun = add_sun_button(column, like, font);
+    if (!add_child(column, slider)) return false;
+    auto* sun = add_sun_button(column, corner.like, corner.font);
     if (!sun) write_status("WARNING: The sun button could not be added to the map.");
-    auto* hide = add_hide_button(column, like, font, part(STR("KbmFaceHint")));
+    auto* hide = add_hide_button(column, corner.like, corner.font, map_part(mapWidget, STR("KbmFaceHint")));
     if (!hide) write_status("WARNING: The Hide UI button could not be added to the map.");
     g_slider.sun = sun;
+    g_slider.sunText = child_at(sun, 0);
     g_slider.sunShown = true;
     g_slider.hide = hide;
-    g_slider.hideText = hide ? child_at(hide, 0) : nullptr;
+    g_slider.hideText = child_at(hide, 0);
     g_slider.hideClicked = false;
-    if (!set_content_checked(panel, g_borderSetContentFn, column)) return false;
-
-    CanvasAddChildParams add{panel, nullptr};
-    canvas->ProcessEvent(g_info.addChild, &add);
-    if (!add.result || !add.result->IsA(g_canvasSlotClass)) return false;
-    std::array<double, 4> corner{1.0, 0.0, 1.0, 0.0}; // the top right
-    Vector2D by{1.0, 0.0}, position{-24.0, 24.0}, area{kSliderPanelWidth, slider_panel_height()};
-    std::int32_t above = 5;
-    add.result->ProcessEvent(anchors, corner.data());
-    add.result->ProcessEvent(alignment, &by);
-    add.result->ProcessEvent(g_along.setPosition, &position);
-    add.result->ProcessEvent(size, &area);
-    add.result->ProcessEvent(order, &above);
+    auto* slot = add_corner_panel(corner);
+    if (!slot) return false;
+    Vector2D area{kSliderPanelWidth, slider_panel_height()};
+    slot->ProcessEvent(size, &area);
     g_slider.map = mapWidget;
-    g_slider.panel = ground_object(panel);
+    g_slider.panel = ground_object(corner.panel);
     g_slider.slider = slider;
     g_slider.text = child_at(column, 0);
-    g_slider.sunText = sun ? child_at(sun, 0) : nullptr;
     g_slider.collapsed = false;
     write_status("SLIDER: added to the map");
     return true;
@@ -7594,8 +6911,8 @@ bool create_distance_slider(std::uintptr_t mapWidget) {
 
 // Every frame while the map is open. True if the limit has to be worked out again.
 bool update_distance_slider(std::uintptr_t mapWidget) {
-    static auto* getValue = slider_function(L"/Script/UMG.Slider:GetValue", 4);
-    static auto* setValue = slider_function(L"/Script/UMG.Slider:SetValue", 4);
+    static auto* getValue = find_function(L"/Script/UMG.Slider:GetValue", 4);
+    static auto* setValue = find_function(L"/Script/UMG.Slider:SetValue", 4);
     const bool opened = g_slider.idleTicks >= 11;
     g_slider.idleTicks = 0;
     const float before = g_slider.value;
@@ -7649,23 +6966,21 @@ struct HiddenRow { std::uint64_t pointer; RC::Unreal::UObject* widget; };
 std::unordered_map<std::int32_t, HiddenRow> g_hiddenRows; // by position in the game's list
 void forget_hidden_rows() { g_hiddenRows.clear(); }       // the game has made new ones
 
-// Put this mod's rows beside the game's that they go with: how trails are drawn, then
-// areas, then waiting times. Only the widgets move; the game's list keeps its order.
+// Puts this mod's rows beside those of the game that they go with: how trails are drawn,
+// then areas, then waiting times. Only the widgets move; the game's list keeps its order.
 void order_legend_rows(std::uintptr_t mapWidget, std::int32_t gameRows, const std::vector<LegendSample>& own) {
-    static auto* setPadding = slider_function(L"/Script/UMG.VerticalBoxSlot:SetPadding", sizeof(MarginParam));
-    static auto* setAcross = slider_function(L"/Script/UMG.VerticalBoxSlot:SetHorizontalAlignment", 1);
-    static auto* setDown = slider_function(L"/Script/UMG.VerticalBoxSlot:SetVerticalAlignment", 1);
-    ArrayHeader records{};
-    RC::Unreal::UObject* list = nullptr;
-    if (map_left_alone() || own.empty() || !setPadding || !setAcross || !setDown || !g_info.addChild ||
-        !g_info.legendRows || !read_at(mapWidget + g_info.legendRows, list) || !list ||
-        !read_at(mapWidget + kLegendRowCountOffset - 8, records) || !records.data || records.num < gameRows ||
-        child_count(list) != gameRows + static_cast<std::int32_t>(own.size())) return;
+    static auto* setPadding = find_function(L"/Script/UMG.VerticalBoxSlot:SetPadding", sizeof(MarginParam));
+    static auto* setAcross = find_function(L"/Script/UMG.VerticalBoxSlot:SetHorizontalAlignment", 1);
+    static auto* setDown = find_function(L"/Script/UMG.VerticalBoxSlot:SetVerticalAlignment", 1);
+    const ArrayHeader records = legend_rows(mapWidget);
+    auto* list = legend_row_list(mapWidget, records);
+    if (map_left_alone() || own.empty() || !setPadding || !setAcross || !setDown || !g_info.addChild || !list ||
+        records.num < gameRows || child_count(list) != gameRows + static_cast<std::int32_t>(own.size())) return;
     std::vector<std::pair<int, RC::Unreal::UObject*>> rows; // place, row
     for (std::int32_t i = 0; i < gameRows; ++i) {
         std::uint8_t kind = 0xFF;
         auto* row = child_at(list, i);
-        if (!row || !read_at(records.data + static_cast<std::uintptr_t>(i) * 12 + 8, kind)) return;
+        if (!row || !read_at(records.data + static_cast<std::size_t>(i) * kLegendRowBytes + 8, kind)) return;
         if (kind > kClosedRow) rows.emplace_back(kind == kTerrainParkRow ? 1 : 3, row);
     }
     for (std::size_t i = 0; i < own.size(); ++i) {
@@ -7675,11 +6990,10 @@ void order_legend_rows(std::uintptr_t mapWidget, std::int32_t gameRows, const st
     }
     std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     for (const auto& [place, row] : rows) {
-        RC::Unreal::UObject* slot = nullptr;
         MarginParam padding{};
         std::uint8_t across = 0, down = 0;
         bool known = false;
-        if (read_at(reinterpret_cast<std::uintptr_t>(row) + g_layout.widgetSlot, slot) && slot) {
+        if (auto* slot = slot_of(row)) {
             const auto* oldPadding = slot->GetValuePtrByPropertyNameInChain<MarginParam>(STR("Padding"));
             const auto* oldAcross = slot->GetValuePtrByPropertyNameInChain<std::uint8_t>(STR("HorizontalAlignment"));
             const auto* oldDown = slot->GetValuePtrByPropertyNameInChain<std::uint8_t>(STR("VerticalAlignment"));
@@ -7688,12 +7002,11 @@ void order_legend_rows(std::uintptr_t mapWidget, std::int32_t gameRows, const st
                 known = true;
             }
         }
-        CanvasAddChildParams add{row, nullptr}; // takes it from where it was to the end
-        list->ProcessEvent(g_info.addChild, &add);
-        if (!add.result || !known) continue;
-        add.result->ProcessEvent(setPadding, &padding);
-        add.result->ProcessEvent(setAcross, &across);
-        add.result->ProcessEvent(setDown, &down);
+        auto* slot = add_child(list, row); // takes it from where it was to the end
+        if (!slot || !known) continue;
+        slot->ProcessEvent(setPadding, &padding);
+        slot->ProcessEvent(setAcross, &across);
+        slot->ProcessEvent(setDown, &down);
     }
 }
 
@@ -7702,7 +7015,7 @@ bool game_has_focus();
 
 // Whether the mouse is on the slider's panel, or where it would be.
 bool mouse_at_corner(std::uintptr_t mapWidget) {
-    constexpr double kEdge = 24.0, kAround = 60.0;
+    constexpr double kAround = 60.0;
     POINT mouse{};
     RECT area{};
     const HWND window = GetForegroundWindow();
@@ -7710,8 +7023,8 @@ bool mouse_at_corner(std::uintptr_t mapWidget) {
     if (!screen || !window || !game_has_focus() || !GetCursorPos(&mouse) || !ScreenToClient(window, &mouse) ||
         !GetClientRect(window, &area) || area.right < 1 || area.bottom < 1) return false;
     const double x = screen->right * mouse.x / area.right, y = screen->bottom * mouse.y / area.bottom;
-    return x >= screen->right - kEdge - kSliderPanelWidth - kAround && x <= screen->right && y >= 0.0 &&
-           y <= kEdge + slider_panel_height() + kAround;
+    return x >= screen->right - kCornerEdge - kSliderPanelWidth - kAround && x <= screen->right && y >= 0.0 &&
+           y <= kCornerEdge + slider_panel_height() + kAround;
 }
 
 // The legend's line with the side the resort is seen from. The keys are beside it.
@@ -7722,9 +7035,8 @@ RC::Unreal::UObject* find_face_text(RC::Unreal::UObject* keyHint, std::wstring& 
         widget->ProcessEvent(g_getParentFn, &parent);
         widget = parent;
         auto* text = find_text(widget, false);
-        const auto* value = text ? text->GetValuePtrByPropertyNameInChain<RC::Unreal::FText>(STR("Text")) : nullptr;
-        if (!value) continue;
-        line = value->ToString();
+        if (!text) continue;
+        line = shown_text(text);
         if (text != find_text(keyHint, false)) return text;
     }
     return nullptr;
@@ -7732,7 +7044,7 @@ RC::Unreal::UObject* find_face_text(RC::Unreal::UObject* keyHint, std::wstring& 
 
 // Every frame while the map is open. True if there is more or less room for names.
 bool update_clean_view(std::uintptr_t mapWidget) {
-    static auto* isChecked = slider_function(L"/Script/UMG.CheckBox:IsChecked", 1);
+    static auto* isChecked = find_function(L"/Script/UMG.CheckBox:IsChecked", 1);
     auto& view = g_cleanView;
     const bool opened = g_slider.idleTicks >= 11;
     if (mapWidget != view.map) view = {mapWidget};
@@ -7750,11 +7062,7 @@ bool update_clean_view(std::uintptr_t mapWidget) {
     if (opened || map_left_alone()) view.stage = 0; // everything is there when the map opens
     else if (pressed) view.stage = (view.stage + 1) % 4;
 
-    auto* widget = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
-    const auto part = [&](const wchar_t* name) -> RC::Unreal::UObject* {
-        auto* held = widget->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(name);
-        return held ? *held : nullptr;
-    };
+    const auto part = [&](const wchar_t* name) { return map_part(mapWidget, name); };
     // The game may show a panel again at any time, for example in another view.
     const auto hide = [&](RC::Unreal::UObject* panel, bool away, std::uint8_t how) {
         std::uint8_t visibility = kCollapsed;
@@ -7778,12 +7086,11 @@ bool update_clean_view(std::uintptr_t mapWidget) {
     hide(corner, view.stage >= 1 && !view.atCorner, kCollapsed);
     hide(part(STR("CardPanel")), view.stage >= 2, kCollapsed);
     hide(part(STR("LegendPanel")), view.stage >= 2, kCollapsed);
-    ArrayHeader rows{};
-    if (g_resolveWeakObject && read_at(mapWidget + kLegendRowCountOffset - 8, rows) && rows.data &&
-        rows.num > 0 && rows.num <= 64 && rows.max >= rows.num) {
+    if (g_resolveWeakObject) {
         constexpr std::uint64_t kNothing = 0x00000000FFFFFFFFull; // index -1, serial 0
+        const ArrayHeader rows = legend_rows(mapWidget);
         for (std::int32_t i = 0; i < rows.num; ++i) {
-            const auto record = rows.data + static_cast<std::uintptr_t>(i) * 12;
+            const auto record = rows.data + static_cast<std::size_t>(i) * kLegendRowBytes;
             std::uint8_t kind = 0xFF;
             std::uint64_t pointer = kNothing;
             if (!read_at(record + 8, kind) || !read_at(record, pointer)) break;
@@ -7832,9 +7139,8 @@ bool update_clean_view(std::uintptr_t mapWidget) {
     return true;
 }
 
-// While an easiest way down is lit, a panel below the slider says where it goes, how
-// long it is and what its hardest trail is. It is not in the legend, which would jump
-// each time as it grows from the bottom of the screen.
+// While an easiest way down is lit, a panel below the slider says where it goes, how long it
+// is and what its hardest trail is.
 struct WayPanel {
     std::uintptr_t map = 0;
     GroundObject panel;
@@ -7847,78 +7153,44 @@ struct WayPanel {
 constexpr float kWayPanelText = static_cast<float>(kSliderPanelWidth) - 20.f;
 
 bool create_way_panel(std::uintptr_t mapWidget) {
-    auto* widget = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
-    const auto part = [&](const wchar_t* name) -> RC::Unreal::UObject* {
-        auto* held = widget->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(name);
-        return held ? *held : nullptr;
-    };
-    auto *canvas = part(STR("RootCanvas")), *legend = part(STR("LegendPanel")), *stats = part(STR("LegendStats"));
-    if (!canvas || !canvas->IsA(g_panelWidgetClass) || !legend || !legend->IsA(g_borderClass) || !stats) return false;
-    auto* like = find_text(stats, false);
-    std::vector<std::byte> font, look(g_layout.brushSize);
-    const auto* brush = legend->GetValuePtrByPropertyNameInChain<void>(STR("Background"));
-    auto* anchors = slider_function(L"/Script/UMG.CanvasPanelSlot:SetAnchors", 32);
-    auto* alignment = slider_function(L"/Script/UMG.CanvasPanelSlot:SetAlignment", 16);
-    auto* order = slider_function(L"/Script/UMG.CanvasPanelSlot:SetZOrder", 4);
-    auto* leastWidth = slider_function(L"/Script/UMG.TextBlock:SetMinDesiredWidth", 4);
-    auto* justify = slider_function(L"/Script/UMG.TextLayoutWidget:SetJustification", 1);
-    if (!like || !copy_text_font(like, font) || !brush || !safe_copy(look.data(), brush, look.size()) || !anchors ||
-        !alignment || !order || !g_canvasSlotSetAutoSizeFn || !g_info.textReady || !g_borderSetContentFn ||
-        !g_borderSetBrushFn || !g_borderSetPaddingFn) return false;
-    auto* panel = create_plate_widget(g_borderClass, widget);
-    auto* column = panel ? create_plate_widget(g_info.columnClass, panel) : nullptr;
-    if (!column) return false;
-    panel->ProcessEvent(g_borderSetBrushFn, look.data());
-    MarginParam padding{10.f, 6.f, 10.f, 6.f};
-    panel->ProcessEvent(g_borderSetPaddingFn, &padding);
+    auto* leastWidth = find_function(L"/Script/UMG.TextBlock:SetMinDesiredWidth", 4);
+    auto* justify = find_function(L"/Script/UMG.TextLayoutWidget:SetJustification", 1);
+    CornerPanel corner;
+    if (!make_corner_panel(mapWidget, corner)) return false;
     std::array<RC::Unreal::UObject*, 3> texts{};
-    for (std::int32_t i = 0; i < 3; ++i) {
+    for (std::size_t i = 0; i < texts.size(); ++i) {
         const bool title = i == 0;
-        if (!add_text(column, like, font, font_height(font), title ? 0.75f : 1.f, title ? L"Easiest way down" : L"") ||
-            !(texts[static_cast<std::size_t>(i)] = child_at(column, i))) return false;
+        if (!add_text(corner.column, corner.like, corner.font, font_height(corner.font), title ? 0.75f : 1.f,
+                      title ? L"Easiest way down" : L"")) return false;
+        texts[i] = child_at(corner.column, static_cast<std::int32_t>(i));
+        if (!texts[i]) return false;
         // The panel grows to the left: on the right the texts stay where they are.
-        std::uint8_t right = 2; // ETextJustify::Right
-        if (justify) texts[static_cast<std::size_t>(i)]->ProcessEvent(justify, &right);
+        std::uint8_t right = 2; // ETextJustify
+        if (justify) texts[i]->ProcessEvent(justify, &right);
     }
     float width = kWayPanelText;
     if (leastWidth) texts[0]->ProcessEvent(leastWidth, &width);
-    if (!set_content_checked(panel, g_borderSetContentFn, column)) return false;
-    set_widget_visibility(panel, kCollapsed);
-    CanvasAddChildParams add{panel, nullptr};
-    canvas->ProcessEvent(g_info.addChild, &add);
-    if (!add.result || !add.result->IsA(g_canvasSlotClass)) return false;
-    std::array<double, 4> corner{1.0, 0.0, 1.0, 0.0}; // the top right
-    Vector2D by{1.0, 0.0};
-    std::int32_t above = 5;
-    std::uint8_t fits = 1;
-    add.result->ProcessEvent(anchors, corner.data());
-    add.result->ProcessEvent(alignment, &by);
-    add.result->ProcessEvent(g_canvasSlotSetAutoSizeFn, &fits);
-    add.result->ProcessEvent(order, &above);
-    g_wayPanel = {mapWidget, ground_object(panel), texts};
+    set_widget_visibility(corner.panel, kCollapsed);
+    auto* slot = add_corner_panel(corner);
+    if (!slot) return false;
+    std::uint8_t fits = 1; // as large as its texts need
+    slot->ProcessEvent(g_canvasSlotSetAutoSizeFn, &fits);
+    g_wayPanel = {mapWidget, ground_object(corner.panel), texts};
     write_status("WAY DOWN panel: added to the map");
     return true;
 }
 
 // A difficulty by the game's own name for it, which its legend has.
 std::wstring difficulty_name(std::uintptr_t mapWidget, int level) {
-    ArrayHeader rows{};
-    RC::Unreal::UObject* list = nullptr;
-    if (g_info.legendRows && read_at(mapWidget + kLegendRowCountOffset - 8, rows) && rows.data && rows.num > 0 &&
-        rows.num <= 64 && rows.max >= rows.num && read_at(mapWidget + g_info.legendRows, list) && list &&
-        child_count(list) >= rows.num)
-        for (std::int32_t i = 0; i < rows.num; ++i) {
-            // 12-byte records: weak pointer to the row, kind (0 = difficulty), difficulty.
-            const auto record = rows.data + static_cast<std::uintptr_t>(i) * 12;
-            std::uint8_t kind = 0xFF, difficulty = 0xFF;
-            if (!read_at(record + 8, kind) || !read_at(record + 9, difficulty) || kind != 0 ||
-                difficulty != level) continue;
-            auto* row = child_at(list, i);
-            auto* text = child_count(row) >= 2 ? find_text(child_at(row, 1), false) : nullptr;
-            const auto* value = text
-                ? text->GetValuePtrByPropertyNameInChain<RC::Unreal::FText>(STR("Text")) : nullptr;
-            if (const auto name = value ? value->ToString() : std::wstring{}; !name.empty()) return name;
-        }
+    const ArrayHeader rows = legend_rows(mapWidget);
+    auto* list = legend_row_list(mapWidget, rows);
+    for (std::int32_t i = 0; list && i < rows.num; ++i) {
+        const auto record = rows.data + static_cast<std::size_t>(i) * kLegendRowBytes;
+        std::uint8_t kind = 0xFF, difficulty = 0xFF;
+        if (!read_at(record + 8, kind) || !read_at(record + 9, difficulty) || kind != kDifficultyRow ||
+            difficulty != level) continue;
+        if (auto name = shown_text(find_text(child_at(child_at(list, i), 1), false)); !name.empty()) return name;
+    }
     constexpr const wchar_t* kNames[] = {L"Green", L"Blue", L"Red", L"Black"};
     return kNames[std::clamp(level, 0, 3)];
 }
@@ -7966,26 +7238,24 @@ void update_way_panel(std::uintptr_t mapWidget) {
     };
     // As wide as the widest of the ways from this hub, so that it keeps still while they
     // take turns.
-    static auto* leastWidth = slider_function(L"/Script/UMG.TextBlock:SetMinDesiredWidth", 4);
-    if (leastWidth && g_along.prepass && g_along.getDesiredSize) {
+    static auto* leastWidth = find_function(L"/Script/UMG.TextBlock:SetMinDesiredWidth", 4);
+    if (leastWidth) {
         float width = kWayPanelText;
         g_wayPanel.texts[0]->ProcessEvent(leastWidth, &width);
         for (std::size_t i = 0; i < g_wayDown.ends.size(); ++i) {
             write(i);
             for (auto* text : g_wayPanel.texts) {
-                Vector2D size{};
                 text->ProcessEvent(g_along.prepass, nullptr);
-                text->ProcessEvent(g_along.getDesiredSize, &size);
+                const Vector2D size = desired_size(text);
                 if (size.x < 1000.0) width = std::max(width, static_cast<float>(std::ceil(size.x)));
             }
         }
         g_wayPanel.texts[0]->ProcessEvent(leastWidth, &width);
     }
     write(g_wayDown.choice);
-    RC::Unreal::UObject* slot = nullptr;
-    if (read_at(reinterpret_cast<std::uintptr_t>(g_wayPanel.panel.object) + g_layout.widgetSlot, slot) && slot) {
+    if (auto* slot = canvas_slot_of(g_wayPanel.panel.object)) {
         const bool slider = distance_slider_panel(mapWidget) && !g_slider.collapsed;
-        Vector2D position{-24.0, 24.0 + (slider ? slider_panel_height() + 8.0 : 0.0)};
+        Vector2D position{-kCornerEdge, kCornerEdge + (slider ? slider_panel_height() + 8.0 : 0.0)};
         slot->ProcessEvent(g_along.setPosition, &position);
     }
     set_widget_visibility(g_wayPanel.panel.object, kHitTestInvisible);
@@ -7993,7 +7263,7 @@ void update_way_panel(std::uintptr_t mapWidget) {
     g_wayPanel.goal = g_wayDown.goal;
 }
 
-// Work the limit out for the slider and the side the resort is seen from.
+// Works the limit out for the slider and the side the resort is seen from.
 void update_far_limit(const MapCamera& camera) {
     constexpr double kFade = 0.06; // of the resort's depth
     FarLimit limit;
@@ -8024,6 +7294,44 @@ void update_far_limit(const MapCamera& camera) {
     }
 }
 
+// The points of a line on the map, to find the nearest one to a place. They are kept in
+// blocks of neighbours, so that most of them need not be looked at.
+class PointChain {
+public:
+    void add(const Vector2D& p) {
+        if (m_points.size() % kBlock == 0) m_boxes.push_back(kNoBox);
+        m_boxes.back() = joined(m_boxes.back(), {p.x, p.y, p.x, p.y});
+        m_points.push_back(p);
+    }
+    bool empty() const { return m_points.empty(); }
+    // The first of the nearest points. `guess` is one that is likely to be near.
+    std::size_t nearest(const Vector2D& p, std::size_t guess) const {
+        const auto square = [&](std::size_t i) {
+            const double x = m_points[i].x - p.x, y = m_points[i].y - p.y;
+            return x * x + y * y;
+        };
+        std::size_t found = guess;
+        double best = square(guess);
+        for (std::size_t block = 0; block < m_boxes.size(); ++block) {
+            const auto& box = m_boxes[block];
+            const double x = std::max(std::max(box.left - p.x, p.x - box.right), 0.0);
+            const double y = std::max(std::max(box.top - p.y, p.y - box.bottom), 0.0);
+            if (x * x + y * y > best) continue;
+            const std::size_t end = std::min((block + 1) * kBlock, m_points.size());
+            for (std::size_t i = block * kBlock; i < end; ++i) {
+                const double d = square(i);
+                if (d < best || (d == best && i < found)) { best = d; found = i; }
+            }
+        }
+        return found;
+    }
+
+private:
+    static constexpr std::size_t kBlock = 8;
+    std::vector<Vector2D> m_points;
+    std::vector<LabelBox> m_boxes; // around each block
+};
+
 // Finds where lines on the map are in the resort, and so how much of them to show.
 class LimitedLines {
 public:
@@ -8032,15 +7340,13 @@ public:
     // For each point of a line: 0 = shown, up to kLimitSteps = past the limit.
     std::vector<std::uint8_t> steps(std::int32_t index, const std::vector<Vector2D>& points) {
         const auto& line = known(index);
-        std::vector<std::uint8_t> result(points.size(), line.crosses ? 0 : line.all);
-        if (line.crosses)
-            for (std::size_t p = 0; p < points.size(); ++p) {
-                double best = std::numeric_limits<double>::infinity();
-                for (const auto& [at, step] : line.places) {
-                    const double x = at.x - points[p].x, y = at.y - points[p].y, d = x * x + y * y;
-                    if (d < best) { best = d; result[p] = step; }
-                }
-            }
+        std::vector<std::uint8_t> result(points.size(), line.all);
+        if (!line.crosses) return result;
+        std::size_t at = 0;
+        for (std::size_t p = 0; p < points.size(); ++p) {
+            at = line.places.nearest(points[p], at);
+            result[p] = line.steps[at];
+        }
         return result;
     }
 
@@ -8060,7 +7366,7 @@ public:
                 add(line.points[i], line.visible[i], 0);
                 if (i + 1 == line.points.size()) break;
                 const auto &a = line.points[i], &b = line.points[i + 1];
-                const int parts = std::clamp(static_cast<int>(std::hypot(b.x - a.x, b.y - a.y) / kLongest) + 1, 1, 300);
+                const int parts = std::clamp(static_cast<int>(distance(a, b) / kLongest) + 1, 1, 300);
                 for (int n = 1; n < parts; ++n) {
                     const double t = static_cast<double>(n) / parts;
                     add({a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t}, line.visible[i] && line.visible[i + 1], 1);
@@ -8076,8 +7382,9 @@ public:
 private:
     struct Line {
         bool crosses = false;
-        std::uint8_t all = 0; // if it does not cross the limit
-        std::vector<std::pair<Vector2D, std::uint8_t>> places;
+        std::uint8_t all = 0;            // if it does not cross the limit
+        PointChain places;               // otherwise: on the map, with the step of each
+        std::vector<std::uint8_t> steps;
     };
     const Line& known(std::int32_t index) {
         const auto [entry, added] = m_lines.try_emplace(index);
@@ -8089,7 +7396,9 @@ private:
             const auto step = static_cast<std::uint8_t>(std::lround((1.0 - g_farLimit.shown(p.x, p.y)) * kLimitSteps));
             least = std::min(least, step);
             most = std::max(most, step);
-            if (m_camera.depth(p) > 1.0) line.places.emplace_back(m_camera.project(p), step);
+            if (!(m_camera.depth(p) > 1.0)) continue;
+            line.places.add(m_camera.project(p));
+            line.steps.push_back(step);
         }
         line.crosses = least != most && !line.places.empty();
         line.all = least;
@@ -8112,162 +7421,165 @@ void limit_peaks(std::uintptr_t layer, const MapCamera& camera) {
         if (!read_at(peaks.data + static_cast<std::uintptr_t>(i) * sizeof(Vector2D), peak)) return;
         double best = std::numeric_limits<double>::infinity();
         bool shown = true;
-        for (const auto& [at, near_] : places) {
-            const double d = std::hypot(at.x - peak.x, at.y - peak.y);
-            if (d < best) { best = d; shown = near_; }
+        for (const auto& [at, inReach] : places) {
+            const double x = at.x - peak.x, y = at.y - peak.y, d = x * x + y * y;
+            if (d < best) { best = d; shown = inReach; }
         }
         if (shown) g_shownPeaks.push_back(peak);
     }
     g_peaksInstalled = peaks.num;
 }
 
-// Put the labels back where the game had them, as it does itself when the camera
-// moves, before working out again which ones to hide or to move.
+// Puts the labels back where the game had them, as it does itself when the camera moves,
+// before working out again which ones to hide or to move.
 void put_back_labels(std::uintptr_t mapWidget) {
-    constexpr std::uintptr_t kInViewOffset = 0x60;
-    ArrayHeader records{};
     std::vector<PlacedLabel> placed;
-    if (mapWidget != g_checkedMapWidget || !read_placed_labels(mapWidget, placed) ||
-        !read_at(mapWidget + kMapPlacedLabelsOffset, records) ||
-        records.num != static_cast<std::int32_t>(placed.size())) return;
+    if (mapWidget != g_checkedMapWidget || !read_placed_labels(mapWidget, placed)) return;
     std::unordered_map<std::uint64_t, RC::Unreal::UObject*> known;
     for (const auto& label : g_checkedLabels) known[label.handle] = label.widget;
-    for (std::size_t i = 0; i < placed.size(); ++i) {
-        const auto found = known.find(placed[i].handle);
+    for (const auto& item : placed) {
+        const auto found = known.find(item.handle);
         std::uint8_t inView = 0;
-        RC::Unreal::UObject* slot = nullptr;
-        if (found == known.end() ||
-            !read_at(records.data + static_cast<std::uintptr_t>(i) * 104 + kInViewOffset, inView)) continue;
+        if (found == known.end() || !read_at(item.record + kPlacedLabelInViewOffset, inView)) continue;
         set_widget_visibility(found->second, inView ? kHitTestInvisible : kHidden);
-        if (!inView || !read_at(reinterpret_cast<std::uintptr_t>(found->second) + g_layout.widgetSlot, slot) ||
-            !slot || !slot->IsA(g_canvasSlotClass)) continue;
-        Vector2D corner{placed[i].box.left, placed[i].box.top};
-        slot->ProcessEvent(g_along.setPosition, &corner);
+        auto* slot = inView ? canvas_slot_of(found->second) : nullptr;
+        Vector2D corner{item.box.left, item.box.top};
+        if (slot) slot->ProcessEvent(g_along.setPosition, &corner);
     }
+}
+
+// Works out g_mapLines.linesInReach and bowlsInReach.
+void apply_limit_to_lines(LimitedLines& limited) {
+    auto& map = g_mapLines;
+    map.linesInReach = map.lines;
+    map.bowlsInReach = map.bowls;
+    if (!hides_covered())
+        for (auto* lines : {&map.linesInReach, &map.bowlsInReach})
+            for (auto& path : *lines) path.visible.assign(path.points.size(), 1);
+    for (std::size_t i = 0; i < map.linesInReach.size() && i < g_lineFacing.size(); ++i) {
+        auto& path = map.linesInReach[i];
+        const auto& line = g_lineFacing[i];
+        if (line.index != path.index || line.points.empty()) continue;
+        path.points = line.points;
+        path.visible.resize(line.points.size());
+        for (std::size_t k = 0; k < line.points.size(); ++k)
+            path.visible[k] = (!hides_covered() || line.visible[k]) &&
+                              line.steps[k] / kFacingCodes * 2 < kLimitSteps;
+    }
+    for (auto& path : map.bowlsInReach) {
+        const auto limits = limited.steps(path.index, path.points);
+        for (std::size_t k = 0; k < limits.size(); ++k)
+            if (limits[k] * 2 >= kLimitSteps) path.visible[k] = 0;
+    }
+}
+
+// Works out for each point of a trail how much of its slope faces away from the camera,
+// as a step from 0 to kFacingSteps.
+void face_steps(const StrokePath& path, const std::vector<GroundPoint>& line, const MapCamera& camera,
+                std::vector<std::uint8_t>& steps) {
+    constexpr double kShortest = 60.0; // on screen: a shorter stretch joins the one beside it
+    std::vector<double> away;
+    away.reserve(line.size());
+    for (const auto& point : line) away.push_back(turned_away(point, camera.origin));
+    PointChain places;         // of the ground on the map
+    std::vector<double> known; // how much each faces away
+    for (std::size_t k = 0; k < line.size(); ++k) {
+        if (!(camera.depth(line[k].place) > 1.0)) continue;
+        // The average of about 150 m, so that small bumps do not matter.
+        const std::size_t from = k >= 3 ? k - 3 : 0, to = std::min(k + 3, line.size() - 1);
+        double sum = 0.0;
+        for (std::size_t n = from; n <= to; ++n) sum += away[n];
+        places.add(camera.project(line[k].place));
+        known.push_back(sum / static_cast<double>(to - from + 1));
+    }
+    if (places.empty()) return;
+    const std::size_t count = path.points.size();
+    for (std::size_t p = 0, at = 0; p < count; ++p) {
+        at = places.nearest(path.points[p], at);
+        steps[p] = static_cast<std::uint8_t>(std::lround(known[at] * kFacingSteps));
+    }
+    // Stretch by stretch: one that is too short takes the step before it.
+    for (std::size_t from = 0, to = 1; from + 1 < count; from = to, to = from + 1) {
+        double length = 0.0;
+        for (;; ++to) {
+            length += distance(path.points[to - 1], path.points[to]);
+            if (to + 1 >= count || steps[to] != steps[from]) break;
+        }
+        if (length < kShortest)
+            std::fill(steps.begin() + static_cast<std::ptrdiff_t>(from), steps.begin() + static_cast<std::ptrdiff_t>(to),
+                      from > 0 ? steps[from - 1] : steps[to]);
+    }
+    if (count > 1) steps[count - 1] = steps[count - 2];
 }
 
 // Runs whenever the game has projected its lines, so also while the camera moves.
 void update_line_facing(std::uintptr_t mapWidget) {
-    constexpr double kShortest = 60.0; // on screen: a shorter stretch joins the one beside it
     g_lineFacing.clear();
-    g_lineFacingLayer = 0;
-    g_limitedBowlPaths.clear();
+    g_mapLines.linesInReach.clear();
+    g_mapLines.bowlsInReach.clear();
+    ++g_mapLines.version;
     g_shownPeaks.clear();
     g_peaksInstalled = -1;
-    std::uintptr_t layer = 0;
-    ArrayHeader strokes{};
     const auto camera = map_camera(mapWidget);
-    if (!camera) {
-        g_farLimit.on = false;
-        return;
-    }
-    update_far_limit(*camera);
-    if ((g_coveredLines != 1 && !g_farLimit.on) || g_trailGround.empty() ||
-        !read_at(mapWidget + kMapStrokeLayerOffset, layer) || !layer ||
-        !read_at(layer + 0x328, strokes) || !strokes.data || strokes.num < 1 ||
-        strokes.num > 16384 || strokes.max < strokes.num) {
+    if (camera) update_far_limit(*camera);
+    if (!camera || (!hides_covered() && !g_farLimit.on) || g_trailGround.empty() ||
+        !have_map_lines(mapWidget) || g_mapLines.lines.empty()) {
         g_farLimit.on = false;
         return;
     }
     LimitedLines limited(*camera);
-    if (g_farLimit.on) {
-        for (auto path : g_hiddenBowlPaths) {
-            if (g_coveredLines != 1) path.visible.assign(path.points.size(), 1);
-            const auto limits = limited.steps(path.index, path.points);
-            for (std::size_t k = 0; k < limits.size(); ++k)
-                if (limits[k] * 2 >= kLimitSteps) path.visible[k] = 0;
-            g_limitedBowlPaths.push_back(std::move(path));
-        }
-        limit_peaks(layer, *camera);
-    }
-    struct Seen { Vector2D at; double away; };
-    std::unordered_map<std::int32_t, std::vector<Seen>> trails;
+    g_lineFacing.resize(g_mapLines.lines.size());
+    std::vector<std::uint8_t> steps;
+    const auto is_zero = [](std::uint8_t v) { return v == 0; };
     int faded = 0;
-    std::string names;
-    g_lineFacing.resize(static_cast<std::size_t>(strokes.num));
-    for (std::int32_t i = 0; i < strokes.num; ++i) {
-        StrokePath path;
-        if (!read_stroke_path(strokes.data + static_cast<std::uintptr_t>(i) * 72, path)) continue;
-        const std::size_t count = path.points.size();
-        std::vector<std::uint8_t> steps(count, 0);
-        const auto ground = g_trailGround.find(path.index);
-        const auto face = [&] {
-            const auto [entry, added] = trails.try_emplace(path.index);
-            auto& seen = entry->second;
-            if (added) {
-                const auto& line = ground->second.line;
-                std::vector<double> away;
-                for (const auto& point : line) away.push_back(turned_away(point, camera->origin));
-                for (std::size_t k = 0; k < line.size(); ++k) {
-                    if (!(camera->depth(line[k].place) > 1.0)) continue;
-                    // The average of about 150 m, so that small bumps do not matter.
-                    const std::size_t from = k >= 3 ? k - 3 : 0, to = std::min(k + 3, line.size() - 1);
-                    double sum = 0.0;
-                    for (std::size_t n = from; n <= to; ++n) sum += away[n];
-                    seen.push_back({camera->project(line[k].place), sum / static_cast<double>(to - from + 1)});
-                }
-            }
-            if (seen.empty()) return;
-            for (std::size_t p = 0; p < count; ++p) {
-                double best = std::numeric_limits<double>::infinity(), away = 0.0;
-                for (const auto& point : seen) {
-                    const double x = point.at.x - path.points[p].x, y = point.at.y - path.points[p].y;
-                    const double d = x * x + y * y;
-                    if (d < best) { best = d; away = point.away; }
-                }
-                steps[p] = static_cast<std::uint8_t>(std::lround(away * kFacingSteps));
-            }
-            // Stretch by stretch: one that is too short takes the step before it.
-            for (std::size_t from = 0; from + 1 < count;) {
-                std::size_t to = from + 1;
-                double length = 0.0;
-                for (;; ++to) {
-                    length += std::hypot(path.points[to].x - path.points[to - 1].x,
-                                         path.points[to].y - path.points[to - 1].y);
-                    if (to + 1 >= count || steps[to] != steps[from]) break;
-                }
-                if (length < kShortest) {
-                    const auto step = from > 0 ? steps[from - 1] : steps[to];
-                    for (std::size_t p = from; p < to; ++p) steps[p] = step;
-                }
-                from = to;
-            }
-            if (count > 1) steps[count - 1] = steps[count - 2];
-        };
-        if (g_coveredLines == 1 && ground != g_trailGround.end()) face();
-        LineFacing line{path.index, path.points, path.visible, std::vector<std::uint8_t>(count, 0), steps};
-        if (g_farLimit.on) limited.apply(line);
-        if (std::all_of(line.steps.begin(), line.steps.end(), [](auto v) { return v == 0; })) continue;
+    for (std::size_t i = 0; i < g_mapLines.lines.size(); ++i) {
+        const auto& path = g_mapLines.lines[i];
+        if (path.points.empty()) continue;
+        steps.assign(path.points.size(), 0);
+        if (hides_covered())
+            if (const auto ground = g_trailGround.find(path.index); ground != g_trailGround.end())
+                face_steps(path, ground->second.line, *camera, steps);
+        if (!g_farLimit.on && std::all_of(steps.begin(), steps.end(), is_zero)) continue;
+        LineFacing line{path.index, path.points, path.visible,
+                        std::vector<std::uint8_t>(path.points.size(), 0), steps};
+        if (g_farLimit.on) {
+            limited.apply(line);
+            if (std::all_of(line.steps.begin(), line.steps.end(), is_zero)) continue;
+        }
         ++faded;
-        names += " " + std::to_string(path.index) + ":" +
-                 std::to_string(*std::max_element(line.steps.begin(), line.steps.end()));
-        g_lineFacing[static_cast<std::size_t>(i)] = std::move(line);
+        g_lineFacing[i] = std::move(line);
     }
-    g_lineFacingLayer = layer;
-    if (g_facingLogs.fetch_add(1) % 200 == 0 && g_facingLogs < 4000)
-        write_status("FACING: lines=" + std::to_string(strokes.num) + " faded=" + std::to_string(faded) +
-                     " (index:step)" + names);
+    if (g_farLimit.on) {
+        apply_limit_to_lines(limited);
+        limit_peaks(g_mapLines.layer, *camera);
+    }
+    static unsigned int logs = 0;
+    if (logs++ % 200 == 0 && logs < 4000)
+        write_status("FACING: lines=" + std::to_string(g_mapLines.lines.size()) +
+                     " faded=" + std::to_string(faded));
 }
 
 // The furthest trail or lift in front of the camera.
 double furthest_resort_point(const MapCamera& camera) {
-    double furthest = 0.0;
-    for (const auto& p : g_resortPoints)
-        if (camera.depth(p) > 1.0)
-            furthest = std::max(furthest, std::hypot(p.x - camera.origin.x, p.y - camera.origin.y,
-                                                     p.z - camera.origin.z));
-    return furthest;
+    if (camera == g_furthestPoint.camera) return g_furthestPoint.distance;
+    double furthest = 0.0; // squared
+    for (const auto& p : g_resortPoints) {
+        const Vector3D d{p.x - camera.origin.x, p.y - camera.origin.y, p.z - camera.origin.z};
+        if (MapCamera::dot(d, camera.forward) > 1.0) furthest = std::max(furthest, MapCamera::dot(d, d));
+    }
+    g_furthestPoint = {camera, std::sqrt(furthest)};
+    return g_furthestPoint.distance;
 }
 
 // --- Hubs on summits ------------------------------------------------------------
-// The game centres a hub's label on the hub. On a summit or a ridge every line
-// runs down from there, so a label without a sign is clearer just above it. On a
-// slope, or where only trails pass, lines come from above as well: the label stays.
+// The game centres a hub's label on the hub. On a summit or a ridge every line runs down
+// from there, so a label without a sign is clearer just above it. On a slope, or where only
+// trails pass, lines come from above as well: the label stays.
 struct HubGround { Vector3D centre{}; bool summit = false; };
 std::map<Guid, HubGround> g_hubGrounds; // by the hub's ID
 
-// On a summit or ridge the ground around is lower in most directions; on a
-// slope it is lower in about half of them.
+// On a summit or ridge the ground around is lower in most directions; on a slope it is lower
+// in about half of them.
 bool stands_on_summit(RC::Unreal::UObject* context, const Vector3D& centre, const std::string& name) {
     constexpr int kDirections = 16;
     constexpr double kDistances[] = {10000.0, 15000.0, 20000.0, 30000.0, 40000.0};
@@ -8276,115 +7588,88 @@ bool stands_on_summit(RC::Unreal::UObject* context, const Vector3D& centre, cons
     const double here = ground_height(context, centre.x, centre.y);
     if (here == 0.0) return false;
     double lower = 0.0, known = 0.0;
-    std::string profile;
-    for (const double distance : kDistances) {
-        profile += " | " + std::to_string(static_cast<int>(distance / 100.0)) + "m:";
+    for (const double away : kDistances)
         for (int i = 0; i < kDirections; ++i) {
-            const double angle = i * 2.0 * 3.14159265358979323846 / kDirections;
-            const double height = ground_height(context, centre.x + distance * std::cos(angle),
-                                                centre.y + distance * std::sin(angle));
-            if (height == 0.0) { profile += " -"; continue; } // no terrain there
+            const double angle = i * 2.0 * std::numbers::pi / kDirections;
+            const double height = ground_height(context, centre.x + away * std::cos(angle),
+                                                centre.y + away * std::sin(angle));
+            if (height == 0.0) continue; // no terrain there
             const double rise = height - here;
             known += 1.0;
-            lower += rise < -kLevel * distance ? 1.0 : rise <= kLevel * distance ? 0.5 : 0.0;
-            profile += " " + std::to_string(static_cast<int>(std::lround(rise / 100.0)));
+            lower += rise < -kLevel * away ? 1.0 : rise <= kLevel * away ? 0.5 : 0.0;
         }
-    }
     const double share = known > 0.0 ? lower / known : 0.0;
     const bool summit = share >= kMostlyLower;
     write_status("SUMMIT " + std::string(summit ? "yes " : "no  ") + name + " lower=" +
-                 std::to_string(static_cast<int>(std::lround(share * 100.0))) + "%" + profile);
+                 std::to_string(static_cast<int>(std::lround(share * 100.0))) + "%");
     return summit;
 }
 
-// Runs right after the game has placed the labels. It keeps each label's box and
-// its distance from the hub, and uses those when the camera moves and to find the
-// name under the mouse, so change them along with the widget.
+// Runs right after the game has placed the labels. The game keeps each label's box and its
+// distance from the hub, and uses those when the camera moves and to find the name under the
+// mouse, so they change along with the widget.
 void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext) {
-    constexpr std::uintptr_t kBoxOffset = 0x08, kDistanceOffset = 0x50;
     constexpr double kClearance = 5.0; // above the hub: room for the station's symbol
     g_raisedSummits.clear();
     g_yieldingHubs.clear();
-    ArrayHeader areas{}, records{}, items{};
     std::vector<PlacedLabel> placed;
-    RC::Unreal::UObject* canvas = nullptr;
-    if (map_left_alone() || !g_facilitiesKnown || !g_along.ready || !g_ground.terrain ||
-        !g_ground.height || !mapWidget || !sourceContext ||
-        !read_at(sourceContext + kAreaRecordsOffset, areas) || !areas.data || areas.num < 1 ||
-        areas.num > 1024 || areas.max < areas.num ||
-        !read_at(sourceContext + 0x70, items) || !items.data || items.num < 1 ||
-        items.num > kMaxSourceRecords || items.max < items.num || !read_placed_labels(mapWidget, placed) ||
-        !read_at(mapWidget + kMapPlacedLabelsOffset, records) ||
-        records.num != static_cast<std::int32_t>(placed.size()) ||
-        !read_at(mapWidget + kMapLabelCanvasOffset, canvas) || !canvas ||
-        !canvas->IsA(g_panelWidgetClass)) return;
+    auto* canvas = label_canvas(mapWidget);
+    const ArrayHeader items = source_records(sourceContext), hubs = hub_records(sourceContext);
+    if (map_left_alone() || !g_facilitiesKnown || !g_along.ready || !g_ground.terrain || !g_ground.height ||
+        !canvas || !items.num || !hubs.num || !read_placed_labels(mapWidget, placed)) return;
     auto* context = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
     const auto children = canvas_children(canvas);
     const auto viewport = map_viewport(mapWidget);
-    const auto is_lift = [&](std::int32_t index) {
-        std::uint8_t shape = 0xFF;
-        return index >= 0 && index < items.num &&
-               read_at(items.data + static_cast<std::uintptr_t>(index) * kSourceRecordBytes, shape) && shape == 1;
-    };
     std::vector<Vector3D> stations; // both ends of every lift
     for (std::int32_t i = 0; i < items.num; ++i) {
-        ArrayHeader points{};
-        Vector3D first{}, last{};
-        if (!is_lift(i) ||
-            !read_at(items.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes + 24, points) ||
-            !points.data || points.num < 2 || points.num > 16384 || !read_at(points.data, first) ||
-            !read_at(points.data + static_cast<std::uintptr_t>(points.num - 1) * sizeof(Vector3D), last)) continue;
-        stations.push_back(first);
-        stations.push_back(last);
+        std::uint8_t shape = 0xFF;
+        if (!read_at(source_record(items, i), shape) || shape != 1) continue;
+        const auto line = record_points(source_record(items, i));
+        if (line.size() < 2) continue;
+        stations.push_back(line.front());
+        stations.push_back(line.back());
     }
-    const auto has_station = [&](std::uintptr_t area) {
+    const auto has_station = [&](std::uintptr_t hub) {
         constexpr double kMargin = 2000.0; // 20 m around the hub's box
         Vector3D low{}, high{};
-        return read_at(area + kAreaBoxOffset, low) &&
-               read_at(area + kAreaBoxOffset + sizeof(Vector3D), high) &&
+        return read_at(hub + kHubBoxOffset, low) && read_at(hub + kHubBoxOffset + sizeof(Vector3D), high) &&
                std::any_of(stations.begin(), stations.end(), [&](const Vector3D& p) {
                    return p.x >= low.x - kMargin && p.x <= high.x + kMargin &&
                           p.y >= low.y - kMargin && p.y <= high.y + kMargin; });
     };
     // Moves a label and what the game keeps about its place.
-    const auto shift = [&](std::size_t i, double x, double y) {
-        auto& item = placed[i];
-        const auto record = records.data + static_cast<std::uintptr_t>(i) * 104;
-        Vector2D distance{}; // from the place it belongs to, to its top left corner
-        RC::Unreal::UObject* slot = nullptr;
+    const auto shift = [&](PlacedLabel& item, double x, double y) {
+        Vector2D distance{};
         const auto child = children.find(static_cast<std::uint32_t>(item.handle));
-        if (child == children.end() || !read_at(record + kDistanceOffset, distance) ||
-            !read_at(reinterpret_cast<std::uintptr_t>(child->second) + g_layout.widgetSlot, slot) ||
-            !slot || !slot->IsA(g_canvasSlotClass)) return false;
+        auto* slot = child == children.end() ? nullptr : canvas_slot_of(child->second);
+        if (!slot || !read_at(item.record + kPlacedLabelDistanceOffset, distance)) return false;
         item.box = {item.box.left + x, item.box.top + y, item.box.right + x, item.box.bottom + y};
         distance = {distance.x + x, distance.y + y};
-        safe_copy(reinterpret_cast<void*>(record + kBoxOffset), &item.box, sizeof(item.box));
-        safe_copy(reinterpret_cast<void*>(record + kDistanceOffset), &distance, sizeof(distance));
+        safe_copy(reinterpret_cast<void*>(item.record + kPlacedLabelBoxOffset), &item.box, sizeof(item.box));
+        safe_copy(reinterpret_cast<void*>(item.record + kPlacedLabelDistanceOffset), &distance, sizeof(distance));
         Vector2D corner{item.box.left, item.box.top};
         slot->ProcessEvent(g_along.setPosition, &corner);
         return true;
     };
-    const auto overlap = [](const LabelBox& a, const LabelBox& b) {
-        if (b.right - b.left < 1.0 || b.bottom - b.top < 1.0) return false; // a hidden altitude
-        return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    const auto covers = [](const LabelBox& a, const LabelBox& b) {
+        const bool empty = b.right - b.left < 1.0 || b.bottom - b.top < 1.0; // a hidden altitude
+        return !empty && overlap(a, b);
     };
     std::string raised, kept;
     struct Summit { std::size_t label; std::string name; };
     std::vector<Summit> summits;
     for (std::size_t i = 0; i < placed.size(); ++i) {
         auto& item = placed[i];
-        if (item.category != kAreaLabel || item.index < 0 || item.index >= areas.num) continue;
-        const auto area = areas.data + static_cast<std::uintptr_t>(item.index) * kAreaRecordBytes;
+        if (item.category != kHubLabel || item.index < 0 || item.index >= hubs.num) continue;
+        const auto hub = hub_record(hubs, item.index);
         Guid id{};
-        if (!read_at(area, id)) continue;
-        std::string name;
-        for (const wchar_t c : ftext_to_label_name(reinterpret_cast<const RC::Unreal::FText*>(area + 0x78)))
-            name.push_back(c < 128 ? static_cast<char>(c) : '?');
+        if (!read_at(hub, id)) continue;
+        const auto name = ascii(text_at(hub + kHubNameOffset));
         auto& ground = g_hubGrounds[id];
         if (ground.centre.x != item.anchor.x || ground.centre.y != item.anchor.y)
             ground = {item.anchor, stands_on_summit(context, item.anchor, name)};
-        if (has_ticket_office(area)) continue;
-        if (ground.summit && has_station(area)) {
+        if (has_ticket_office(id)) continue;
+        if (ground.summit && has_station(hub)) {
             summits.push_back({i, name});
         } else {
             g_yieldingHubs.insert(item.handle);
@@ -8398,10 +7683,9 @@ void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
         const bool last = turn >= summits.size();
         auto& item = placed[i];
         if (g_raisedSummits.count(item.handle)) continue;
-        const auto record = records.data + static_cast<std::uintptr_t>(i) * 104;
         Vector2D distance{}; // from the hub to the label's top left corner
         const double width = item.box.right - item.box.left, height = item.box.bottom - item.box.top;
-        if (!read_at(record + kDistanceOffset, distance) || !(width > 1.0) || !(height > 1.0) ||
+        if (!read_at(item.record + kPlacedLabelDistanceOffset, distance) || !(width > 1.0) || !(height > 1.0) ||
             !(std::abs(distance.x) < 3000.0) || !(std::abs(distance.y) < 3000.0)) continue;
         const Vector2D hub{item.box.left - distance.x, item.box.top - distance.y};
         LabelBox box{hub.x - width / 2, hub.y - kClearance - height, hub.x + width / 2, hub.y - kClearance};
@@ -8415,7 +7699,7 @@ void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
         const auto blocker = [&](const LabelBox& at) -> const LabelBox* {
             for (std::size_t n = 0; n < placed.size(); ++n) {
                 const auto& other = placed[n];
-                if (n == i || other.category != kAreaLabel || !overlap(at, other.box) ||
+                if (n == i || other.category != kHubLabel || !covers(at, other.box) ||
                     g_yieldingHubs.count(other.handle)) continue;
                 if (!g_raisedSummits.count(other.handle) &&
                     std::any_of(summits.begin(), summits.end(), [&](const Summit& s) { return s.label == n; }))
@@ -8447,7 +7731,7 @@ void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
         std::vector<Move> moves;
         for (std::size_t n = 0; n < placed.size(); ++n) {
             const auto& other = placed[n].box;
-            if (placed[n].category != kLineLabel || !overlap(box, other)) continue;
+            if (placed[n].category != kLineLabel || !covers(box, other)) continue;
             constexpr double kGap = 2.0, kFurthest = 160.0;
             const std::array<Vector2D, 4> ways{{{box.right + kGap - other.left, 0.0},
                                                 {box.left - kGap - other.right, 0.0},
@@ -8458,32 +7742,32 @@ void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
             for (const auto& way : ways) {
                 const double length = std::abs(way.x) + std::abs(way.y);
                 const LabelBox there{other.left + way.x, other.top + way.y, other.right + way.x, other.bottom + way.y};
-                if (length >= best || overlap(there, box)) continue;
+                if (length >= best || covers(there, box)) continue;
                 bool free = true;
                 for (std::size_t k = 0; k < placed.size() && free; ++k)
-                    free = k == n || k == i || !overlap(there, placed[k].box);
+                    free = k == n || k == i || !covers(there, placed[k].box);
                 for (const auto& earlier : moves) {
                     const auto& from = placed[earlier.label].box;
-                    free = free && !overlap(there, {from.left + earlier.x, from.top + earlier.y,
-                                                    from.right + earlier.x, from.bottom + earlier.y});
+                    free = free && !covers(there, {from.left + earlier.x, from.top + earlier.y,
+                                                   from.right + earlier.x, from.bottom + earlier.y});
                 }
                 if (free) { best = length; move = {n, way.x, way.y}; }
             }
             if (best < kFurthest) moves.push_back(move);
         }
         const double across = box.left - item.box.left, down = box.top - item.box.top;
-        if (!shift(i, across, down)) continue;
+        if (!shift(item, across, down)) continue;
         g_raisedSummits.insert(item.handle);
-        for (const auto& move : moves) shift(move.label, move.x, move.y);
+        for (const auto& move : moves) shift(placed[move.label], move.x, move.y);
         raised += " [" + name + " " + std::to_string(static_cast<int>(across)) + "," +
                   std::to_string(static_cast<int>(down)) + "]";
     }
-    static std::atomic<unsigned int> reports{0};
-    if (reports.fetch_add(1) < 150) write_status("SUMMIT raised:" + raised + (kept.empty() ? "" : " left:" + kept));
+    static int reports = 0;
+    if (reports++ < 150) write_status("SUMMIT raised:" + raised + (kept.empty() ? "" : " left:" + kept));
 }
 
-// A bowl's area as a sheet of squares that follows the terrain and stays above
-// it. All lengths are centimetres.
+// A bowl's area as a sheet of squares that follows the terrain and stays above it. All
+// lengths are centimetres.
 GroundMesh ground_mesh(const std::vector<Vector3D>& ring,
                        const std::function<double(double, double)>& height) {
     constexpr double kFade = 2000.0, kLift = 400.0, kMostBridge = 500.0;
@@ -8672,14 +7956,6 @@ GroundMesh cut_straight_stripes(const GroundMesh& mesh, const GroundView& view) 
     return cut;
 }
 
-template <typename T>
-ArrayHeader array_header(const std::vector<T>& values) {
-    ArrayHeader header{};
-    header.data = reinterpret_cast<std::uintptr_t>(values.data());
-    header.num = header.max = static_cast<std::int32_t>(values.size());
-    return header;
-}
-
 void set_ground_section(RC::Unreal::UObject* surface, int index, const GroundMesh& mesh, float opacity) {
     const std::vector<Vector3D> normals(mesh.points.size(), Vector3D{0.0, 0.0, 1.0});
     const std::vector<Vector2D> uvs(mesh.points.size(), Vector2D{0.5, 0.5});
@@ -8704,7 +7980,7 @@ float look_night();
 float ground_opacity() {
     constexpr float kOpacity[3][2] = {{0.65f, 0.55f}, {0.74f, 0.72f}, {0.82f, 0.84f}};
     const int style = g_strokeStyle == StrokeStyle::Hatched ? 1 : 0;
-    const float day = kOpacity[std::clamp(g_mapLook.load(), 0, 2)][style];
+    const float day = kOpacity[std::clamp(g_mapLook, 0, 2)][style];
     return day + (kOpacity[0][style] - day) * look_night();
 }
 
@@ -8725,10 +8001,10 @@ void tint_ground_bowl(const GroundBowl& bowl) {
 }
 
 // Gives the surface its current stripes or sheet. False if nothing is in view.
-bool draw_ground_bowl(GroundBowl& bowl) {
+bool draw_ground_bowl(GroundBowl& bowl, float opacity) {
     const bool hatched = g_strokeStyle == StrokeStyle::Hatched;
     bowl.view = g_groundView.version;
-    bowl.opacity = ground_opacity();
+    bowl.opacity = opacity;
     bowl.limit = g_farLimit.version;
     GroundMesh limited; // fading at the limit of the distance slider
     if (g_farLimit.on) {
@@ -8775,30 +8051,19 @@ void build_ground_bowl(RC::Unreal::UObject* widget, GroundBowl& bowl,
         bowl.surface = nullptr;
 }
 
-// Called for every frame in which the Resort Map is open.
+// Every frame while the map is open.
 void update_ground_shading(std::uintptr_t mapWidget) {
-    using RC::Unreal::UObjectGlobals::StaticFindObject;
     if (!g_ground.ready) return;
     g_ground.idleTicks = 0;
     if (!shades_bowls(g_strokeStyle) || g_bowlRings.empty()) {
         remove_ground_shading("nothing to shade");
         return;
     }
-    std::uint64_t shape = 14695981039346656037ULL;
-    const auto mix = [&](std::int64_t value) {
-        shape = (shape ^ static_cast<std::uint64_t>(value)) * 1099511628211ULL;
-    };
-    mix(static_cast<std::int64_t>(g_strokeStyle.load()));
-    for (const auto& ring : g_bowlRings) {
-        mix(ring.index);
-        for (const auto& p : ring.points) {
-            mix(static_cast<std::int64_t>(p.x));
-            mix(static_cast<std::int64_t>(p.y));
-        }
-    }
-    if (!g_ground.active || shape != g_ground.shape) {
+    const StrokeStyle style = g_strokeStyle;
+    if (!g_ground.active || g_ground.rings != g_bowlRingsVersion || g_ground.style != style) {
         remove_ground_shading("outlines or style changed");
-        g_ground.shape = shape;
+        g_ground.rings = g_bowlRingsVersion;
+        g_ground.style = style;
         g_ground.active = true;
         g_ground.frames = g_ground.cuts = 0;
         g_ground.milliseconds = g_ground.longest = 0.0;
@@ -8808,7 +8073,11 @@ void update_ground_shading(std::uintptr_t mapWidget) {
             g_ground.bowls.back().index = ring.index;
         }
     }
-    auto* source = StaticFindObject<RC::Unreal::UObject*>(nullptr, nullptr, kGroundRibbon);
+    if (!ground_object_alive(g_ground.source)) {
+        auto* found = find_object(kGroundRibbon);
+        g_ground.source = found ? ground_object(found) : GroundObject{};
+    }
+    auto* source = g_ground.source.object;
     if (!source) {
         write_status("WARNING: Ground material is not loaded; shading is painted instead.");
         remove_ground_shading("no material");
@@ -8816,7 +8085,7 @@ void update_ground_shading(std::uintptr_t mapWidget) {
         return;
     }
     if (!g_ground.changedMaterial.object) {
-        auto* flag = ground_flag(source, STR("bDisableDepthTest"));
+        auto* flag = find_flag(source->GetClassPrivate(), L"bDisableDepthTest");
         if (flag && flag->GetPropertyValueInContainer(source)) {
             g_ground.changedMaterial = ground_object(source);
             flag->SetPropertyValueInContainer(source, false);
@@ -8826,8 +8095,9 @@ void update_ground_shading(std::uintptr_t mapWidget) {
     std::uintptr_t layer = 0;
     const auto highlighted = read_at(mapWidget + kMapStrokeLayerOffset, layer) && layer
         ? highlighted_trails(layer) : std::nullopt;
-    const auto fixed = static_cast<std::size_t>(g_areaColour.load());
-    const bool hatched = g_strokeStyle == StrokeStyle::Hatched;
+    const auto fixed = static_cast<std::size_t>(g_areaColour);
+    const bool hatched = style == StrokeStyle::Hatched;
+    const float opacity = ground_opacity();
     const auto started = std::chrono::steady_clock::now();
     const auto elapsed = [&] {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
@@ -8849,7 +8119,7 @@ void update_ground_shading(std::uintptr_t mapWidget) {
         const bool onScreen = g_groundView.bowls.contains(bowl.index);
         // Between updates the stripes stay where they are on the ground.
         const bool redraw = !bowl.material || lit != bowl.lit ||
-                            bowl.opacity != ground_opacity() || bowl.limit != g_farLimit.version ||
+                            bowl.opacity != opacity || bowl.limit != g_farLimit.version ||
                             (hatched && bowl.view != g_groundView.version);
         if (redraw && (onScreen || (!hatched && !bowl.done)) && (!bowl.done || bowl.surface)) {
             if (cuts && elapsed() > kGroundBudget) {
@@ -8862,7 +8132,7 @@ void update_ground_shading(std::uintptr_t mapWidget) {
             ++cuts;
             if (!bowl.surface || !ground_object_alive(bowl.actor)) continue;
             bowl.lit = lit;
-            if (draw_ground_bowl(bowl) && !bowl.material) {
+            if (draw_ground_bowl(bowl, opacity) && !bowl.material) {
                 DynamicMaterialParams dynamic;
                 dynamic.source = source;
                 bowl.surface->ProcessEvent(g_ground.material, &dynamic);
@@ -8894,7 +8164,7 @@ void update_ground_shading(std::uintptr_t mapWidget) {
     }
 }
 
-// Called for every engine frame; the map stops updating when it is closed.
+// Every frame of the game. The map stops updating when it is closed.
 void ground_engine_tick() {
     if (g_slider.idleTicks < 1000) ++g_slider.idleTicks;
     if (g_ground.idleTicks < 1000) ++g_ground.idleTicks;
@@ -8902,35 +8172,20 @@ void ground_engine_tick() {
 }
 
 void resolve_ground_functions() {
-    using RC::Unreal::UObjectGlobals::StaticFindObject;
-    const auto find = [](const wchar_t* path, std::size_t bytes) -> RC::Unreal::UFunction* {
-        auto* fn = StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, path);
-        const std::size_t found = fn ? parameter_bytes(fn) : 0;
-        if (fn && found == bytes) return fn;
-        write_status("GROUND lookup failed, parameter bytes=" + std::to_string(found) +
-                     " expected=" + std::to_string(bytes));
-        return nullptr;
-    };
-    g_ground.spawn = find(L"/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass", 0x90);
-    g_ground.finish = find(L"/Script/Engine.GameplayStatics:FinishSpawningActor", 0x80);
-    g_ground.section = find(L"/Script/ProceduralMeshComponent.ProceduralMeshComponent:CreateMeshSection_LinearColor", 0x9A);
-    g_ground.material = find(L"/Script/Engine.PrimitiveComponent:CreateDynamicMaterialInstance", 0x20);
-    g_ground.color = find(L"/Script/Engine.MaterialInstanceDynamic:SetVectorParameterValue", 0x18);
-    g_ground.height = find(L"/Script/SkiResortSimulator.TerrainUtils:GetHeightAtLocation", 0x1C);
-    g_ground.destroy = find(L"/Script/Engine.Actor:K2_DestroyActor", 0);
-    g_ground.statics = StaticFindObject<RC::Unreal::UObject*>(
-        nullptr, nullptr, STR("/Script/Engine.Default__GameplayStatics"));
-    g_ground.terrain = StaticFindObject<RC::Unreal::UObject*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.Default__TerrainUtils"));
-    g_ground.actorClass = StaticFindObject<RC::Unreal::UClass*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.TrailHighlightBandActor"));
-    auto* mesh = g_ground.actorClass
-        ? g_ground.actorClass->GetPropertyByNameInChain(STR("MeshComponent")) : nullptr;
-    if (mesh && mesh->GetSize() == 8)
-        g_ground.meshOffset = static_cast<std::size_t>(mesh->GetOffset_Internal());
+    g_ground.spawn = find_function(L"/Script/Engine.GameplayStatics:BeginDeferredActorSpawnFromClass", 0x90);
+    g_ground.finish = find_function(L"/Script/Engine.GameplayStatics:FinishSpawningActor", 0x80);
+    g_ground.section = find_function(
+        L"/Script/ProceduralMeshComponent.ProceduralMeshComponent:CreateMeshSection_LinearColor", 0x9A);
+    g_ground.material = find_function(L"/Script/Engine.PrimitiveComponent:CreateDynamicMaterialInstance", 0x20);
+    g_ground.color = find_function(L"/Script/Engine.MaterialInstanceDynamic:SetVectorParameterValue", 0x18);
+    g_ground.height = find_function(L"/Script/SkiResortSimulator.TerrainUtils:GetHeightAtLocation", 0x1C);
+    g_ground.destroy = find_function(L"/Script/Engine.Actor:K2_DestroyActor", 0);
+    g_ground.statics = find_object(L"/Script/Engine.Default__GameplayStatics");
+    g_ground.terrain = find_object(L"/Script/SkiResortSimulator.Default__TerrainUtils");
+    g_ground.actorClass = find_class(L"/Script/SkiResortSimulator.TrailHighlightBandActor");
     g_ground.ready = g_ground.spawn && g_ground.finish && g_ground.section && g_ground.material &&
-        g_ground.color && g_ground.height && g_ground.destroy && g_ground.statics &&
-        g_ground.terrain && g_ground.meshOffset;
+        g_ground.color && g_ground.height && g_ground.destroy && g_ground.statics && g_ground.terrain &&
+        find_offset(g_ground.actorClass, L"MeshComponent", 8, g_ground.meshOffset);
     if (g_ground.ready) {
         RC::Unreal::Hook::RegisterEngineTickPostCallback(
             [](auto&, RC::Unreal::UEngine*, float, bool) { ground_engine_tick(); },
@@ -8940,11 +8195,10 @@ void resolve_ground_functions() {
 }
 
 // --- Map look ------------------------------------------------------------------
-// The map is the live world seen by the player's camera, which can carry colour
-// grading of its own. While the map is open it does, on top of the game's own
-// grading; every setting is put back when the map closes. The camera's blend
-// weight and materials are left alone: tilt-shift and the colour-vision filter
-// use those.
+// The map is the live world seen by the player's camera, which can carry colour grading of
+// its own. While the map is open it does, on top of the game's own grading; every setting is
+// put back when the map closes. The camera's blend weight and materials are left alone:
+// tilt-shift and the colour-vision filter use those.
 enum LookField { kLookSaturation, kLookContrast, kLookGain, kLookHighlightGain, kLookShadowGain,
                  kLookShadowSaturation, kLookHighlights, kLookShadows, kLookDetail, kLookShadowRange, kLookFields };
 struct LookValue { std::array<double, 4> v{1.0, 1.0, 1.0, 1.0}; }; // red, green, blue, all
@@ -8981,7 +8235,7 @@ struct MapLook {
     std::size_t settings = 0, pawn = 0, camera = 0; // offsets
     GroundObject held;                              // the camera being graded
     int style = 0, idleTicks = 1000;
-    float level = 0.f; // 0 = the game's look, 1 = all of ours
+    float level = 0.f; // 0 = the game's look, 1 = all of this mod's
     RC::Unreal::UFunction* getNight = nullptr;
     RC::Unreal::UClass* timeClass = nullptr;
     float night = 0.f;  // on the map, by the game's own measure: 0 by day, 1 at night
@@ -8992,11 +8246,10 @@ float look_night() { return g_look.held.object ? g_look.night : 0.f; }
 float look_strength() { return g_look.held.object ? g_look.level : 0.f; }
 
 // --- Clear sky -----------------------------------------------------------------
-// A printed piste map is always drawn on a sunny day, so the Painted look lights
-// the map as at 10 am under a clear sky, or 2 pm with the button on the map. Only the
-// picture changes: the game's own lighting and weather-effect updates are given a clear
-// day to work from,
-// and the real time and weather are put back before they return.
+// A printed piste map is always drawn on a sunny day, so the Painted look lights the map as
+// at 10 am under a clear sky, or 2 pm with the button on the map. Only the picture changes:
+// the game's own updates of the light and the weather effects are given a clear day to work
+// from, and the real time and weather are put back before they return.
 using SkyTickFn = void(__fastcall*)(std::uintptr_t controller, float deltaSeconds);
 using WeatherPictureFn = void(__fastcall*)(std::uintptr_t weather);
 SkyTickFn g_originalSkyTick = nullptr;
@@ -9026,36 +8279,49 @@ struct ClearSky {
 } g_sky;
 
 // --- Painted distance -----------------------------------------------------------
-// Past the edge of the resort's terrain the world is empty: tilted up, the map
-// showed a dark blue band below the horizon. With the Painted look the game's
-// height fog becomes a haze the colour of a pale sky. It begins near the edge of
-// the terrain, but never before the last trail or lift, as those are drawn over it.
-// It soon hides everything beyond, and it thins with height, so the sky above stays
-// the game's own blue.
+// Past the edge of the resort's terrain the world is empty. With the Painted look the game's
+// height fog becomes a haze the colour of a pale sky. It begins near the edge of the
+// terrain, but never before the last trail or lift, as those are drawn over it. It soon
+// hides everything beyond, and it thins with height, so the sky above stays the game's own
+// blue.
 struct SkyHaze {
     bool ready = false;
-    std::size_t fog = 0, component = 0; // offsets: controller.HeightFog, fog actor.Component
+    std::size_t fog = 0, component = 0;     // offsets: the controller's fog, and what that is made of
     std::size_t brightest = 0, darkest = 0; // offsets: the controller's daytime exposure range
-    std::size_t density = 0, falloff = 0, start = 0, opacity = 0, cutoff = 0, colour = 0;
-    RC::Unreal::UFunction *setDensity = nullptr, *setFalloff = nullptr, *setStart = nullptr,
-                          *setOpacity = nullptr, *setCutoff = nullptr, *setColour = nullptr,
-                          *getLocation = nullptr;
+    enum { kDensity, kFalloff, kStart, kOpacity, kCutoff, kSettings };
+    struct Setting {
+        std::size_t offset = 0;
+        RC::Unreal::UFunction* set = nullptr;
+        float original = 0.f, wanted = 0.f;
+    };
+    std::array<Setting, kSettings> settings; // of the fog, and its colour:
+    std::size_t colour = 0;
+    RC::Unreal::UFunction *setColour = nullptr, *getLocation = nullptr;
+    std::array<float, 4> originalColour{}, wantedColour{};
     GroundObject held;                       // the fog being changed
-    std::array<float, 5> original{};         // density, falloff, start, opacity, cutoff
-    std::array<float, 4> originalColour{};
     double fogHeight = 0.0;                  // where the fog's density is measured from
     double white = 0.0;                      // the brightness that shows as white
-    // Worked out from the map camera, and eased towards.
-    double edge = 0.0;
-    std::array<float, 5> wanted{};           // as original
-    std::array<float, 4> wantedColour{};
+    double edge = 0.0;                       // how far away the terrain ends, eased
     bool applying = false;
     int countdown = 0, logs = 0;
 } g_haze;
 
-RC::Unreal::UObject* haze_fog(RC::Unreal::UObject** found = nullptr) {
-    auto* controller = RC::Unreal::UObjectGlobals::FindFirstOf(STR("ClayEnvironmentController"));
-    if (found) *found = controller;
+// The game's actor that drives the sky, weather and fog; null if there is none.
+RC::Unreal::UObject* environment_controller() {
+    static GroundObject held;
+    static int wait = 0; // frames until it is looked for again
+    if (ground_object_alive(held)) return held.object;
+    held = {};
+    if (--wait > 0) return nullptr;
+    wait = 30;
+    if (auto* found = RC::Unreal::UObjectGlobals::FindFirstOf(STR("ClayEnvironmentController"))) {
+        held = ground_object(found);
+        wait = 0;
+    }
+    return held.object;
+}
+
+RC::Unreal::UObject* haze_fog(RC::Unreal::UObject* controller) {
     std::uintptr_t actor = 0;
     RC::Unreal::UObject* component = nullptr;
     if (!controller || !read_at(reinterpret_cast<std::uintptr_t>(controller) + g_haze.fog, actor) || !actor ||
@@ -9063,43 +8329,29 @@ RC::Unreal::UObject* haze_fog(RC::Unreal::UObject** found = nullptr) {
     return component;
 }
 
-void haze_set(RC::Unreal::UObject* fog, RC::Unreal::UFunction* setter, std::size_t field, float value) {
-    float now = 0.f;
-    if (read_at(reinterpret_cast<std::uintptr_t>(fog) + field, now) &&
-        std::abs(now - value) <= std::abs(value) * 1e-4f) return;
-    fog->ProcessEvent(setter, &value);
-}
-
-void haze_set_colour(RC::Unreal::UObject* fog, std::array<float, 4> colour) {
+// Gives the fog the settings of the haze, or its own back.
+void set_fog(bool haze) {
+    auto* fog = g_haze.held.object;
+    const auto address = reinterpret_cast<std::uintptr_t>(fog);
+    for (const auto& setting : g_haze.settings) {
+        float value = haze ? setting.wanted : setting.original, now = 0.f;
+        if (!read_at(address + setting.offset, now) || std::abs(now - value) > std::abs(value) * 1e-4f)
+            fog->ProcessEvent(setting.set, &value);
+    }
+    auto colour = haze ? g_haze.wantedColour : g_haze.originalColour;
     std::array<float, 4> now{};
-    if (read_at(reinterpret_cast<std::uintptr_t>(fog) + g_haze.colour, now) && now == colour) return;
-    fog->ProcessEvent(g_haze.setColour, colour.data());
+    if (!read_at(address + g_haze.colour, now) || now != colour) fog->ProcessEvent(g_haze.setColour, colour.data());
 }
 
 void apply_haze() {
-    if (!g_haze.applying || !g_haze.held.object || !ground_object_alive(g_haze.held)) return;
-    auto* fog = g_haze.held.object;
-    haze_set(fog, g_haze.setStart, g_haze.start, g_haze.wanted[2]);
-    haze_set(fog, g_haze.setFalloff, g_haze.falloff, g_haze.wanted[1]);
-    haze_set(fog, g_haze.setDensity, g_haze.density, g_haze.wanted[0]);
-    haze_set(fog, g_haze.setOpacity, g_haze.opacity, g_haze.wanted[3]);
-    haze_set(fog, g_haze.setCutoff, g_haze.cutoff, g_haze.wanted[4]);
-    haze_set_colour(fog, g_haze.wantedColour);
+    if (g_haze.applying && g_haze.held.object && ground_object_alive(g_haze.held)) set_fog(true);
 }
 
 void release_haze() {
     g_haze.applying = false;
     g_paintedSky.on = false;
     if (!g_haze.held.object) return;
-    if (ground_object_alive(g_haze.held)) {
-        auto* fog = g_haze.held.object;
-        haze_set(fog, g_haze.setDensity, g_haze.density, g_haze.original[0]);
-        haze_set(fog, g_haze.setFalloff, g_haze.falloff, g_haze.original[1]);
-        haze_set(fog, g_haze.setStart, g_haze.start, g_haze.original[2]);
-        haze_set(fog, g_haze.setOpacity, g_haze.opacity, g_haze.original[3]);
-        haze_set(fog, g_haze.setCutoff, g_haze.cutoff, g_haze.original[4]);
-        haze_set_colour(fog, g_haze.originalColour);
-    }
+    if (ground_object_alive(g_haze.held)) set_fog(false);
     g_haze.held = {};
     g_haze.edge = 0.0;
     write_status("HAZE: the game's fog put back");
@@ -9120,49 +8372,38 @@ double terrain_edge_ahead(RC::Unreal::UObject* context, const MapCamera& camera)
     return onTerrain ? kFarthest : 0.0;
 }
 
-// The skyline: for each strip of the view, the highest point of the terrain on
-// screen. The sky is painted above it, so it never covers the terrain.
-void update_painted_sky(std::uintptr_t mapWidget, const MapCamera& camera) {
-    auto& sky = g_paintedSky;
-    const auto view = map_viewport(mapWidget);
-    if (!view || !read_at(mapWidget + kMapStrokeLayerOffset, sky.layer) || !sky.layer) {
-        sky.on = false;
-        return;
-    }
-    const std::array<double, 8> key{camera.origin.x, camera.origin.y, camera.origin.z, camera.forward.x,
-                                    camera.forward.y, camera.forward.z, camera.scale.y, view->right};
-    if (sky.on && key == sky.key) return;
-    sky.key = key;
-
-    constexpr double kDegrees = 180.0 / 3.14159265358979323846;
-    constexpr int kStrips = 240, kRaysPerStrip = 1;
-    const auto started = std::chrono::steady_clock::now();
-    const double width = view->right - view->left;
-    const double pitch = std::asin(std::clamp(camera.forward.z, -1.0, 1.0));
-    const double horizon = camera.centre.y + camera.scale.y * std::tan(pitch);
-    // Down to the terrain, even below the horizon: past the terrain's edge is
-    // nothing but haze, which the sky covers.
-    std::vector<double> skyline(kStrips, view->bottom + 1.0);
-    auto* context = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
-    // Level rays fanning out from the camera. Seen from above, a level line
-    // leans across the view, so the fan reaches past both sides of the screen:
-    // otherwise the strips at the edges would find no terrain at all.
-    constexpr int kRays = kStrips * kRaysPerStrip * 3 / 2;
-    const double fanLeft = view->left - width * 0.25;
-    for (int ray = 0; ray < kRays; ++ray) {
-        const double across = (fanLeft + (ray + 0.5) * width * 1.5 / kRays - camera.centre.x) / camera.scale.x;
+// The skyline: for each of `strips` equal strips of the view, the highest point of the
+// terrain on screen. Below the view where there is none.
+std::vector<double> terrain_skyline(RC::Unreal::UObject* context, const MapCamera& camera,
+                                    const LabelBox& view, int strips) {
+    std::vector<double> skyline(static_cast<std::size_t>(strips), view.bottom + 1.0);
+    const double width = view.right - view.left;
+    // Level rays fanning out from the camera. Seen from above, a level line leans across the
+    // view, so the fan reaches past both sides of the screen, for the strips at the edges.
+    const int rays = strips * 3 / 2;
+    const double fanLeft = view.left - width * 0.25;
+    for (int ray = 0; ray < rays; ++ray) {
+        const double across = (fanLeft + (ray + 0.5) * width * 1.5 / rays - camera.centre.x) / camera.scale.x;
         double dx = camera.forward.x + camera.right.x * across, dy = camera.forward.y + camera.right.y * across;
         const double length = std::hypot(dx, dy);
         if (length < 1e-9) continue;
         dx /= length;
         dy /= length;
+        // A step along the ray, seen from the camera.
+        const double ahead = dx * camera.forward.x + dy * camera.forward.y;
+        const double aside = dx * camera.right.x + dy * camera.right.y;
+        const double upwards = dx * camera.up.x + dy * camera.up.y;
         const auto mark = [&](double at, double height) { // returns how high on screen
-            const Vector3D top{camera.origin.x + dx * at, camera.origin.y + dy * at, height};
-            if (camera.depth(top) < 100.0) return std::numeric_limits<double>::infinity();
-            const auto screen = camera.project(top);
-            const int strip = static_cast<int>(std::floor((screen.x - view->left) / width * kStrips));
-            if (strip >= 0 && strip < kStrips) skyline[strip] = std::min(skyline[strip], screen.y);
-            return screen.y;
+            const double z = height - camera.origin.z, depth = ahead * at + camera.forward.z * z;
+            if (depth < 100.0) return std::numeric_limits<double>::infinity();
+            const double x = camera.centre.x + camera.scale.x * (aside * at + camera.right.z * z) / depth;
+            const double y = camera.centre.y - camera.scale.y * (upwards * at + camera.up.z * z) / depth;
+            const double strip = std::floor((x - view.left) / width * strips);
+            if (strip >= 0.0 && strip < strips) {
+                double& highest = skyline[static_cast<std::size_t>(strip)];
+                highest = std::min(highest, y);
+            }
+            return y;
         };
         const auto height_at = [&](double at) {
             return coarse_height(context, camera.origin.x + dx * at, camera.origin.y + dy * at);
@@ -9173,8 +8414,8 @@ void update_painted_sky(std::uintptr_t mapWidget, const MapCamera& camera) {
             const auto ground = height_at(at);
             if (!ground) {
                 if (!onTerrain) continue;
-                // The steps are long this far away and the quick heights stop a square
-                // short, which gave the edge teeth. Close in on where it really ends.
+                // The steps are long this far away and the coarse heights stop up to a square
+                // short of the terrain's edge. Close in on where it really ends.
                 constexpr double kPast = 6000.0;
                 const auto exact = [&](double d) {
                     return edge_height(context, camera.origin.x + dx * d, camera.origin.y + dy * d);
@@ -9199,59 +8440,75 @@ void update_painted_sky(std::uintptr_t mapWidget, const MapCamera& camera) {
                 if (const double at = topAt + topStep * k / 4; k != 0)
                     if (const auto ground = height_at(at)) mark(at, *ground);
     }
-    // A strip that no ray happened to reach takes the higher skyline of its
-    // nearest neighbours that did, so the sky does not cover the terrain there.
-    {
-        const auto found = skyline;
-        for (int strip = 0; strip < kStrips; ++strip) {
-            if (found[strip] <= view->bottom) continue;
-            double best = view->bottom + 1.0;
-            for (int step = 1; step <= 4; ++step) {
-                double nearby = view->bottom + 1.0;
-                if (strip - step >= 0 && found[strip - step] <= view->bottom) nearby = found[strip - step];
-                if (strip + step < kStrips && found[strip + step] <= view->bottom)
-                    nearby = nearby > view->bottom ? found[strip + step] : std::min(nearby, found[strip + step]);
-                if (nearby <= view->bottom) { best = nearby; break; }
-            }
-            skyline[strip] = best;
-        }
+    // A strip that no ray happened to reach takes the higher skyline of its nearest
+    // neighbours that one did, so that the sky does not cover the terrain there.
+    const auto found = skyline;
+    for (int strip = 0; strip < strips; ++strip) {
+        const auto seen = [&](int at) {
+            return at >= 0 && at < strips && found[static_cast<std::size_t>(at)] <= view.bottom
+                ? found[static_cast<std::size_t>(at)] : view.bottom + 1.0;
+        };
+        double& highest = skyline[static_cast<std::size_t>(strip)];
+        for (int step = 1; step <= 4 && highest > view.bottom; ++step)
+            highest = std::min(seen(strip - step), seen(strip + step));
     }
-    // Corners between strips take the higher of the two, so the sky stays above both.
-    sky.pale = {};
-    sky.deep = {};
-    constexpr int kRows = 10;
-    std::vector<std::uint32_t> previous;
+    return skyline;
+}
+
+// The sky is painted above the skyline, so it never covers the terrain. It reaches down
+// to the terrain even below the horizon: past the terrain's edge is nothing but haze.
+void update_painted_sky(std::uintptr_t mapWidget, const MapCamera& camera) {
+    auto& sky = g_paintedSky;
+    const auto view = map_viewport(mapWidget);
+    if (!view || !read_at(mapWidget + kMapStrokeLayerOffset, sky.layer) || !sky.layer) {
+        sky.on = false;
+        return;
+    }
+    if (sky.on && camera == sky.camera && *view == sky.view) return;
+    sky.camera = camera;
+    sky.view = *view;
+    const auto started = std::chrono::steady_clock::now();
+    constexpr int kStrips = 240, kRows = 10, kColumn = kRows + 1;
+    const auto skyline = terrain_skyline(reinterpret_cast<RC::Unreal::UObject*>(mapWidget), camera, *view, kStrips);
+    auto &points = sky.pale.points, &deepPoints = sky.deep.points;
+    if (sky.pale.indices.empty()) { // these stay the same
+        for (int edge = 0; edge < kStrips; ++edge)
+            for (int row = 0; row < kRows; ++row) {
+                const auto a = static_cast<std::uint32_t>(edge * kColumn + row), c = a + kColumn;
+                sky.pale.triangle(a, a + 1, c);
+                sky.pale.triangle(a + 1, c + 1, c);
+            }
+        sky.deep.indices = sky.pale.indices;
+        points.resize(static_cast<std::size_t>((kStrips + 1) * kColumn));
+        sky.pale.strength.assign(points.size(), 1.f);
+        sky.deep.strength.resize(points.size());
+    }
+    const double pitch = std::asin(std::clamp(camera.forward.z, -1.0, 1.0)) * kDegrees;
+    std::size_t next = 0;
     for (int edge = 0; edge <= kStrips; ++edge) {
-        const double x = view->left + edge * width / kStrips;
-        const double line = std::min(skyline[std::max(edge - 1, 0)], skyline[std::min(edge, kStrips - 1)]) - 0.5;
+        const double x = view->left + edge * (view->right - view->left) / kStrips;
+        // Between two strips the higher skyline counts, so the sky stays above both.
+        const double line = std::min(skyline[static_cast<std::size_t>(std::max(edge - 1, 0))],
+                                     skyline[static_cast<std::size_t>(std::min(edge, kStrips - 1))]) - 0.5;
         const double bottom = std::clamp(line, view->top, view->bottom);
-        std::vector<std::uint32_t> column;
-        for (int row = 0; row <= kRows; ++row) {
+        for (int row = 0; row <= kRows; ++row, ++next) {
             const double y = view->top + (bottom - view->top) * row / kRows;
             // How high above the horizon this point of the sky is.
-            const double elevation = pitch * kDegrees + std::atan((camera.centre.y - y) / camera.scale.y) * kDegrees;
-            const float deep = static_cast<float>(std::pow(std::clamp((elevation - 2.0) / 28.0, 0.0, 1.0), 0.8));
-            column.push_back(sky.pale.add({x, y}, 1.f));
-            sky.deep.add({x, y}, deep);
+            const double elevation = pitch + std::atan((camera.centre.y - y) / camera.scale.y) * kDegrees;
+            points[next] = {x, y};
+            sky.deep.strength[next] =
+                static_cast<float>(std::pow(std::clamp((elevation - 2.0) / 28.0, 0.0, 1.0), 0.8));
         }
-        if (!previous.empty())
-            for (int row = 0; row < kRows; ++row) {
-                const auto a = previous[row], b = previous[row + 1], c = column[row], d = column[row + 1];
-                sky.pale.triangle(a, b, c);
-                sky.pale.triangle(b, d, c);
-            }
-        previous = std::move(column);
     }
-    sky.deep.indices = sky.pale.indices;
+    deepPoints = points;
     sky.on = true;
     if (sky.logs < 8) {
         ++sky.logs;
-        const auto highest = *std::min_element(skyline.begin(), skyline.end());
+        const auto [highest, lowest] = std::minmax_element(skyline.begin(), skyline.end());
         std::ostringstream log;
-        log << "SKY painted: horizon at " << horizon << ", skyline from " << highest << " to "
-            << *std::max_element(skyline.begin(), skyline.end()) << ", view " << view->right << "x" << view->bottom
-            << ", " << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count()
-            << " ms";
+        log << "SKY painted: skyline from " << *highest << " to " << *lowest << ", view " << view->right << "x"
+            << view->bottom << ", "
+            << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count() << " ms";
         write_status(log.str());
     }
 }
@@ -9259,32 +8516,29 @@ void update_painted_sky(std::uintptr_t mapWidget, const MapCamera& camera) {
 // Every frame of the Painted look.
 void update_haze(std::uintptr_t mapWidget, float deltaSeconds) {
     if (!g_haze.ready) return;
-    RC::Unreal::UObject* controller = nullptr;
-    auto* fog = haze_fog(&controller);
+    auto* controller = environment_controller();
+    auto* fog = haze_fog(controller);
     if (!fog) return release_haze();
     if (g_haze.held.object != fog || !ground_object_alive(g_haze.held)) {
         g_haze.held = ground_object(fog);
         const auto base = reinterpret_cast<std::uintptr_t>(fog);
-        const std::array<std::size_t, 5> fields{g_haze.density, g_haze.falloff, g_haze.start, g_haze.opacity,
-                                                g_haze.cutoff};
-        for (std::size_t i = 0; i < fields.size(); ++i) read_at(base + fields[i], g_haze.original[i]);
+        for (auto& setting : g_haze.settings) read_at(base + setting.offset, setting.original);
         read_at(base + g_haze.colour, g_haze.originalColour);
         Vector3D at{};
         fog->ProcessEvent(g_haze.getLocation, &at);
         g_haze.fogHeight = at.z;
-        // The game's fog has no colour of its own, so the haze's brightness comes
-        // from the camera's exposure: what shows as white on a clear day.
+        // The game's fog has no colour of its own, so the haze's brightness comes from the
+        // camera's exposure: what shows as white on a clear day.
         float low = 0.f, high = 0.f;
         read_at(reinterpret_cast<std::uintptr_t>(controller) + g_haze.darkest, low);
         read_at(reinterpret_cast<std::uintptr_t>(controller) + g_haze.brightest, high);
         const double ev = std::clamp(static_cast<double>(high > low ? (low + high) / 2.f : high), -4.0, 20.0);
         g_haze.white = 1.2 * std::exp2(ev);
         std::ostringstream log;
-        log << "HAZE: game fog density=" << g_haze.original[0] << " falloff=" << g_haze.original[1]
-            << " start=" << g_haze.original[2] << " opacity=" << g_haze.original[3]
-            << " cutoff=" << g_haze.original[4] << " colour=" << g_haze.originalColour[0] << ","
-            << g_haze.originalColour[1] << "," << g_haze.originalColour[2] << " height=" << at.z
-            << " exposure EV100 " << low << " to " << high;
+        log << "HAZE: game fog density, falloff, start, opacity, cutoff:";
+        for (const auto& setting : g_haze.settings) log << ' ' << setting.original;
+        log << " colour=" << g_haze.originalColour[0] << "," << g_haze.originalColour[1] << ","
+            << g_haze.originalColour[2] << " height=" << at.z << " exposure EV100 " << low << " to " << high;
         write_status(log.str());
     }
     const auto camera = map_camera(mapWidget);
@@ -9300,20 +8554,21 @@ void update_haze(std::uintptr_t mapWidget, float deltaSeconds) {
     }
     if (g_haze.edge <= 0.0) return;
 
-    // Thick enough that the light through 30% of the way to the edge beyond the
-    // start is an eighth, halving in density every 600 m higher up.
+    // So thick that an eighth of the light gets through it over 30% of the distance to the
+    // edge. It halves with every 600 m higher up.
     constexpr double kHalving = 60000.0; // cm
     const double start = std::max(g_haze.edge * 0.85, furthest_resort_point(*camera) * 1.03);
     const double perCm = 3.0 / (g_haze.edge * 0.30) * look_strength();
     const double falloff = 1.0 / kHalving;
     const double power = std::clamp(falloff * (camera->origin.z - g_haze.fogHeight), -100.0, 100.0);
     const double density = 1000.0 * perCm * std::exp2(power);
-    // The light blue that the printed maps fade distant mountains into: #8CBFE3.
-    // At the exposure's own white it came out almost white, so it is a little darker.
+    // The light blue that the printed maps fade distant mountains into: #8CBFE3. It is a
+    // little darker than the exposure's white, or it would show as almost white.
     const auto white = static_cast<float>(g_haze.white) * 0.75f;
     g_haze.wantedColour = {0.262f * white, 0.521f * white, 0.768f * white, 1.f};
-    g_haze.wanted = {static_cast<float>(std::min(density, 1e30)), static_cast<float>(falloff * 1000.0),
-                     static_cast<float>(start), 1.f, 0.f};
+    const float wanted[] = {static_cast<float>(std::min(density, 1e30)), static_cast<float>(falloff * 1000.0),
+                            static_cast<float>(start), 1.f, 0.f};
+    for (std::size_t i = 0; i < g_haze.settings.size(); ++i) g_haze.settings[i].wanted = wanted[i];
     g_haze.applying = true;
     apply_haze();
     if (g_haze.logs < 6 && look_strength() >= 1.f) {
@@ -9328,41 +8583,28 @@ void update_haze(std::uintptr_t mapWidget, float deltaSeconds) {
 }
 
 bool resolve_haze() {
-    using RC::Unreal::UObjectGlobals::StaticFindObject;
-    const auto offset = [](const wchar_t* owner, const wchar_t* name, int size, std::size_t& out) {
-        auto* type = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, owner);
-        auto* property = type ? type->GetPropertyByNameInChain(name) : nullptr;
-        if (!property || property->GetSize() != size) return false;
-        out = static_cast<std::size_t>(property->GetOffset_Internal());
-        return true;
-    };
-    const auto function = [](const wchar_t* name, std::size_t size) -> RC::Unreal::UFunction* {
-        auto* found = StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, name);
-        return found && parameter_bytes(found) == size ? found : nullptr;
-    };
-    constexpr auto kFog = L"/Script/Engine.ExponentialHeightFogComponent";
-    g_haze.setDensity = function(L"/Script/Engine.ExponentialHeightFogComponent:SetFogDensity", 4);
-    g_haze.setFalloff = function(L"/Script/Engine.ExponentialHeightFogComponent:SetFogHeightFalloff", 4);
-    g_haze.setStart = function(L"/Script/Engine.ExponentialHeightFogComponent:SetStartDistance", 4);
-    g_haze.setOpacity = function(L"/Script/Engine.ExponentialHeightFogComponent:SetFogMaxOpacity", 4);
-    g_haze.setCutoff = function(L"/Script/Engine.ExponentialHeightFogComponent:SetFogCutoffDistance", 4);
-    g_haze.setColour = function(L"/Script/Engine.ExponentialHeightFogComponent:SetFogInscatteringColor", 16);
-    g_haze.getLocation = function(L"/Script/Engine.SceneComponent:K2_GetComponentLocation", 24);
-    g_haze.ready =
-        offset(L"/Script/SkiResortSimulator.ClayEnvironmentController", L"HeightFog", 8, g_haze.fog) &&
-        offset(L"/Script/Engine.ExponentialHeightFog", L"Component", 8, g_haze.component) &&
-        offset(L"/Script/SkiResortSimulator.ClayEnvironmentController", L"AutoExposureMinEV100", 4, g_haze.darkest) &&
-        offset(L"/Script/SkiResortSimulator.ClayEnvironmentController", L"AutoExposureMaxEV100", 4, g_haze.brightest) &&
-        offset(kFog, L"FogDensity", 4, g_haze.density) && offset(kFog, L"FogHeightFalloff", 4, g_haze.falloff) &&
-        offset(kFog, L"StartDistance", 4, g_haze.start) && offset(kFog, L"FogMaxOpacity", 4, g_haze.opacity) &&
-        offset(kFog, L"FogCutoffDistance", 4, g_haze.cutoff) &&
-        offset(kFog, L"FogInscatteringLuminance", 16, g_haze.colour) &&
-        g_haze.setDensity && g_haze.setFalloff && g_haze.setStart && g_haze.setOpacity && g_haze.setCutoff &&
-        g_haze.setColour && g_haze.getLocation && g_world.projectionReady;
+    const std::wstring fog = L"/Script/Engine.ExponentialHeightFogComponent";
+    constexpr auto kController = L"/Script/SkiResortSimulator.ClayEnvironmentController";
+    constexpr const wchar_t* kNames[SkyHaze::kSettings] = {
+        L"FogDensity", L"FogHeightFalloff", L"StartDistance", L"FogMaxOpacity", L"FogCutoffDistance"};
+    g_haze.ready = g_world.projectionReady;
+    for (std::size_t i = 0; i < g_haze.settings.size(); ++i) {
+        auto& setting = g_haze.settings[i];
+        setting.set = find_function((fog + L":Set" + kNames[i]).c_str(), 4);
+        g_haze.ready = g_haze.ready && setting.set && find_offset(fog.c_str(), kNames[i], 4, setting.offset);
+    }
+    g_haze.setColour = find_function((fog + L":SetFogInscatteringColor").c_str(), 16);
+    g_haze.getLocation = find_function(L"/Script/Engine.SceneComponent:K2_GetComponentLocation", 24);
+    g_haze.ready = g_haze.ready && g_haze.setColour && g_haze.getLocation &&
+        find_offset(fog.c_str(), L"FogInscatteringLuminance", 16, g_haze.colour) &&
+        find_offset(kController, L"HeightFog", 8, g_haze.fog) &&
+        find_offset(L"/Script/Engine.ExponentialHeightFog", L"Component", 8, g_haze.component) &&
+        find_offset(kController, L"AutoExposureMinEV100", 4, g_haze.darkest) &&
+        find_offset(kController, L"AutoExposureMaxEV100", 4, g_haze.brightest);
     return g_haze.ready;
 }
 
-// Holds a value of the game's for as long as it is in scope.
+// Changes a value of the game's for as long as this is in scope.
 template <typename T>
 struct Borrowed {
     std::uintptr_t address = 0;
@@ -9378,7 +8620,7 @@ struct Borrowed {
 
 void __fastcall hooked_sky_tick(std::uintptr_t controller, float deltaSeconds) {
     if (!g_sky.on && g_sky.hurry <= 0.f) return g_originalSkyTick(controller, deltaSeconds);
-    // Going from night to day would otherwise dazzle until the exposure catches up.
+    // The exposure catches up quickly, so that going from night to day does not dazzle.
     std::array<std::optional<Borrowed<float>>, 4> speeds;
     if (g_sky.hurry > 0.f) {
         g_sky.hurry -= std::clamp(deltaSeconds, 0.001f, 0.1f);
@@ -9393,8 +8635,7 @@ void __fastcall hooked_sky_tick(std::uintptr_t controller, float deltaSeconds) {
     const Borrowed<float> strength(weather + kWeatherStrength, 0.f);
     const Borrowed<float> rain(weather + kWeatherRain, 0.f);
     const Borrowed<float> gust(weather + kWeatherGust, 0.f);
-    // Without moods the light is plain. Otherwise a storm that ended after 11 am
-    // would seem to have only just passed, and tint the map yellow all evening.
+    // Without moods the light is plain, whatever storm has passed on the real day.
     const Borrowed<std::uintptr_t> moods(controller + kSkyMoods, 0);
     const Borrowed<std::uint64_t> pick(controller + kSkyMoodPick, ~std::uint64_t{0});
     g_originalSkyTick(controller, deltaSeconds);
@@ -9411,15 +8652,9 @@ void __fastcall hooked_weather_picture(std::uintptr_t weather) {
     g_originalWeatherPicture(weather);
 }
 
-RC::Unreal::UObject* look_subsystem(std::uintptr_t mapWidget, RC::Unreal::UClass* type) {
-    WorldSubsystemParams params{reinterpret_cast<RC::Unreal::UObject*>(mapWidget), type, nullptr};
-    if (type) g_world.subsystemLibrary->ProcessEvent(g_world.getSubsystem, &params);
-    return params.result;
-}
-
 // Where the hour to show today is in the month. False if the sums do not agree with the game's clock.
 bool find_clear_phase(std::uintptr_t mapWidget) {
-    auto* time = look_subsystem(mapWidget, g_look.timeClass);
+    auto* time = reinterpret_cast<RC::Unreal::UObject*>(world_subsystem(mapWidget, g_look.timeClass));
     float phase = 0.f, hour = -1.f;
     std::int32_t days = 0;
     if (!time || !read_at(reinterpret_cast<std::uintptr_t>(time) + g_sky.monthPhase, phase)) return false;
@@ -9453,12 +8688,12 @@ void show_weather_effect(const GroundObject& effect, bool actor, bool show) {
 }
 
 void put_away_weather_effects(std::uintptr_t mapWidget) {
-    auto* effects = look_subsystem(mapWidget, g_sky.effectsClass);
+    const auto effects = world_subsystem(mapWidget, g_sky.effectsClass);
     if (!effects) return;
     for (std::size_t i = 0; i < g_sky.effects.size(); ++i) {
         const bool actor = i >= 2;
         RC::Unreal::UObject* object = nullptr;
-        if (!read_at(reinterpret_cast<std::uintptr_t>(effects) + g_sky.effects[i], object) || !object) continue;
+        if (!read_at(effects + g_sky.effects[i], object) || !object) continue;
         const bool shown = actor ? !g_sky.hidden->GetPropertyValueInContainer(object)
                                  : g_sky.visible->GetPropertyValueInContainer(object);
         if (!shown) continue;
@@ -9506,55 +8741,33 @@ void update_clear_sky(std::uintptr_t mapWidget) {
 
 // The rest of g_sky; the hooks come after it.
 bool resolve_clear_sky() {
-    using RC::Unreal::UObjectGlobals::StaticFindObject;
-    const auto offset = [](const wchar_t* owner, const wchar_t* name, int size, std::size_t& out) {
-        auto* type = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, owner);
-        auto* property = type ? type->GetPropertyByNameInChain(name) : nullptr;
-        if (!property || property->GetSize() != size) {
-            std::string plain;
-            for (const auto* c = name; *c; ++c) plain += static_cast<char>(*c);
-            write_status("SKY: " + plain + " not found");
-            return false;
-        }
-        out = static_cast<std::size_t>(property->GetOffset_Internal());
-        return true;
-    };
-    const auto flag = [](const wchar_t* owner, const wchar_t* name) -> RC::Unreal::FBoolProperty* {
-        auto* type = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, owner);
-        auto* property = type ? type->GetPropertyByNameInChain(name) : nullptr;
-        return property ? RC::Unreal::CastField<RC::Unreal::FBoolProperty>(property) : nullptr;
-    };
-    const auto function = [](const wchar_t* name, std::size_t size) -> RC::Unreal::UFunction* {
-        auto* found = StaticFindObject<RC::Unreal::UFunction*>(nullptr, nullptr, name);
-        return found && parameter_bytes(found) == size ? found : nullptr;
-    };
     constexpr auto kController = L"/Script/SkiResortSimulator.ClayEnvironmentController";
     constexpr auto kTime = L"/Script/SkiResortSimulator.TimeSubsystem";
     constexpr auto kWeather = L"/Script/SkiResortSimulator.WeatherSubsystem";
     constexpr auto kEffects = L"/Script/SkiResortSimulator.WeatherEffectsSubsystem";
     std::size_t gameTime = 0, phase = 0, timeline = 0, temperature = 0;
-    const bool offsets = offset(kController, L"CachedTimeSubsystem", 8, g_sky.time) &&
-        offset(kController, L"CachedWeatherSubsystem", 8, g_sky.weather) &&
-        offset(kController, L"AutoExposureSpeedUp", 4, g_sky.eyeSpeeds[0]) &&
-        offset(kController, L"AutoExposureSpeedDown", 4, g_sky.eyeSpeeds[1]) &&
-        offset(kController, L"AutoExposureSpeedUp_Night", 4, g_sky.eyeSpeeds[2]) &&
-        offset(kController, L"AutoExposureSpeedDown_Night", 4, g_sky.eyeSpeeds[3]) &&
-        offset(kTime, L"GameTime", 12, gameTime) &&
-        offset(L"/Script/SkiResortSimulator.SimTime", L"MonthPhase", 4, phase) &&
-        offset(kWeather, L"ForecastTimeline", 16, timeline) &&
-        offset(kWeather, L"CurrentBaseTemperature", 4, temperature) &&
-        offset(kEffects, L"SnowFarVFXComponent", 8, g_sky.effects[0]) &&
-        offset(kEffects, L"RainFarVFXComponent", 8, g_sky.effects[1]) &&
-        offset(kEffects, L"SnowDetailActor", 8, g_sky.effects[2]) &&
-        offset(kEffects, L"RainDetailActor", 8, g_sky.effects[3]);
+    const bool offsets = find_offset(kController, L"CachedTimeSubsystem", 8, g_sky.time) &&
+        find_offset(kController, L"CachedWeatherSubsystem", 8, g_sky.weather) &&
+        find_offset(kController, L"AutoExposureSpeedUp", 4, g_sky.eyeSpeeds[0]) &&
+        find_offset(kController, L"AutoExposureSpeedDown", 4, g_sky.eyeSpeeds[1]) &&
+        find_offset(kController, L"AutoExposureSpeedUp_Night", 4, g_sky.eyeSpeeds[2]) &&
+        find_offset(kController, L"AutoExposureSpeedDown_Night", 4, g_sky.eyeSpeeds[3]) &&
+        find_offset(kTime, L"GameTime", 12, gameTime) &&
+        find_offset(L"/Script/SkiResortSimulator.SimTime", L"MonthPhase", 4, phase) &&
+        find_offset(kWeather, L"ForecastTimeline", 16, timeline) &&
+        find_offset(kWeather, L"CurrentBaseTemperature", 4, temperature) &&
+        find_offset(kEffects, L"SnowFarVFXComponent", 8, g_sky.effects[0]) &&
+        find_offset(kEffects, L"RainFarVFXComponent", 8, g_sky.effects[1]) &&
+        find_offset(kEffects, L"SnowDetailActor", 8, g_sky.effects[2]) &&
+        find_offset(kEffects, L"RainDetailActor", 8, g_sky.effects[3]);
     g_sky.monthPhase = gameTime + phase;
-    g_sky.getDays = function(L"/Script/SkiResortSimulator.TimeSubsystem:GetEffectiveDaysThisMonth", 4);
-    g_sky.getHour = function(L"/Script/SkiResortSimulator.TimeSubsystem:GetTimeOfDayHours", 4);
-    g_sky.setVisible = function(L"/Script/Engine.SceneComponent:SetVisibility", 2);
-    g_sky.setHidden = function(L"/Script/Engine.Actor:SetActorHiddenInGame", 1);
-    g_sky.visible = flag(L"/Script/Engine.SceneComponent", L"bVisible");
-    g_sky.hidden = flag(L"/Script/Engine.Actor", L"bHidden");
-    g_sky.effectsClass = StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, kEffects);
+    g_sky.getDays = find_function(L"/Script/SkiResortSimulator.TimeSubsystem:GetEffectiveDaysThisMonth", 4);
+    g_sky.getHour = find_function(L"/Script/SkiResortSimulator.TimeSubsystem:GetTimeOfDayHours", 4);
+    g_sky.setVisible = find_function(L"/Script/Engine.SceneComponent:SetVisibility", 2);
+    g_sky.setHidden = find_function(L"/Script/Engine.Actor:SetActorHiddenInGame", 1);
+    g_sky.visible = find_flag(find_class(L"/Script/Engine.SceneComponent"), L"bVisible");
+    g_sky.hidden = find_flag(find_class(L"/Script/Engine.Actor"), L"bHidden");
+    g_sky.effectsClass = find_class(kEffects);
     return offsets && timeline == kWeatherTimeline && temperature == 0x88 && g_look.ready &&
            g_look.getNight && g_sky.getDays && g_sky.getHour && g_sky.setVisible &&
            g_sky.setHidden && g_sky.visible && g_sky.hidden && g_sky.effectsClass;
@@ -9563,7 +8776,7 @@ bool resolve_clear_sky() {
 // Steps of a twentieth: the hatching is redrawn whenever this changes.
 float read_night(std::uintptr_t mapWidget) {
     if (!g_look.getNight || g_sky.on) return 0.f; // a clear sky is always by day
-    auto* time = look_subsystem(mapWidget, g_look.timeClass);
+    auto* time = reinterpret_cast<RC::Unreal::UObject*>(world_subsystem(mapWidget, g_look.timeClass));
     if (!time) return 0.f;
     float night = 0.f;
     time->ProcessEvent(g_look.getNight, &night);
@@ -9585,7 +8798,7 @@ LookValue read_look_value(std::uintptr_t address, int field) {
     return value;
 }
 
-// Our value of a setting at the current strength. Colours work on top of the game's.
+// This mod's value for a setting at the current strength. Colours work on top of the game's.
 LookValue look_value(int field) {
     const auto& base = g_look.fields[static_cast<std::size_t>(field)].base;
     const auto& wanted = kLookStyles[g_look.style].fields[static_cast<std::size_t>(field)];
@@ -9646,8 +8859,7 @@ void release_look() {
 bool hold_look_camera(std::uintptr_t mapWidget) {
     RC::Unreal::UObject *player = nullptr, *pawn = nullptr, *camera = nullptr;
     reinterpret_cast<RC::Unreal::UObject*>(mapWidget)->ProcessEvent(g_world.getOwningPlayer, &player);
-    auto* pawnClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.SkiResortCameraPawn"));
+    auto* pawnClass = find_class(L"/Script/SkiResortSimulator.SkiResortCameraPawn");
     if (!player || !pawnClass ||
         !read_at(reinterpret_cast<std::uintptr_t>(player) + g_look.pawn, pawn) || !pawn ||
         !pawn->IsA(pawnClass) ||
@@ -9655,13 +8867,13 @@ bool hold_look_camera(std::uintptr_t mapWidget) {
 
     // The game's grading comes from the volume that its weather sets up.
     std::uintptr_t volume = 0;
-    if (auto* weather = RC::Unreal::UObjectGlobals::FindFirstOf(STR("ClayEnvironmentController"))) {
-        auto* held = weather->GetPropertyByNameInChain(STR("PostProcessVolume"));
+    if (auto* weather = environment_controller()) {
+        std::size_t held = 0, settings = 0;
         RC::Unreal::UObject* actor = nullptr;
-        if (held && held->GetSize() == 8 &&
-            read_at(reinterpret_cast<std::uintptr_t>(weather) + held->GetOffset_Internal(), actor) && actor)
-            if (auto* settings = actor->GetPropertyByNameInChain(STR("Settings")))
-                volume = reinterpret_cast<std::uintptr_t>(actor) + settings->GetOffset_Internal();
+        if (find_offset(weather->GetClassPrivate(), L"PostProcessVolume", 8, held) &&
+            read_at(reinterpret_cast<std::uintptr_t>(weather) + held, actor) && actor &&
+            find_offset(actor->GetClassPrivate(), L"Settings", 0, settings))
+            volume = reinterpret_cast<std::uintptr_t>(actor) + settings;
     }
     const auto own = reinterpret_cast<std::uintptr_t>(camera) + g_look.settings;
     std::ostringstream log;
@@ -9686,19 +8898,12 @@ bool hold_look_camera(std::uintptr_t mapWidget) {
     return true;
 }
 
-// Every frame while the map is open.
 // --- Map tilt --------------------------------------------------------------------
-// The map lets the camera pan and zoom but keeps the angle of the view it flew to.
-// Here the mouse tilts it. The camera keeps its own pitch, yaw and roll, which it turns
-// to in every frame, but they are not in the reflection data: they are found by
-// matching the camera's current angle, and only used once a small test tilt has
-// moved the view. Each view starts at the game's angle.
-std::string hex(std::size_t value) {
-    std::ostringstream text;
-    text << "0x" << std::hex << value;
-    return text.str();
-}
-
+// The map lets the camera pan and zoom but keeps the angle of the view it flew to. Here the
+// mouse tilts it. The camera keeps its own pitch, yaw and roll, which it turns to in every
+// frame, but the game does not say where: they are found by matching the camera's current
+// angle, and only used once a small test tilt has moved the view. Each view starts at the
+// game's angle.
 void tilt_log(const std::string& line) {
     if (g_tilt.logs++ < 30) write_status("TILT: " + line);
 }
@@ -9721,7 +8926,7 @@ void update_map_tilt(std::uintptr_t mapWidget) {
     struct Rotation { double pitch, yaw, roll; };
     if (!g_tilt.ready || map_left_alone() || !mapWidget) return;
     std::int32_t face = -1;
-    read_at(mapWidget + 0x5E0, face);
+    read_at(mapWidget + kMapFaceOffset, face);
     if (face != g_tilt.face) {
         g_tilt.face = face;
         g_tilt.offset = 0.0;
@@ -9748,16 +8953,7 @@ void update_map_tilt(std::uintptr_t mapWidget) {
     Vector3D view{}; // pitch, yaw, roll
     manager.result->ProcessEvent(g_world.getCameraRotation, &view);
     const auto address = reinterpret_cast<std::uintptr_t>(pawn);
-    if (address != g_tilt.pawn) {
-        const auto logs = g_tilt.logs;
-        const auto keep = std::make_pair(g_tilt.getPawn, g_tilt.pawnClass);
-        g_tilt = {};
-        std::tie(g_tilt.getPawn, g_tilt.pawnClass) = keep;
-        g_tilt.ready = true;
-        g_tilt.logs = logs;
-        g_tilt.pawn = address;
-        g_tilt.face = face;
-    }
+    if (address != g_tilt.pawn) static_cast<TiltedCamera&>(g_tilt) = {address};
     const auto write_pitch = [&](double pitch) {
         return safe_copy(reinterpret_cast<void*>(address + g_tilt.field), &pitch, sizeof(pitch));
     };
@@ -9768,7 +8964,7 @@ void update_map_tilt(std::uintptr_t mapWidget) {
         int matches = 0;
         for (std::size_t at = kFrom; at + sizeof(Rotation) <= kTo; at += 8) {
             Rotation r{};
-            if (g_tilt.rejected.count(at) || !read_at(address + at, r) ||
+            if (g_tilt.rejected.contains(at) || !read_at(address + at, r) ||
                 std::abs(r.pitch - view.x) > 0.02 || angle_gap(r.yaw, view.y) > 0.02 ||
                 std::abs(r.roll - view.z) > 0.02) continue;
             if (!matches++) g_tilt.field = at;
@@ -9837,17 +9033,13 @@ void set_rock_edge(bool on) {
     if (on == g_rockEdge.on || g_rockEdge.failed || !g_look.held.object) return;
     g_rockEdge.on = on; // also without its world: the value goes with that
     if (!ground_object_alive(g_look.held)) return;
-    const auto function = [](const wchar_t* path) {
-        return UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, path); };
-    auto* library = UObjectGlobals::StaticFindObject<UObject*>(
-        nullptr, nullptr, STR("/Script/Engine.Default__KismetMaterialLibrary"));
-    auto* values = UObjectGlobals::StaticFindObject<UObject*>(
-        nullptr, nullptr, STR("/Game/Materials/MPC_TerrainSurface.MPC_TerrainSurface"));
-    auto* get = function(STR("/Script/Engine.KismetMaterialLibrary:GetScalarParameterValue"));
-    auto* set = function(STR("/Script/Engine.KismetMaterialLibrary:SetScalarParameterValue"));
+    auto* library = find_object(L"/Script/Engine.Default__KismetMaterialLibrary");
+    auto* values = find_object(L"/Game/Materials/MPC_TerrainSurface.MPC_TerrainSurface");
+    auto* get = find_function(L"/Script/Engine.KismetMaterialLibrary:GetScalarParameterValue", 28);
+    auto* set = find_function(L"/Script/Engine.KismetMaterialLibrary:SetScalarParameterValue", 28);
     struct Params { UObject *context, *collection; FName name; float value; };
     static_assert(offsetof(Params, value) == 24);
-    if (!library || !values || !get || !set || parameter_bytes(get) != 28 || parameter_bytes(set) != 28) {
+    if (!library || !values || !get || !set) {
         g_rockEdge = {false, true};
         write_status("WARNING: The slopes of rock were not found; Painted keeps the game's rock edges.");
         return;
@@ -9872,7 +9064,7 @@ void set_rock_edge(bool on) {
     library->ProcessEvent(set, &params);
 
     // The ground may be kept as a finished picture: have it drawn again.
-    auto* redraw = function(STR("/Script/Engine.RuntimeVirtualTextureComponent:Invalidate"));
+    auto* redraw = find_object<UFunction>(L"/Script/Engine.RuntimeVirtualTextureComponent:Invalidate");
     std::vector<UObject*> pictures;
     UObjectGlobals::FindAllOf(STR("RuntimeVirtualTextureComponent"), pictures);
     if (redraw && parameter_bytes(redraw) <= 0x40)
@@ -9885,6 +9077,7 @@ void set_rock_edge(bool on) {
                  std::to_string(pictures.size()));
 }
 
+// Every frame while the map is open.
 void update_map_look(std::uintptr_t mapWidget, float deltaSeconds) {
     if (!g_look.ready) return;
     const bool wanted = g_mapLook > 0;
@@ -9937,46 +9130,26 @@ void look_engine_tick(float deltaSeconds) {
 }
 
 void resolve_look() {
-    using RC::Unreal::UObjectGlobals::StaticFindObject;
-    auto* settings = StaticFindObject<RC::Unreal::UStruct*>(
-        nullptr, nullptr, STR("/Script/Engine.PostProcessSettings"));
-    const auto offset = [](const wchar_t* owner, const wchar_t* name, std::size_t size, std::size_t& out) {
-        auto* type = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, owner);
-        auto* property = type ? type->GetPropertyByNameInChain(name) : nullptr;
-        if (!property || static_cast<std::size_t>(property->GetSize()) != size) return false;
-        out = static_cast<std::size_t>(property->GetOffset_Internal());
-        return true;
-    };
+    auto* settings = find_object<RC::Unreal::UStruct>(L"/Script/Engine.PostProcessSettings");
     int found = 0;
-    if (settings) {
-        for (int i = 0; i < kLookFields; ++i) {
-            auto& field = g_look.fields[static_cast<std::size_t>(i)];
-            auto* value = settings->GetPropertyByNameInChain(kLookNames[i]);
-            auto* flag = RC::Unreal::CastField<RC::Unreal::FBoolProperty>(
-                settings->GetPropertyByNameInChain((std::wstring(L"bOverride_") + kLookNames[i]).c_str()));
-            if (!value || !flag || static_cast<std::size_t>(value->GetSize()) != look_bytes(i)) {
-                write_status("LOOK: setting " + std::to_string(i) + " not found");
-                continue;
-            }
-            field.offset = static_cast<std::size_t>(value->GetOffset_Internal());
-            field.flag = flag;
-            ++found;
-        }
+    for (int i = 0; i < kLookFields; ++i) {
+        auto& field = g_look.fields[static_cast<std::size_t>(i)];
+        auto* flag = find_flag(settings, (std::wstring(L"bOverride_") + kLookNames[i]).c_str());
+        if (!flag || !find_offset(settings, kLookNames[i], look_bytes(i), field.offset)) continue;
+        field.flag = flag;
+        ++found;
     }
-    g_look.ready = g_look.fields[kLookGain].flag && g_world.getOwningPlayer && g_world.projectionReady &&
-        offset(L"/Script/Engine.CameraComponent", L"PostProcessSettings",
-               static_cast<std::size_t>(settings->GetStructureSize()), g_look.settings) &&
-        offset(L"/Script/Engine.Controller", L"Pawn", 8, g_look.pawn) &&
-        offset(L"/Script/SkiResortSimulator.SkiResortCameraPawn", L"FollowCamera", 8, g_look.camera);
-    g_look.timeClass = StaticFindObject<RC::Unreal::UClass*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.TimeSubsystem"));
-    auto* getNight = StaticFindObject<RC::Unreal::UFunction*>(
-        nullptr, nullptr, STR("/Script/SkiResortSimulator.TimeSubsystem:GetAmbientNightWeight"));
-    if (getNight && parameter_bytes(getNight) == sizeof(float) && g_world.getSubsystem &&
-        parameter_bytes(g_world.getSubsystem) == sizeof(WorldSubsystemParams) && g_world.subsystemLibrary)
-        g_look.getNight = getNight;
-    else
-        write_status("WARNING: The map look cannot tell night from day.");
+    constexpr auto kPawn = L"/Script/SkiResortSimulator.SkiResortCameraPawn";
+    g_look.ready = g_look.fields[kLookGain].flag && g_world.projectionReady &&
+        find_offset(L"/Script/Engine.CameraComponent", L"PostProcessSettings",
+                    static_cast<std::size_t>(settings->GetStructureSize()), g_look.settings) &&
+        find_offset(L"/Script/Engine.Controller", L"Pawn", 8, g_look.pawn) &&
+        find_offset(kPawn, L"FollowCamera", 8, g_look.camera);
+    g_look.timeClass = find_class(L"/Script/SkiResortSimulator.TimeSubsystem");
+    if (g_world.getSubsystem && g_world.subsystemLibrary)
+        g_look.getNight =
+            find_function(L"/Script/SkiResortSimulator.TimeSubsystem:GetAmbientNightWeight", sizeof(float));
+    if (!g_look.getNight) write_status("WARNING: The map look cannot tell night from day.");
     if (g_look.ready)
         RC::Unreal::Hook::RegisterEngineTickPostCallback(
             [](auto&, RC::Unreal::UEngine*, float deltaSeconds, bool) { look_engine_tick(deltaSeconds); },
@@ -9988,20 +9161,20 @@ void resolve_look() {
 } // namespace
 
 // --- Four map views ------------------------------------------------------------
-// The game makes up to three views of a resort ("faces"), only from the sides its
-// runs look towards, and its keys stop at either end of the list. Here the sides
-// without a view get one as well, using the game's own functions to place the
-// camera and to measure what it sees, and the keys go round all four.
+// The game makes up to three views of a resort ("faces"), only from the sides its runs look
+// towards, and its keys stop at either end of the list. Here the sides without a view get
+// one as well, using the game's own functions to place the camera and to measure what it
+// sees, and the keys go round all four.
 struct MapFace {
     float azimuth = 0.f; // degrees; 90 is titled North, 180 East, 270 South, 0 West
     Vector3D position{};
     double pitch = 0.0, yaw = 0.0, roll = 0.0;
     float fieldOfView = 0.f;
-    ArrayHeader items{}, areas{}; // indices of the names that show
+    ArrayHeader items{}, hubs{}; // the trails and lifts, and the hubs, that are named on it
 };
 static_assert(sizeof(MapFace) == 96 && offsetof(MapFace, position) == 8 &&
               offsetof(MapFace, pitch) == 0x20 && offsetof(MapFace, fieldOfView) == 0x38 &&
-              offsetof(MapFace, items) == 0x40 && offsetof(MapFace, areas) == 0x50);
+              offsetof(MapFace, items) == 0x40 && offsetof(MapFace, hubs) == 0x50);
 
 struct NativeView { const void* data; std::int32_t num; };      // TArrayView
 struct NativeFunctionRef { std::uintptr_t function, object; };  // TFunctionRef
@@ -10017,7 +9190,7 @@ using SeenLengthsFn = void(__fastcall*)(NativeView* samples, const Vector3D* cam
                                         std::int32_t itemCount, NativeFunctionRef* height,
                                         ArrayHeader* seen);
 using FramePointsFn = void(__fastcall*)(std::uintptr_t content, NativeView* items,
-                                        NativeView* areas, std::uintptr_t params,
+                                        NativeView* hubs, std::uintptr_t params,
                                         NativeFunctionRef* height, ArrayHeader* points);
 using FramePoseFn = NativePose*(__fastcall*)(NativePose* pose, NativeView* points, float azimuth,
                                              std::uintptr_t params, NativeFunctionRef* height);
@@ -10068,21 +9241,21 @@ void set_native_list(ArrayHeader& list, const std::vector<std::int32_t>& values)
     }
 }
 
+// `content`: the records of the source context.
 bool add_missing_views(std::uintptr_t content, std::uintptr_t params,
                        const NativeFunctionRef* height, ArrayHeader* faces) {
     constexpr float kEnough = 0.4f; // the game's own share of a line that has to be in view
-    ArrayHeader items{}, areas{};
+    ArrayHeader items{}, hubs{};
     if (faces->num < 1 || faces->num > kSides || !faces->data || !read_at(content, items) ||
-        !read_at(content + 0x10, areas) || items.num < 0 || items.num > kMaxSourceRecords ||
-        areas.num < 0 || areas.num > 1024 || (items.num && !items.data) ||
-        (areas.num && !areas.data)) return false;
+        !read_at(content + kHubRecordsOffset - kSourceRecordsOffset, hubs) || items.num < 0 ||
+        items.num > kMaxSourceRecords || hubs.num < 0 || hubs.num > 1024 || (items.num && !items.data) ||
+        (hubs.num && !hubs.data)) return false;
     const auto itemCount = static_cast<std::size_t>(items.num);
-    const auto areaCount = static_cast<std::size_t>(areas.num);
 
     struct View {
         MapFace face;
         int slot = -1; // where the game put it, or -1 for a new one
-        std::vector<std::int32_t> items, areas;
+        std::vector<std::int32_t> items, hubs;
         std::vector<float> seen;
     };
     std::array<View, kSides> views; // North, East, South, West
@@ -10093,8 +9266,8 @@ bool add_missing_views(std::uintptr_t content, std::uintptr_t params,
     for (int slot = 0; slot < faces->num; ++slot) {
         const auto& face = given[static_cast<std::size_t>(slot)];
         const auto listedItems = read_face_list(face.items, items.num);
-        const auto listedAreas = read_face_list(face.areas, areas.num);
-        if (!std::isfinite(face.azimuth) || !listedItems || !listedAreas) return false;
+        const auto listedHubs = read_face_list(face.hubs, hubs.num);
+        if (!std::isfinite(face.azimuth) || !listedItems || !listedHubs) return false;
         auto& view = views[static_cast<std::size_t>(side_of(face.azimuth))];
         if (view.slot < 0) {
             view.slot = slot;
@@ -10103,22 +9276,22 @@ bool add_missing_views(std::uintptr_t content, std::uintptr_t params,
             spare.push_back(slot); // two views of one side: keep the first, with all names
         }
         for (const auto& [from, to] : {std::pair{&*listedItems, &view.items},
-                                       std::pair{&*listedAreas, &view.areas}})
+                                       std::pair{&*listedHubs, &view.hubs}})
             for (const auto index : *from)
                 if (std::find(to->begin(), to->end(), index) == to->end()) to->push_back(index);
     }
 
-    std::vector<std::int32_t> allItems(itemCount), allAreas(areaCount);
+    std::vector<std::int32_t> allItems(itemCount), allHubs(static_cast<std::size_t>(hubs.num));
     std::iota(allItems.begin(), allItems.end(), 0);
-    std::iota(allAreas.begin(), allAreas.end(), 0);
+    std::iota(allHubs.begin(), allHubs.end(), 0);
 
-    // The camera of a new view looks straight from its side and takes in the whole
-    // resort. The functions may change what they are given, so each gets a copy.
+    // The camera of a new view looks straight from its side and takes in the whole resort.
+    // The functions may change what they are given, so each gets a copy.
     {
         NativeArray points;
         auto heightRef = *height;
-        NativeView itemView{allItems.data(), items.num}, areaView{allAreas.data(), areas.num};
-        g_views.framePoints(content, &itemView, &areaView, params, &heightRef, &points);
+        NativeView itemView{allItems.data(), items.num}, hubView{allHubs.data(), hubs.num};
+        g_views.framePoints(content, &itemView, &hubView, params, &heightRef, &points);
         if (points.num < 1 || !points.data) return false;
         for (int side = 0; side < kSides; ++side) {
             auto& view = views[static_cast<std::size_t>(side)];
@@ -10131,7 +9304,6 @@ bool add_missing_views(std::uintptr_t content, std::uintptr_t params,
             const double x = pose.rotation[0], y = pose.rotation[1],
                          z = pose.rotation[2], w = pose.rotation[3];
             const double ahead[] = {1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)};
-            constexpr double kDegrees = 180.0 / 3.14159265358979323846;
             view.face.position = {pose.translation[0], pose.translation[1], pose.translation[2]};
             view.face.pitch = std::atan2(ahead[2], std::hypot(ahead[0], ahead[1])) * kDegrees;
             view.face.yaw = std::atan2(ahead[1], ahead[0]) * kDegrees;
@@ -10167,8 +9339,8 @@ bool add_missing_views(std::uintptr_t content, std::uintptr_t params,
             if (view.slot < 0)
                 std::copy_if(allItems.begin(), allItems.end(), std::back_inserter(view.items),
                              [&](std::int32_t i) { return enough(view, i); });
-        // The game had to name everything on one of its own views, even what hardly
-        // shows there. If a new view shows it, that is where its name belongs.
+        // The game names everything on one of its own views, even what hardly shows there.
+        // If a new view shows it, that is where its name belongs.
         for (auto& view : views)
             if (view.slot >= 0)
                 std::erase_if(view.items, [&](std::int32_t i) {
@@ -10177,26 +9349,23 @@ bool add_missing_views(std::uintptr_t content, std::uintptr_t params,
                 });
     }
 
-    // As in the game, a hub is named where one of its lifts is. One without lifts
-    // is named on every new view.
-    struct Id {
-        std::uint64_t low, high;
-        bool operator==(const Id& other) const { return low == other.low && high == other.high; }
-    };
-    std::vector<std::optional<Id>> lifts(itemCount);
-    for (std::size_t i = 0; i < itemCount; ++i) {
-        const auto record = items.data + i * kSourceRecordBytes;
+    // As in the game, a hub is named where one of its lifts is. One without lifts is named
+    // on every new view.
+    std::vector<std::optional<Guid>> lifts(itemCount);
+    for (const auto i : allItems) {
+        const auto record = source_record(items, i);
         std::uint8_t shape = 0xFF;
-        Id id{};
-        if (read_at(record, shape) && shape == 1 && read_at(record + 8, id)) lifts[i] = id;
+        Guid id{};
+        if (read_at(record, shape) && shape == 1 && read_at(record + kSourceRecordIdOffset, id))
+            lifts[static_cast<std::size_t>(i)] = id;
     }
-    for (std::int32_t area = 0; area < areas.num; ++area) {
+    for (const auto hub : allHubs) {
         ArrayHeader ids{};
-        if (!read_at(areas.data + static_cast<std::uintptr_t>(area) * kAreaRecordBytes + 0x48, ids) ||
-            ids.num < 0 || ids.num > 256 || (ids.num && !ids.data)) return false;
-        std::vector<Id> own(static_cast<std::size_t>(ids.num));
+        if (!read_at(hub_record(hubs, hub) + kHubLiftsOffset, ids) || ids.num < 0 || ids.num > 256 ||
+            (ids.num && !ids.data)) return false;
+        std::vector<Guid> own(static_cast<std::size_t>(ids.num));
         if (ids.num && !safe_copy(own.data(), reinterpret_cast<const void*>(ids.data),
-                                  own.size() * sizeof(Id))) return false;
+                                  own.size() * sizeof(Guid))) return false;
         const auto has_lift = [&](std::int32_t i) {
             const auto& lift = lifts[static_cast<std::size_t>(i)];
             return lift && std::find(own.begin(), own.end(), *lift) != own.end();
@@ -10204,7 +9373,7 @@ bool add_missing_views(std::uintptr_t content, std::uintptr_t params,
         const bool anyLift = std::any_of(allItems.begin(), allItems.end(), has_lift);
         for (auto& view : views)
             if (view.slot < 0 && (!anyLift || std::any_of(view.items.begin(), view.items.end(), has_lift)))
-                view.areas.push_back(area);
+                view.hubs.push_back(hub);
     }
 
     // Everything is known: change the game's list. Each place in it is used once.
@@ -10229,21 +9398,21 @@ bool add_missing_views(std::uintptr_t content, std::uintptr_t params,
         }
         const auto& memory = given[static_cast<std::size_t>(view.slot)];
         view.face.items = memory.items;
-        view.face.areas = memory.areas;
+        view.face.hubs = memory.hubs;
         set_native_list(view.face.items, view.items);
-        set_native_list(view.face.areas, view.areas);
+        set_native_list(view.face.hubs, view.hubs);
         result[static_cast<std::size_t>(i)] = view.face;
         std::ostringstream text;
         text << std::fixed << std::setprecision(0) << " " << kSideNames[side]
              << (isNew ? "(new" : "(game") << " azimuth=" << view.face.azimuth
              << " yaw=" << view.face.yaw << " pitch=" << view.face.pitch
              << " height=" << view.face.position.z / 100.0 << "m lines=" << view.items.size()
-             << " hubs=" << view.areas.size() << ")";
+             << " hubs=" << view.hubs.size() << ")";
         report += text.str();
     }
     std::memcpy(reinterpret_cast<void*>(faces->data), result.data(), sizeof(result));
     write_status("VIEWS of " + std::to_string(items.num) + " lines and " +
-                 std::to_string(areas.num) + " hubs:" + report);
+                 std::to_string(hubs.num) + " hubs:" + report);
     return true;
 }
 
@@ -10277,13 +9446,14 @@ std::int32_t step_round(std::int32_t current, std::int32_t count, std::int32_t s
 // The map's own keys and controller buttons. Held keys do not repeat here.
 void __fastcall hooked_next_face(std::uintptr_t mapWidget, std::int32_t step) {
     std::int32_t current = -1, count = 0;
-    if (!map_left_alone() && read_at(mapWidget + 0x5E0, current) && read_at(mapWidget + 0x5DC, count))
+    if (!map_left_alone() && read_at(mapWidget + kMapFaceOffset, current) &&
+        read_at(mapWidget + kMapFaceCountOffset, count))
         step = step_round(current, count, step);
     g_originalNextFace(mapWidget, step);
 }
 
-// The same keys after leaving the map for the resort: the game calls this in every
-// frame that the key is down, so only the first one counts.
+// The same keys after leaving the map for the resort. The game runs this in every frame that
+// the key is down, so only the first one counts.
 bool __fastcall hooked_turn_back(std::uintptr_t uiManager, std::int32_t step) {
     if (map_left_alone()) return g_originalTurnBack(uiManager, step);
     using Clock = std::chrono::steady_clock;
@@ -10305,285 +9475,131 @@ bool __fastcall hooked_turn_back(std::uintptr_t uiManager, std::int32_t step) {
     return turned;
 }
 
-// The function called at `address`, which has to be a direct call.
-std::uintptr_t called_function(std::uintptr_t address) {
-    std::array<std::uint8_t, 5> code{};
-    if (!read_at(address, code) || code[0] != 0xE8) return 0;
-    std::int32_t distance = 0;
-    std::memcpy(&distance, code.data() + 1, sizeof(distance));
-    const auto target = address + code.size() + static_cast<std::intptr_t>(distance);
-    return is_executable_address(reinterpret_cast<const void*>(target)) ? target : 0;
-}
-
 class ResortMapViewTweaks final : public RC::CppUserModBase {
 public:
-    ResortMapViewTweaks() : RC::CppUserModBase() {
+    ResortMapViewTweaks() {
         ModName = STR("ResortMapViewTweaks");
-        ModVersion = STR("1.9.0");
-        ModDescription = STR("Configurable bowl centrelines, bowl labels and trail-name placement");
+        ModVersion = STR("1.9.1");
+        ModDescription = STR("Makes the Resort Map look and read more like a printed piste map");
         ModAuthors = STR("Resort Map View Tweaks project");
-        // Do not touch logs here: INI settings are loaded in on_unreal_init().
-        // Logging is strictly opt-in via debug=true in the mod-root INI.
     }
 
     void on_unreal_init() override {
-        if (m_hooked) return;
+        if (!m_hooks.empty()) return;
         load_mod_settings();
-        // Establish the initial INI state; subsequent map opens only re-read
-        // when the file timestamp or size has changed.
-        {
-            std::lock_guard<std::mutex> lock(g_visualReloadMutex);
-            g_visualIniStampValid = current_ini_stamp(g_visualIniTimestamp,
-                                                      g_visualIniBytes);
+        ResolvedNativeFunctions game;
+        const bool known = resolve_native_functions(game);
+        resolve_spinner_style_helper(); // for the settings menu, which does not need the map
+        if (!known) {
+            write_status("ERROR: The map is left as it is: its functions were not all found.");
+            return;
         }
-        // Resolve all five native entrypoints before modifying any game code.
-        const bool mapFunctionsResolved = resolve_native_functions(g_nativeFunctions);
-        // Independent of the map hooks: only patches widget data on request.
-        resolve_spinner_style_helper();
-        if (!mapFunctionsResolved) return;
-        const std::uintptr_t address = g_nativeFunctions.generator;
-        MH_STATUS status = MH_Initialize();
+        const MH_STATUS status = MH_Initialize();
         if (status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED) {
-            write_status("ERROR: MH_Initialize failed: " + std::to_string(status));
+            write_status(std::string("ERROR: Nothing can be hooked: ") + MH_StatusToString(status));
             return;
         }
         m_minhookReady = true;
-        g_hookAddress = reinterpret_cast<void*>(address);
-        status = MH_CreateHook(g_hookAddress,
-                               reinterpret_cast<void*>(&hooked_generator),
-                               reinterpret_cast<void**>(&g_original));
-        if (status != MH_OK) {
-            write_status("ERROR: MH_CreateHook failed: " + std::to_string(status));
+        if (!hook("bowl_geometry_generator", game.generator, &hooked_generator, g_originalGenerator)) return;
+        hook("map_stroke_painter", game.paintLine, &hooked_paint_line, g_originalPaintLine);
+        hook("map_stroke_installer", game.installMapStrokes, &hooked_install_map_strokes,
+             g_originalInstallMapStrokes);
+        if (!resolve_engine_layout()) {
+            write_status("WARNING: The map keeps the game's labels and panels.");
             return;
         }
-        m_hookCreated = true;
-        status = MH_EnableHook(g_hookAddress);
-        if (status != MH_OK) {
-            write_status("ERROR: MH_EnableHook failed: " + std::to_string(status));
-            return;
-        }
-        m_hooked = true;
-        write_status("Map geometry hook enabled.");
-        { // All line modes are available after an in-game Apply.
-            g_paintLineAddress = reinterpret_cast<void*>(g_nativeFunctions.paintLine);
-            if (!is_executable_address(g_paintLineAddress)) {
-                write_status("WARNING: Map paint-line function invalid; bowl lines may remain solid.");
-            } else {
-                status = MH_CreateHook(g_paintLineAddress,
-                            reinterpret_cast<void*>(&hooked_paint_line),
-                            reinterpret_cast<void**>(&g_originalPaintLine));
-                if (status != MH_OK) {
-                    write_status("WARNING: Paint-line hook create failed (" +
-                                 std::to_string(status) + "); bowl lines may remain solid.");
-                } else {
-                    m_paintHookCreated = true;
-                    status = MH_EnableHook(g_paintLineAddress);
-                    if (status == MH_OK) {
-                        m_paintHooked = true;
-                        write_status(std::string("Bowl paint-line hook enabled: ") + line_style_name(g_strokeStyle));
-                    } else {
-                        write_status("WARNING: Paint-line hook enable failed (" +
-                                     std::to_string(status) + "); bowl lines may remain solid.");
-                    }
-                }
-            }
-        }
-        { // All three text modes explicitly style bowl labels.
-            g_textBlockClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-                nullptr, nullptr, STR("/Script/UMG.TextBlock"));
-            g_panelWidgetClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-                nullptr, nullptr, STR("/Script/UMG.PanelWidget"));
-            g_userWidgetClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-                nullptr, nullptr, STR("/Script/UMG.UserWidget"));
-            g_richTextBlockClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-                nullptr, nullptr, STR("/Script/UMG.RichTextBlock"));
-            { // Prepare box-label UMG functions for later style changes.
-                g_canvasPanelClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-                    nullptr, nullptr, STR("/Script/UMG.CanvasPanel"));
-                g_canvasSlotClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-                    nullptr, nullptr, STR("/Script/UMG.CanvasPanelSlot"));
-                g_borderClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-                    nullptr, nullptr, STR("/Script/UMG.Border"));
-                g_contentWidgetClass = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UClass*>(
-                    nullptr, nullptr, STR("/Script/UMG.ContentWidget"));
-                const auto func = [](const wchar_t* name) {
-                    return RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(
-                        nullptr, nullptr, name);
-                };
-                g_getParentFn = func(L"/Script/UMG.Widget:GetParent");
-                g_canvasAddChildFn = func(L"/Script/UMG.CanvasPanel:AddChildToCanvas");
-                g_borderSetContentFn = func(L"/Script/UMG.ContentWidget:SetContent");
-                g_borderSetBrushFn = func(L"/Script/UMG.Border:SetBrush");
-                g_borderSetPaddingFn = func(L"/Script/UMG.Border:SetPadding");
-                g_contentSetContentFn = func(L"/Script/UMG.ContentWidget:SetContent");
-                g_panelRemoveChildFn = func(L"/Script/UMG.PanelWidget:RemoveChild");
-                g_canvasSlotSetLayoutFn = func(L"/Script/UMG.CanvasPanelSlot:SetLayout");
-                g_canvasSlotSetAutoSizeFn = func(L"/Script/UMG.CanvasPanelSlot:SetAutoSize");
-                g_canvasSlotSetZOrderFn = func(L"/Script/UMG.CanvasPanelSlot:SetZOrder");
-                write_status("Boxed-label reflection: Canvas=" +
-                    std::to_string(g_canvasPanelClass != nullptr) +
-                    " Slot=" + std::to_string(g_canvasSlotClass != nullptr) +
-                    " Border=" + std::to_string(g_borderClass != nullptr) +
-                    " SetBrush=" + std::to_string(g_borderSetBrushFn != nullptr) +
-                    " AddChild=" + std::to_string(g_canvasAddChildFn != nullptr) +
-                    " ContentWidget=" + std::to_string(g_contentWidgetClass != nullptr) +
-                    " ContentSet=" + std::to_string(g_contentSetContentFn != nullptr) +
-                    " PanelRemove=" + std::to_string(g_panelRemoveChildFn != nullptr));
-            }
-            g_setFontFn = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(
-                nullptr, nullptr, STR("/Script/UMG.TextBlock:SetFont"));
-            g_setColorFn = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(
-                nullptr, nullptr, STR("/Script/UMG.TextBlock:SetColorAndOpacity"));
-            g_getChildrenCountFn = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(
-                nullptr, nullptr, STR("/Script/UMG.PanelWidget:GetChildrenCount"));
-            g_getChildAtFn = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UFunction*>(
-                nullptr, nullptr, STR("/Script/UMG.PanelWidget:GetChildAt"));
-            resolve_engine_layout();
-            if (!g_textBlockClass || !g_panelWidgetClass || !g_setFontFn ||
-                !g_setColorFn || !g_getChildrenCountFn || !g_getChildAtFn) {
-                write_status("WARNING: Required UMG reflection not found; label text may remain default.");
-                write_status("  TextBlock=" + std::to_string(g_textBlockClass != nullptr) +
-                             " PanelWidget=" + std::to_string(g_panelWidgetClass != nullptr) +
-                             " SetFont=" + std::to_string(g_setFontFn != nullptr) +
-                             " SetColor=" + std::to_string(g_setColorFn != nullptr) +
-                             " Count=" + std::to_string(g_getChildrenCountFn != nullptr) +
-                             " GetChildAt=" + std::to_string(g_getChildAtFn != nullptr));
-            }
-        }
-        // Needed for hidden-mode marker suppression EVEN when text=default.
-        // This function runs after the label builder has consumed the original
-        // projected data, so it is safe to blank bowl stroke points here.
-        { // Required for label placement and the Hidden mode at any time.
-            g_installMapStrokesAddress = reinterpret_cast<void*>(g_nativeFunctions.installMapStrokes);
-            if (!is_executable_address(g_installMapStrokesAddress)) {
-                write_status("WARNING: Map stroke installer not executable; hidden markers may remain visible.");
-            } else {
-                status = MH_CreateHook(g_installMapStrokesAddress,
-                    reinterpret_cast<void*>(&hooked_install_map_strokes),
-                    reinterpret_cast<void**>(&g_originalInstallMapStrokes));
-                if (status != MH_OK) {
-                    write_status("WARNING: Map stroke installer hook creation failed: " + std::to_string(status));
-                } else {
-                    m_labelHookCreated = true;
-                    status = MH_EnableHook(g_installMapStrokesAddress);
-                    if (status == MH_OK) {
-                        m_labelHooked = true;
-                        write_status("Post-label map stroke installation hook enabled.");
-                    } else write_status("WARNING: Map stroke installer hook enable failed: " + std::to_string(status));
-                }
-            }
-        }
-        // The attachment hook serves both identification modes: native-ID
-        // captures widget identities; name-based mode primes text styling.
-        if (g_textBlockClass && g_setFontFn && g_setColorFn) {
-            g_addMapLabelAddress = reinterpret_cast<void*>(g_nativeFunctions.addMapLabel);
-            if (is_executable_address(g_addMapLabelAddress)) {
-                status = MH_CreateHook(g_addMapLabelAddress,
-                    reinterpret_cast<void*>(&hooked_add_map_label),
-                    reinterpret_cast<void**>(&g_originalAddMapLabel));
-                if (status == MH_OK) {
-                    m_addLabelHookCreated = true;
-                    status = MH_EnableHook(g_addMapLabelAddress);
-                    if (status == MH_OK) {
-                        m_addLabelHooked = true;
-                        write_status(g_idLabelStyleEnabled
-                            ? "Map-label attachment capture enabled (ID default)."
-                            : "Pre-attachment name-style hook enabled.");
-                    } else write_status("WARNING: Pre-attachment label hook enable failed: " +
-                                        std::to_string(status));
-                } else write_status("WARNING: Pre-attachment label hook create failed: " +
-                                    std::to_string(status));
-            } else write_status("WARNING: Label attachment function is not executable.");
-        }
-        // Rebuild-end styling hook is optional; failure to install it does not
-        // prevent the stroke-install hook from operating.
-        if (g_textBlockClass && g_setFontFn && g_setColorFn) {
-            g_fullMapRebuildAddress = reinterpret_cast<void*>(g_nativeFunctions.fullMapRebuild);
-            if (is_executable_address(g_fullMapRebuildAddress)) {
-                status = MH_CreateHook(g_fullMapRebuildAddress,
-                    reinterpret_cast<void*>(&hooked_full_map_rebuild),
-                    reinterpret_cast<void**>(&g_originalFullMapRebuild));
-                if (status == MH_OK) {
-                    m_rebuildHookCreated = true;
-                    status = MH_EnableHook(g_fullMapRebuildAddress);
-                    if (status == MH_OK) {
-                        m_rebuildHooked = true;
-                        write_status("Rebuild-end label restyle hook enabled.");
-                        install_along_label_hooks();
-                    } else write_status("WARNING: Rebuild-end hook enable failed: " +
-                                        std::to_string(status));
-                } else write_status("WARNING: Rebuild-end hook create failed: " +
-                                    std::to_string(status));
-            } else write_status("WARNING: Rebuild function is not executable.");
-        }
+        if (hook("full_map_rebuild", game.fullMapRebuild, &hooked_full_map_rebuild, g_originalFullMapRebuild))
+            install_map_features(game.addMapLabel);
     }
 
-    // Names along trails need the paint, stroke-install and rebuild hooks plus
-    // one that follows the camera. If any is missing the feature stays off.
-    void install_along_label_hooks() {
+    // Called after this mod's own Lua script (Scripts/main.lua) has started.
+    void on_lua_start(RC::LuaMadeSimple::Lua& lua,
+                      RC::LuaMadeSimple::Lua& main_lua,
+                      RC::LuaMadeSimple::Lua& async_lua,
+                      RC::LuaMadeSimple::Lua* hook_lua) override {
+        for (auto* state : {&lua, &main_lua, &async_lua, hook_lua})
+            if (state) state->register_function("ResortMapViewTweaks_StyleSpinner", &lua_style_spinner);
+    }
+
+    ~ResortMapViewTweaks() override {
+        for (auto target = m_hooks.rbegin(); target != m_hooks.rend(); ++target) {
+            MH_DisableHook(*target);
+            MH_RemoveHook(*target);
+        }
+        if (m_minhookReady) MH_Uninitialize();
+    }
+
+private:
+    // Has a function of the game call `detour` instead, which can call `original`. That is
+    // null if it fails.
+    template <typename Function>
+    bool hook(const char* name, std::uintptr_t address, Function detour, Function& original) {
+        auto* target = reinterpret_cast<void*>(address);
+        MH_STATUS status = MH_CreateHook(target, reinterpret_cast<void*>(detour), reinterpret_cast<void**>(&original));
+        if (status == MH_OK) {
+            status = MH_EnableHook(target);
+            if (status == MH_OK) {
+                m_hooks.push_back(target);
+                return true;
+            }
+            MH_RemoveHook(target);
+        }
+        original = nullptr;
+        write_status(std::string("WARNING: Not hooked: ") + name + ", " + MH_StatusToString(status));
+        return false;
+    }
+
+    // Everything that needs to follow the map's camera. Each part of it is optional.
+    void install_map_features(std::uintptr_t addMapLabel) {
         std::uintptr_t camera = 0, symbol = 0;
-        if (!m_paintHooked || !m_labelHooked || !resolve_along_label_functions() ||
+        if (!g_originalPaintLine || !g_originalInstallMapStrokes || !resolve_along_label_functions() ||
             !resolve_unique_signature("map_camera_update",
                 "48 89 5C 24 20 55 56 57 48 8D AC 24 A0 FE FF FF 48 81 EC 60 02 00 00 "
                 "44 0F 29 8C 24 20 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 E0 00 00 00 "
                 "48 8B F9 44 0F 28 C9 48 81 C1 78 05 00 00 E8",
-                g_codeSpans, g_moduleBase, camera)) {
-            write_status("WARNING: Trail names along the line are unavailable.");
-            return;
-        }
-        g_updateMapCameraAddress = reinterpret_cast<void*>(camera);
-        m_cameraHookCreated = MH_CreateHook(g_updateMapCameraAddress,
-            reinterpret_cast<void*>(&hooked_update_map_camera),
-            reinterpret_cast<void**>(&g_originalUpdateMapCamera)) == MH_OK;
-        m_cameraHooked = m_cameraHookCreated && MH_EnableHook(g_updateMapCameraAddress) == MH_OK;
-        if (!m_cameraHooked) {
-            write_status("WARNING: Camera hook failed; trail names along the line are unavailable.");
+                camera) ||
+            !hook("map_camera_update", camera, &hooked_update_map_camera, g_originalUpdateMapCamera)) {
+            write_status("WARNING: Only the lines and labels of bowls are changed.");
             return;
         }
         g_along.ready = true;
-        write_status("Trail names along the line are available.");
         resolve_world_functions();
         resolve_ground_functions();
         resolve_look();
         install_sky_hooks();
-        g_groundShading = g_ground.ready; // otherwise keep the painted shading
-        install_shading_hook();
-        install_legend_hook();
-        install_information_hooks();
+        g_groundShading = g_ground.ready; // otherwise the shading is painted on the map
+        install_shading_hooks();
+        install_legend_hooks();
+        install_information_hooks(addMapLabel);
         install_view_hooks();
         install_slider_hook();
-        // Optional: without it, difficulty symbols may show under a name.
-        if (!resolve_unique_signature("map_symbol_painter",
+        // Without this one, the difficulty symbols on a line may show under a name.
+        if (resolve_unique_signature("map_symbol_painter",
                 "48 8B C4 48 89 58 10 48 89 78 18 55 48 8D A8 B8 FE FF FF 48 81 EC 40 02 00 00 "
                 "0F 29 70 E8 0F 29 78 D8 44 0F 29 40 C8 44 0F 29 48 B8 44 0F 29 50 A8 44 0F 29 58 98 "
                 "44 0F 29 60 88 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 C0 00 00 00 4C 8B 01",
-                g_codeSpans, g_moduleBase, symbol)) return;
-        g_paintSymbolAddress = reinterpret_cast<void*>(symbol);
-        m_symbolHookCreated = MH_CreateHook(g_paintSymbolAddress,
-            reinterpret_cast<void*>(&hooked_paint_symbol),
-            reinterpret_cast<void**>(&g_originalPaintSymbol)) == MH_OK;
-        m_symbolHooked = m_symbolHookCreated && MH_EnableHook(g_paintSymbolAddress) == MH_OK;
-        write_status(std::string("Difficulty-symbol hook ") + (m_symbolHooked ? "enabled." : "failed."));
+                symbol))
+            hook("map_symbol_painter", symbol, &hooked_paint_symbol, g_originalPaintSymbol);
     }
 
-    // Shaded bowls: the game's area painter, called from a hook on the stroke
-    // layer's paint function so that areas go underneath all lines. Optional.
-    void install_shading_hook() {
+    // Shaded bowls: the game's area painter, called from a hook on the stroke layer's paint
+    // function so that areas go underneath all lines.
+    void install_shading_hooks() {
         std::uintptr_t area = 0, paint = 0;
         if (!g_world.projectionReady ||
             !resolve_unique_signature("map_area_painter",
                 "4C 8B DC 55 56 41 54 41 55 41 56 49 8D 6B A8 48 81 EC 30 01 00 00 "
                 "48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 45 F8 41 83 79 08 03 4D 8B F1",
-                g_codeSpans, g_moduleBase, area) ||
+                area) ||
             !resolve_unique_signature("map_layer_painter",
                 "48 8B C4 4C 89 48 20 4C 89 40 18 48 89 50 10 48 89 48 08 55 53 56 57 41 55 "
                 "41 56 41 57 48 8D A8 68 FE FF FF 48 81 EC 60 02 00 00 48 8B 99 38 03 00 00",
-                g_codeSpans, g_moduleBase, paint)) {
+                paint)) {
             write_status("WARNING: Shaded bowls are unavailable.");
             return;
         }
-        // The area painter's only call with these arguments passes its triangles
-        // to the engine. Follow it and check the start of the function it calls.
+        // The area painter's only call with these arguments passes its triangles to the
+        // engine. Follow it and check the start of the function it calls.
         constexpr std::array<std::uint8_t, 17> kCall{0x41, 0x8B, 0xD5, 0x48, 0x89, 0x5C, 0x24, 0x28,
             0x49, 0x8B, 0xCC, 0x48, 0x89, 0x44, 0x24, 0x20, 0xE8};
         constexpr std::array<std::uint8_t, 20> kStart{0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
@@ -10592,172 +9608,109 @@ public:
         std::array<std::uint8_t, kStart.size()> start{};
         std::uintptr_t triangles = 0;
         if (read_at(area, code)) {
-            const auto call = std::search(code.begin(), code.end() - 4, kCall.begin(), kCall.end());
-            if (call != code.end() - 4) {
-                const auto next = static_cast<std::size_t>(call - code.begin()) + kCall.size() + 4;
-                std::int32_t distance = 0;
-                std::memcpy(&distance, code.data() + next - 4, sizeof(distance));
-                triangles = area + next + static_cast<std::intptr_t>(distance);
-            }
+            const auto call = std::search(code.begin(), code.end(), kCall.begin(), kCall.end());
+            if (call != code.end())
+                triangles = called_function(area + static_cast<std::size_t>(call - code.begin()) + kCall.size() - 1);
         }
-        if (!triangles || !is_executable_address(reinterpret_cast<void*>(triangles)) ||
-            !read_at(triangles, start) || start != kStart) {
-            write_status("WARNING: Triangle function not recognised; shaded bowls are unavailable.");
-            return;
-        }
-        g_makeTrianglesAddress = reinterpret_cast<void*>(triangles);
-        m_trianglesHookCreated = MH_CreateHook(g_makeTrianglesAddress,
-            reinterpret_cast<void*>(&hooked_make_triangles),
-            reinterpret_cast<void**>(&g_originalMakeTriangles)) == MH_OK;
-        m_trianglesHooked = m_trianglesHookCreated && MH_EnableHook(g_makeTrianglesAddress) == MH_OK;
-        if (!m_trianglesHooked) {
-            write_status("WARNING: Triangle hook failed; shaded bowls are unavailable.");
+        if (!read_at(triangles, start) || start != kStart ||
+            !hook("triangles", triangles, &hooked_make_triangles, g_originalMakeTriangles)) {
+            write_status("WARNING: Shaded bowls are unavailable: the engine's triangles were not found.");
             return;
         }
         g_paintArea = reinterpret_cast<PaintAreaFn>(area);
-        // Terrain parks behind mountains. Optional.
-        if (MH_CreateHook(reinterpret_cast<void*>(area), reinterpret_cast<void*>(&hooked_paint_area),
-                          reinterpret_cast<void**>(&g_originalPaintArea)) == MH_OK) {
-            m_viewHooks.push_back(reinterpret_cast<void*>(area));
-            if (MH_EnableHook(reinterpret_cast<void*>(area)) != MH_OK) g_originalPaintArea = nullptr;
-        }
-        if (!g_originalPaintArea) write_status("WARNING: Terrain parks will show through mountains.");
-        g_paintStrokeLayerAddress = reinterpret_cast<void*>(paint);
-        m_layerHookCreated = MH_CreateHook(g_paintStrokeLayerAddress,
-            reinterpret_cast<void*>(&hooked_paint_stroke_layer),
-            reinterpret_cast<void**>(&g_originalPaintStrokeLayer)) == MH_OK;
-        m_layerHooked = m_layerHookCreated && MH_EnableHook(g_paintStrokeLayerAddress) == MH_OK;
+        if (!hook("map_area_painter", area, &hooked_paint_area, g_originalPaintArea))
+            write_status("WARNING: Terrain parks will show through mountains.");
+        hook("map_layer_painter", paint, &hooked_paint_stroke_layer, g_originalPaintStrokeLayer);
         // The painter's own checks of the highlighted trails: flag, entries and stride.
-        std::array<std::uint8_t, 0x400> painter{};
-        const auto uses = [&](std::initializer_list<std::uint8_t> bytes) {
-            return std::search(painter.begin(), painter.end(), bytes.begin(), bytes.end()) != painter.end();
-        };
-        g_highlightReadable = read_at(paint, painter) &&
-            uses({0x4D, 0x8D, 0x9D, 0xA8, 0x03, 0x00, 0x00}) &&
-            uses({0x49, 0x8B, 0x8D, 0x58, 0x03, 0x00, 0x00}) &&
-            uses({0x48, 0x8D, 0x04, 0x40, 0x44, 0x39, 0x04, 0x81});
+        g_highlightReadable = code_contains(paint, 0x400, {0x4D, 0x8D, 0x9D, 0xA8, 0x03, 0x00, 0x00}) &&
+            code_contains(paint, 0x400, {0x49, 0x8B, 0x8D, 0x58, 0x03, 0x00, 0x00}) &&
+            code_contains(paint, 0x400, {0x48, 0x8D, 0x04, 0x40, 0x44, 0x39, 0x04, 0x81});
         if (!g_highlightReadable)
             write_status("WARNING: Bowl areas will not fade while other trails are highlighted.");
-        write_status(std::string("Shaded-bowl hook ") + (m_layerHooked ? "enabled." : "failed."));
     }
 
-    // Legend rows for this mod's symbols. Optional, and only possible if the
-    // samples can be drawn.
-    void install_legend_hook() {
-        std::uintptr_t build = 0, row = 0, sample = 0;
-        if (!m_layerHooked ||
+    // Legend rows for this mod's symbols. They can only be drawn with the hook on the stroke
+    // layer's paint function.
+    void install_legend_hooks() {
+        std::uintptr_t build = 0, row = 0, sample = 0, highlight = 0;
+        if (!g_originalPaintStrokeLayer ||
             !resolve_unique_signature("legend_builder",
                 "4C 8B DC 55 56 49 8D AB B8 FE FF FF 48 81 EC 38 02 00 00 48 8B 05 ?? ?? ?? ?? "
                 "48 33 C4 48 89 85 D0 00 00 00 48 8B F1 48 8B 89 E8 04 00 00",
-                g_codeSpans, g_moduleBase, build) ||
+                build) ||
             !resolve_unique_signature("legend_row_maker",
                 "48 89 5C 24 10 48 89 6C 24 18 56 57 41 54 41 56 41 57 48 83 EC 70 "
                 "48 8B 99 C0 02 00 00 48 8B F1 45 33 E4 33 C9 4C 89 A4 24 A0 00 00 00 "
                 "45 0F B6 F9 4D 8B F0 48 8B EA E8",
-                g_codeSpans, g_moduleBase, row) ||
+                row) ||
             !resolve_unique_signature("legend_sample_maker",
                 "48 89 5C 24 18 55 56 57 48 83 EC 30 48 8B 99 C0 02 00 00 33 ED 33 C9 "
                 "48 89 6C 24 50 49 8B F0 48 8B FA E8",
-                g_codeSpans, g_moduleBase, sample)) {
+                sample) ||
+            // The row maker has to count its rows where this plugin expects them.
+            !code_contains(row, 0x2D8, {0x8B, 0x86, 0x08, 0x05, 0x00, 0x00}) ||
+            !code_contains(row, 0x2D8, {0x89, 0x8E, 0x08, 0x05, 0x00, 0x00})) {
             write_status("WARNING: Legend rows are unavailable.");
             return;
         }
-        // The row maker must count its rows where this plugin expects them.
-        constexpr std::array<std::uint8_t, 6> kReadCount{0x8B, 0x86, 0x08, 0x05, 0x00, 0x00};
-        constexpr std::array<std::uint8_t, 6> kWriteCount{0x89, 0x8E, 0x08, 0x05, 0x00, 0x00};
-        std::array<std::uint8_t, 0x2D8> code{};
-        const auto contains = [&](const auto& bytes) {
-            return std::search(code.begin(), code.end(), bytes.begin(), bytes.end()) != code.end();
-        };
-        if (!read_at(row, code) || !contains(kReadCount) || !contains(kWriteCount)) {
-            write_status("WARNING: Legend row list not recognised; legend rows are unavailable.");
-            return;
-        }
-        // Pointing at a row. Optional: without it the rows do not react.
-        std::uintptr_t highlight = 0;
+        // Pointing at a row.
         if (resolve_unique_signature("legend_highlighter",
                 "4C 8B DC 55 49 8D 6B A1 48 81 EC 00 01 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 "
                 "48 89 45 E7 49 89 5B 10 49 89 73 18 48 8B F1 49 89 7B 20 48 81 C1 78 05 00 00",
-                g_codeSpans, g_moduleBase, highlight)) {
+                highlight)) {
             std::array<std::uint8_t, 0x400> body{};
-            const auto has = [&](std::initializer_list<std::uint8_t> bytes) {
-                return std::search(body.begin(), body.end(), bytes.begin(), bytes.end()) != body.end();
+            const auto uses = [&](std::initializer_list<std::uint8_t> bytes) {
+                return code_contains(highlight, body.size(), bytes);
             };
-            // The hovered row, the record table and the number tested for parks.
-            if (read_at(highlight, body) && has({0x48, 0x63, 0x86, 0x10, 0x05, 0x00, 0x00}) &&
-                has({0x48, 0x03, 0x57, 0x70}) && has({0x83, 0xBA, 0x80, 0x00, 0x00, 0x00, 0x00})) {
-                // Its first call resolves the weak pointer to the records. The
+            // The row under the mouse, the record table and the number tested for parks.
+            if (read_at(highlight, body) && uses({0x48, 0x63, 0x86, 0x10, 0x05, 0x00, 0x00}) &&
+                uses({0x48, 0x03, 0x57, 0x70}) && uses({0x83, 0xBA, 0x80, 0x00, 0x00, 0x00, 0x00})) {
+                // The function's first call resolves the weak pointer to the records. Its
                 // result is kept in rdi and tested.
                 constexpr std::array<std::uint8_t, 6> kAfterCall{0x48, 0x8B, 0xF8, 0x48, 0x85, 0xC0};
                 constexpr std::array<std::uint8_t, 7> kResolver{0x44, 0x8B, 0x49, 0x04, 0x45, 0x85, 0xC9};
+                std::array<std::uint8_t, kResolver.size()> start{};
                 const auto after = std::search(body.begin() + 5, body.end(),
                                                kAfterCall.begin(), kAfterCall.end());
-                std::array<std::uint8_t, 7> start{};
-                if (after != body.end() && *(after - 5) == 0xE8) {
-                    const auto next = static_cast<std::size_t>(after - body.begin());
-                    std::int32_t distance = 0;
-                    std::memcpy(&distance, body.data() + next - 4, sizeof(distance));
-                    const auto resolver = highlight + next + static_cast<std::intptr_t>(distance);
-                    if (is_executable_address(reinterpret_cast<void*>(resolver)) &&
-                        read_at(resolver, start) && start == kResolver)
-                        g_resolveWeakObject = reinterpret_cast<ResolveWeakObjectFn>(resolver);
-                }
+                const auto resolver = after == body.end() ? 0 :
+                    called_function(highlight + static_cast<std::size_t>(after - body.begin()) - 5);
+                if (read_at(resolver, start) && start == kResolver)
+                    g_resolveWeakObject = reinterpret_cast<ResolveWeakObjectFn>(resolver);
             }
             // The list of rows, a row's kind, and the name or line under the mouse.
-            g_hubTargetReadable = read_at(highlight, body) &&
-                has({0x4C, 0x8B, 0x9E, 0x00, 0x05, 0x00, 0x00}) && has({0x43, 0x0F, 0xB6, 0x44, 0x93, 0x08}) &&
-                has({0x4C, 0x8D, 0xBE, 0x68, 0x05, 0x00, 0x00, 0x41, 0x80, 0x3F, 0x01}) &&
-                has({0x8B, 0x86, 0x6C, 0x05, 0x00, 0x00});
-            if (!g_hubTargetReadable)
-                write_status("WARNING: The easiest way down is unavailable.");
-            if (g_resolveWeakObject) {
-                g_highlightLegendAddress = reinterpret_cast<void*>(highlight);
-                m_highlightHookCreated = MH_CreateHook(g_highlightLegendAddress,
-                    reinterpret_cast<void*>(&hooked_highlight_legend),
-                    reinterpret_cast<void**>(&g_originalHighlightLegend)) == MH_OK;
-                m_highlightHooked = m_highlightHookCreated &&
-                                    MH_EnableHook(g_highlightLegendAddress) == MH_OK;
-            }
+            g_hubTargetReadable = uses({0x4C, 0x8B, 0x9E, 0x00, 0x05, 0x00, 0x00}) &&
+                uses({0x43, 0x0F, 0xB6, 0x44, 0x93, 0x08}) &&
+                uses({0x4C, 0x8D, 0xBE, 0x68, 0x05, 0x00, 0x00, 0x41, 0x80, 0x3F, 0x01}) &&
+                uses({0x8B, 0x86, 0x6C, 0x05, 0x00, 0x00});
+            if (!g_hubTargetReadable) write_status("WARNING: The easiest way down is unavailable.");
+            if (g_resolveWeakObject)
+                hook("legend_highlighter", highlight, &hooked_highlight_legend, g_originalHighlightLegend);
         }
-        if (!m_highlightHooked) {
-            g_originalHighlightLegend = nullptr;
+        if (!g_originalHighlightLegend)
             write_status("WARNING: This mod's legend rows will not highlight trails.");
-        }
         g_addLegendRow = reinterpret_cast<AddLegendRowFn>(row);
         g_makeLegendSample = reinterpret_cast<MakeLegendSampleFn>(sample);
-        g_buildLegendAddress = reinterpret_cast<void*>(build);
-        m_legendHookCreated = MH_CreateHook(g_buildLegendAddress,
-            reinterpret_cast<void*>(&hooked_build_legend),
-            reinterpret_cast<void**>(&g_originalBuildLegend)) == MH_OK;
-        m_legendHooked = m_legendHookCreated && MH_EnableHook(g_buildLegendAddress) == MH_OK;
-        write_status(std::string("Legend hook ") + (m_legendHooked ? "enabled." : "failed."));
+        hook("legend_builder", build, &hooked_build_legend, g_originalBuildLegend);
     }
 
-    // The map takes every click for itself, so that dragging moves it, except on its
-    // own button. Leave out the distance slider as well. Without this, no slider.
+    // The map takes every click for itself, so that dragging moves it, except on its own
+    // button. The distance slider and the buttons below it need clicks as well.
     void install_slider_hook() {
         std::uintptr_t press = 0;
         std::array<std::uint8_t, 7> first{}, second{};
-        if (!resolve_unique_signature("map_mouse_press",
+        g_slider.clicks = resolve_unique_signature("map_mouse_press",
                 "48 89 5C 24 18 48 89 6C 24 20 56 57 41 54 41 55 41 56 48 83 EC 30 33 F6 "
                 "4C 89 7C 24 68 89 74 24 60 48 8B D9 48 8B 89 D8 04 00 00 4D 8B F1 4D 8B E8 48 8B EA",
-                g_codeSpans, g_moduleBase, press) ||
+                press) &&
             // Both of its uses of the byte that says whether the map takes clicks.
-            !read_at(press + 0x8D, first) || !read_at(press + 0x13F, second) ||
-            first != std::array<std::uint8_t, 7>{0x40, 0x38, 0xB3, 0x30, 0x05, 0x00, 0x00} ||
-            second != std::array<std::uint8_t, 7>{0x80, 0xBB, 0x30, 0x05, 0x00, 0x00, 0x00}) {
-            write_status("WARNING: Map clicks not recognised; the distance slider is unavailable.");
-            return;
-        }
-        auto* target = reinterpret_cast<void*>(press);
-        if (MH_CreateHook(target, reinterpret_cast<void*>(&hooked_map_mouse_press),
-                          reinterpret_cast<void**>(&g_originalMapMousePress)) != MH_OK) return;
-        m_viewHooks.push_back(target);
-        g_slider.clicks = MH_EnableHook(target) == MH_OK;
-        write_status(std::string("Distance slider ") + (g_slider.clicks ? "available." : "unavailable."));
+            read_at(press + 0x8D, first) && read_at(press + 0x13F, second) &&
+            first == std::array<std::uint8_t, 7>{0x40, 0x38, 0xB3, 0x30, 0x05, 0x00, 0x00} &&
+            second == std::array<std::uint8_t, 7>{0x80, 0xBB, 0x30, 0x05, 0x00, 0x00, 0x00} &&
+            hook("map_mouse_press", press, &hooked_map_mouse_press, g_originalMapMousePress);
+        if (!g_slider.clicks) write_status("WARNING: The distance slider is unavailable.");
     }
 
-    // All four map views, and keys that go round them. Optional.
+    // All four map views, and keys that go round them.
     void install_view_hooks() {
         std::uintptr_t faces = 0, next = 0, back = 0;
         if (!resolve_unique_signature("map_view_faces",
@@ -10765,17 +9718,17 @@ public:
                 "48 81 EC D0 02 00 00 44 0F 29 84 24 A0 02 00 00 48 8B 05 ?? ?? ?? ?? 48 33 C4 "
                 "48 89 85 80 01 00 00 45 33 F6 48 89 55 E0 44 89 74 24 58 4D 8D 61 0C 49 8B D9 "
                 "48 8B F2 4C 8B E9 41 8B 51 08 49 8B F8",
-                g_codeSpans, g_moduleBase, faces) ||
+                faces) ||
             !resolve_unique_signature("map_next_face",
                 "41 56 48 83 EC 30 44 8B B1 E0 05 00 00 44 03 F2 0F 88 ?? ?? ?? ?? "
                 "44 3B B1 DC 05 00 00 0F 8D ?? ?? ?? ?? 48 89 5C 24 40 48 8D 99 60 04 00 00",
-                g_codeSpans, g_moduleBase, next) ||
+                next) ||
             !resolve_unique_signature("map_turn_back",
                 "48 89 5C 24 08 48 89 74 24 10 57 48 83 EC 20 48 83 B9 B0 00 00 00 00 8B FA "
                 "48 8B F1 75 71 E8 ?? ?? ?? ?? 48 85 C0 75 67 33 DB 32 C9 48 85 DB 0F 84 99 00 00 00 "
                 "03 BB B0 00 00 00 84 C9 0F 84 8B 00 00 00 85 FF 0F 88 83 00 00 00 "
                 "3B BB A8 00 00 00 7D 7B",
-                g_codeSpans, g_moduleBase, back)) {
+                back)) {
             write_status("WARNING: The map keeps the game's own views.");
             return;
         }
@@ -10802,49 +9755,32 @@ public:
             !g_views.grow || !g_views.free || !g_views.appendFace || !g_views.sampleItems ||
             !g_views.framePoints || !g_views.framePose || !g_views.seenLengths ||
             !g_views.worldOf || !g_views.mapViewOf) {
-            write_status("WARNING: Map view functions are not where expected; "
-                         "the map keeps the game's own views.");
+            write_status("WARNING: The map keeps the game's own views: a function is not where expected.");
             return;
         }
-        const auto hook = [this](std::uintptr_t address, void* detour, void** original) {
-            auto* target = reinterpret_cast<void*>(address);
-            if (MH_CreateHook(target, detour, original) != MH_OK) return false;
-            m_viewHooks.push_back(target);
-            return MH_EnableHook(target) == MH_OK;
-        };
-        const bool views = hook(faces, reinterpret_cast<void*>(&hooked_compute_faces),
-                                reinterpret_cast<void**>(&g_originalComputeFaces));
-        const bool keys = hook(next, reinterpret_cast<void*>(&hooked_next_face),
-                               reinterpret_cast<void**>(&g_originalNextFace));
-        const bool backKeys = hook(back, reinterpret_cast<void*>(&hooked_turn_back),
-                                   reinterpret_cast<void**>(&g_originalTurnBack));
-        const auto state = [](bool ok) { return ok ? "ready" : "failed"; };
-        write_status(std::string("Map views: all four sides=") + state(views) +
-                     ", keys go round=" + state(keys && backKeys));
+        hook("map_view_faces", faces, &hooked_compute_faces, g_originalComputeFaces);
+        hook("map_next_face", next, &hooked_next_face, g_originalNextFace);
+        hook("map_turn_back", back, &hooked_turn_back, g_originalTurnBack);
     }
 
-    // The clear sky of the Painted look. Optional: without it, the map shows the
-    // real time and weather.
+    // The clear sky of the Painted look. Without it, the map shows the real time and weather.
     void install_sky_hooks() {
         std::uintptr_t sky = 0, picture = 0;
         const auto uses = [](std::uintptr_t function, std::initializer_list<std::uint8_t> bytes) {
-            std::array<std::uint8_t, 0x1800> code{}; // and the functions that follow it
-            return read_at(function, code) &&
-                   std::search(code.begin(), code.end(), bytes.begin(), bytes.end()) != code.end();
+            return code_contains(function, 0x1800, bytes); // and the functions that follow it
         };
-        const bool found = resolve_clear_sky() &&
+        g_sky.ready = resolve_clear_sky() && g_sky.time == 0x560 &&
             resolve_unique_signature("sky_tick",
                 "40 53 48 81 EC 90 00 00 00 48 8B D9 E8 ?? ?? ?? ?? 48 8B CB E8 ?? ?? ?? ?? "
                 "48 8B C8 E8 ?? ?? ?? ?? 84 C0 75 10 48 8B CB 48 81 C4 90 00 00 00 5B E9 ?? ?? ?? ?? "
                 "48 8B 8B 60 05 00 00 48 85 C9 0F 84",
-                g_codeSpans, g_moduleBase, sky) &&
+                sky) &&
             resolve_unique_signature("weather_picture",
                 "40 55 57 48 81 EC 98 00 00 00 48 8B F9 E8 ?? ?? ?? ?? 48 8B E8 48 85 C0 0F 84 ?? ?? ?? ?? "
                 "8B 40 0C 48 89 B4 24 90 00 00 00 33 F6 3B 05 ?? ?? ?? ?? 7D 1F",
-                g_codeSpans, g_moduleBase, picture);
-        // Where the weather keeps its strength, rain, gust, kind and "at once", and
-        // the controller its moods.
-        const bool checked = found && g_sky.time == 0x560 &&
+                picture) &&
+            // Where the weather keeps its strength, rain, gust, kind and "at once", and the
+            // controller its moods.
             uses(sky, {0xF3, 0x0F, 0x10, 0x80, 0xD8, 0x00, 0x00, 0x00}) &&
             uses(sky, {0xF3, 0x0F, 0x10, 0x88, 0xDC, 0x00, 0x00, 0x00}) &&
             uses(sky, {0xF3, 0x0F, 0x10, 0xB0, 0xE4, 0x00, 0x00, 0x00}) &&
@@ -10852,28 +9788,18 @@ public:
             uses(sky, {0x44, 0x89, 0xB3, 0xBC, 0x04, 0x00, 0x00, 0x89, 0x93, 0xC0, 0x04, 0x00, 0x00}) &&
             uses(picture, {0x48, 0x8B, 0x87, 0x90, 0x00, 0x00, 0x00, 0x44, 0x0F, 0xB6, 0x38}) &&
             uses(picture, {0xF3, 0x0F, 0x10, 0xB7, 0xD8, 0x00, 0x00, 0x00}) &&
-            uses(picture, {0x80, 0xBF, 0xE8, 0x00, 0x00, 0x00, 0x00});
-        const auto hook = [this](std::uintptr_t address, void* detour, void** original) {
-            auto* target = reinterpret_cast<void*>(address);
-            if (MH_CreateHook(target, detour, original) != MH_OK) return false;
-            m_viewHooks.push_back(target);
-            return MH_EnableHook(target) == MH_OK;
-        };
-        g_sky.ready = checked &&
-            hook(sky, reinterpret_cast<void*>(&hooked_sky_tick),
-                 reinterpret_cast<void**>(&g_originalSkyTick)) &&
-            hook(picture, reinterpret_cast<void*>(&hooked_weather_picture),
-                 reinterpret_cast<void**>(&g_originalWeatherPicture));
-        write_status(g_sky.ready ? "Clear sky for the Painted look: ready"
-                                 : "WARNING: The Painted look keeps the real time and weather.");
-        if (g_sky.ready)
-            write_status(resolve_haze() ? "Painted distance: ready"
-                                        : "WARNING: The Painted look leaves the game's fog alone.");
+            uses(picture, {0x80, 0xBF, 0xE8, 0x00, 0x00, 0x00, 0x00}) &&
+            hook("sky_tick", sky, &hooked_sky_tick, g_originalSkyTick) &&
+            hook("weather_picture", picture, &hooked_weather_picture, g_originalWeatherPicture);
+        if (!g_sky.ready)
+            write_status("WARNING: The Painted look keeps the real time and weather.");
+        else if (!resolve_haze())
+            write_status("WARNING: The Painted look leaves the game's fog alone.");
     }
 
-    // Closing times, facility symbols and run totals. Each is optional.
-    void install_information_hooks() {
-        std::uintptr_t lift = 0, area = 0, hour = 0, distance = 0;
+    // Closing times, facility symbols, altitudes and run totals. Each is optional.
+    void install_information_hooks(std::uintptr_t addMapLabel) {
+        std::uintptr_t lift = 0, area = 0, hour = 0, distance = 0, peak = 0;
         resolve_information_functions();
         if (!g_info.textReady) {
             write_status("WARNING: Lift times, hub symbols and run totals are unavailable.");
@@ -10883,132 +9809,46 @@ public:
                 "48 8B C4 48 89 58 10 48 89 70 18 48 89 78 20 55 41 56 41 57 48 8D 68 A1 "
                 "48 81 EC E0 00 00 00 C7 45 67 00 00 00 00 48 8B F9 80 3D ?? ?? ?? ?? 02 "
                 "48 8D 4D 97 0F 29 70 D8 0F 28 F1 75 65 E8",
-                g_codeSpans, g_moduleBase, distance))
+                distance))
             g_distanceText = reinterpret_cast<DistanceTextFn>(distance);
         if (resolve_unique_signature("hour_text",
                 "40 55 53 41 54 41 56 48 8D 6C 24 C1 48 81 EC A8 00 00 00 45 33 E4 F3 0F 58 C9 "
                 "44 89 65 6F B8 AB AA AA 2A 4C 8B F1 F3 0F 58 0D ?? ?? ?? ?? F3 44 0F 2D C1 "
                 "41 D1 F8 41 F7 E8 C1 FA 02",
-                g_codeSpans, g_moduleBase, hour))
+                hour))
             g_hourText = reinterpret_cast<HourTextFn>(hour);
         // The call that adds a peak's altitude to the map, after its text was made.
-        std::uintptr_t peak = 0;
         constexpr std::uintptr_t kAfterPeakCall = 0x61;
         if (resolve_unique_signature("peak_marker_attachment",
                 "41 B8 0B 00 00 00 48 8D 85 90 00 00 00 4C 89 BD 90 00 00 00 48 89 44 24 28 "
                 "48 8B 8F C0 02 00 00 F3 44 0F 11 6C 24 20 0F 29 85 80 00 00 00 E8 ?? ?? ?? ?? "
                 "48 8B D0 49 8B CC E8 ?? ?? ?? ?? 4D 85 E4 0F 84 ?? ?? ?? ?? 83 7C 24 58 00 "
                 "0F 84 ?? ?? ?? ?? 48 8B 8F 20 05 00 00 49 8B D4 E8 ?? ?? ?? ?? 49 8B CC E8",
-                g_codeSpans, g_moduleBase, peak))
+                peak) &&
+            hook("label_canvas_attachment", addMapLabel, &hooked_add_map_label, g_originalAddMapLabel))
             g_peakMarkerReturn = peak + kAfterPeakCall;
-        // Area symbols need the lift hook too: it finds the game's symbol font.
-        if (resolve_unique_signature("lift_label_maker",
+        // Hub symbols need the lift hook too: it finds the game's symbol font.
+        const bool lifts = resolve_unique_signature("lift_label_maker",
                 "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 B8 48 81 EC 48 01 00 00 "
                 "48 8B 99 C0 02 00 00 4C 8B F1 45 33 ED 33 C9 4C 89 AD 90 00 00 00 45 0F B6 E0 "
                 "4C 8B FA E8",
-                g_codeSpans, g_moduleBase, lift)) {
-            g_makeLiftLabelAddress = reinterpret_cast<void*>(lift);
-            m_liftLabelHookCreated = MH_CreateHook(g_makeLiftLabelAddress,
-                reinterpret_cast<void*>(&hooked_make_lift_label),
-                reinterpret_cast<void**>(&g_originalMakeLiftLabel)) == MH_OK;
-            m_liftLabelHooked = m_liftLabelHookCreated &&
-                                MH_EnableHook(g_makeLiftLabelAddress) == MH_OK;
-        }
-        if (m_liftLabelHooked && resolve_unique_signature("area_label_maker",
+                lift) &&
+            hook("lift_label_maker", lift, &hooked_make_lift_label, g_originalMakeLiftLabel);
+        const bool hubs = lifts && resolve_unique_signature("area_label_maker",
                 "40 55 53 56 57 41 54 41 56 41 57 48 8D 6C 24 D0 48 81 EC 30 01 00 00 "
                 "48 8B 99 C0 02 00 00 48 8B F9 45 33 E4 33 C9 4C 89 65 70 4D 8B F0 48 8B F2 E8",
-                g_codeSpans, g_moduleBase, area)) {
-            g_makeAreaLabelAddress = reinterpret_cast<void*>(area);
-            m_areaLabelHookCreated = MH_CreateHook(g_makeAreaLabelAddress,
-                reinterpret_cast<void*>(&hooked_make_area_label),
-                reinterpret_cast<void**>(&g_originalMakeAreaLabel)) == MH_OK;
-            m_areaLabelHooked = m_areaLabelHookCreated &&
-                                MH_EnableHook(g_makeAreaLabelAddress) == MH_OK;
-        }
+                area) &&
+            hook("area_label_maker", area, &hooked_make_hub_label, g_originalMakeHubLabel);
         const auto state = [](bool ok) { return ok ? "ready" : "unavailable"; };
-        write_status(std::string("Map information: lift times=") +
-                     state(m_liftLabelHooked && g_hourText && g_info.liftsReady) +
-                     ", hub symbols and signs=" + state(m_areaLabelHooked && g_info.buildingsReady) +
-                     ", altitude markers=" + state(g_peakMarkerReturn != 0) +
-                     ", run totals=" + state(g_distanceText && g_info.legendRows));
+        write_status(std::string("Map information: lift times ") +
+                     state(lifts && g_hourText && g_info.liftsReady) +
+                     ", hub symbols and signs " + state(hubs && g_info.buildingsReady) +
+                     ", altitudes " + state(g_peakMarkerReturn != 0) +
+                     ", run totals " + state(g_distanceText && g_info.legendRows));
     }
 
-    // Called after this mod's own Lua script (Scripts/main.lua) has started.
-    void on_lua_start(RC::LuaMadeSimple::Lua& lua,
-                      RC::LuaMadeSimple::Lua& main_lua,
-                      RC::LuaMadeSimple::Lua& async_lua,
-                      RC::LuaMadeSimple::Lua* hook_lua) override {
-        lua.register_function("ResortMapViewTweaks_StyleSpinner", &lua_style_spinner);
-        main_lua.register_function("ResortMapViewTweaks_StyleSpinner", &lua_style_spinner);
-        async_lua.register_function("ResortMapViewTweaks_StyleSpinner", &lua_style_spinner);
-        if (hook_lua)
-            hook_lua->register_function("ResortMapViewTweaks_StyleSpinner", &lua_style_spinner);
-        write_status("Lua bridge registered: ResortMapViewTweaks_StyleSpinner");
-    }
-
-    ~ResortMapViewTweaks() override {
-        for (auto* target : m_viewHooks) {
-            MH_DisableHook(target);
-            MH_RemoveHook(target);
-        }
-        if (m_areaLabelHooked) MH_DisableHook(g_makeAreaLabelAddress);
-        if (m_areaLabelHookCreated) MH_RemoveHook(g_makeAreaLabelAddress);
-        if (m_liftLabelHooked) MH_DisableHook(g_makeLiftLabelAddress);
-        if (m_liftLabelHookCreated) MH_RemoveHook(g_makeLiftLabelAddress);
-        if (m_highlightHooked) MH_DisableHook(g_highlightLegendAddress);
-        if (m_highlightHookCreated) MH_RemoveHook(g_highlightLegendAddress);
-        if (m_legendHooked) MH_DisableHook(g_buildLegendAddress);
-        if (m_legendHookCreated) MH_RemoveHook(g_buildLegendAddress);
-        if (m_layerHooked) MH_DisableHook(g_paintStrokeLayerAddress);
-        if (m_layerHookCreated) MH_RemoveHook(g_paintStrokeLayerAddress);
-        if (m_trianglesHooked) MH_DisableHook(g_makeTrianglesAddress);
-        if (m_trianglesHookCreated) MH_RemoveHook(g_makeTrianglesAddress);
-        if (m_symbolHooked) MH_DisableHook(g_paintSymbolAddress);
-        if (m_symbolHookCreated) MH_RemoveHook(g_paintSymbolAddress);
-        if (m_cameraHooked) MH_DisableHook(g_updateMapCameraAddress);
-        if (m_cameraHookCreated) MH_RemoveHook(g_updateMapCameraAddress);
-        if (m_addLabelHooked) MH_DisableHook(g_addMapLabelAddress);
-        if (m_addLabelHookCreated) MH_RemoveHook(g_addMapLabelAddress);
-        if (m_rebuildHooked) MH_DisableHook(g_fullMapRebuildAddress);
-        if (m_rebuildHookCreated) MH_RemoveHook(g_fullMapRebuildAddress);
-        if (m_labelHooked) MH_DisableHook(g_installMapStrokesAddress);
-        if (m_labelHookCreated) MH_RemoveHook(g_installMapStrokesAddress);
-        if (m_paintHooked) MH_DisableHook(g_paintLineAddress);
-        if (m_paintHookCreated) MH_RemoveHook(g_paintLineAddress);
-        if (m_hooked) MH_DisableHook(g_hookAddress);
-        if (m_hookCreated) MH_RemoveHook(g_hookAddress);
-        if (m_minhookReady) MH_Uninitialize();
-    }
-
-private:
-    std::vector<void*> m_viewHooks;
-    bool m_areaLabelHookCreated = false;
-    bool m_areaLabelHooked = false;
-    bool m_liftLabelHookCreated = false;
-    bool m_liftLabelHooked = false;
-    bool m_highlightHookCreated = false;
-    bool m_highlightHooked = false;
-    bool m_legendHookCreated = false;
-    bool m_legendHooked = false;
-    bool m_trianglesHookCreated = false;
-    bool m_trianglesHooked = false;
-    bool m_layerHookCreated = false;
-    bool m_layerHooked = false;
-    bool m_symbolHookCreated = false;
-    bool m_symbolHooked = false;
-    bool m_cameraHookCreated = false;
-    bool m_cameraHooked = false;
-    bool m_addLabelHookCreated = false;
-    bool m_addLabelHooked = false;
-    bool m_rebuildHookCreated = false;
-    bool m_rebuildHooked = false;
-    bool m_labelHookCreated = false;
-    bool m_labelHooked = false;
-    bool m_paintHookCreated = false;
-    bool m_paintHooked = false;
+    std::vector<void*> m_hooks; // the hooked functions, in the order they were hooked
     bool m_minhookReady = false;
-    bool m_hookCreated = false;
-    bool m_hooked = false;
 };
 
 extern "C" {
