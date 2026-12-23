@@ -24,6 +24,7 @@ Screenshot of a resort using the 'Painted Map' preset.
 - **Information:** lift closing times, symbols for what is at each hub, and the number and length of runs at each difficulty.
 - **Four views:** North, East, South and West. The game only offers the sides it thinks your runs face.
 - **Less clutter:** lines, names and terrain parks behind a mountain are left out.
+- **Screenshot mode:** clear the map in three steps with the Hide UI button or the H key.
 - **In-game settings** under Settings -> Interface, from the title screen and during a game.
 
 ## Installation
@@ -115,6 +116,8 @@ Except with the Default preset, hubs with a ticket office have a dark sign with 
 Except with the Default preset, you can tilt the map camera by dragging with the right mouse button: up to look flatter, towards the tops of the slopes, and down to look more steeply down. Each view starts at the game's angle, and the tilt goes back to it when you change view.
 
 Except with the Default preset, there is a distance slider in the top right corner of the map. Move it left to hide trails, lifts, bowls, terrain parks and names from the far side of the resort forwards; lines and areas fade out where the limit is. It goes by how deep into the resort something is, seen from the current side, so zooming and moving the map do not change what shows. It is back at All each time you open the map.
+
+Except with the Default preset, the **Hide UI** button in the top right corner, or the H key, clears the map for a screenshot in three steps. The first hides the controls in that corner and leaves a plainer legend without the rows for busy lines, the second hides the title and the legend, and the third hides all names and signs as well. The next press brings everything back, and so does changing view or opening the map again. While something is hidden, point at the top right corner to use the controls there. The key is always H, even if you give the game's own Hide UI action another key. The game's **Hide labels** button is left out of the legend, but its key (X by default) still works.
 
 Except with the Default preset, the map always has four views: North, East, South and West. It opens on the view the game would have chosen, and the game's camera rotation keys (Q and E by default) go round all four in either direction. The views the game makes itself keep its camera angle. The others look straight from their side and take in the whole resort, and name the trails and lifts that can be seen from there.
 

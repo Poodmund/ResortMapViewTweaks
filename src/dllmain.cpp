@@ -3166,15 +3166,18 @@ struct WayDownPart {
             return at >= range.first - 100.0 && at <= range.second + 100.0; }); // within 1 m
     }
 };
+struct WayEnd {
+    std::wstring name;   // the hub it goes to
+    double length = 0.0; // centimetres
+    int hardest = 0;     // 0 green, 1 blue, 2 red, 3 black
+    bool closed = false; // some of it is
+};
 struct WayDown {
     bool active = false;
     std::uintptr_t mapWidget = 0, layer = 0;
     std::int32_t start = -1, goal = -1; // hubs
-    std::wstring goalName;
-    double length = 0.0;                // centimetres
-    int hardest = 0;                    // 0 green, 1 blue, 2 red, 3 black
-    bool closed = false;                // some of it is
-    std::size_t choice = 0, choices = 1; // there may be a way to several hubs
+    std::vector<WayEnd> ends;           // there may be a way to several hubs
+    std::size_t choice = 0;             // the one that is lit
     std::unordered_map<std::int32_t, WayDownPart> parts; // by source-record index
 } g_wayDown;
 // Which of the ways from a hub is shown. They take turns while the mouse is on it.
@@ -3820,7 +3823,8 @@ using MakeLegendSampleFn = std::uintptr_t(__fastcall*)(std::uintptr_t mapWidget,
 MakeLegendSampleFn g_makeLegendSample = nullptr;
 constexpr std::size_t kLegendRowCountOffset = 0x508, kHoveredLegendRowOffset = 0x510;
 constexpr std::size_t kLegendSourceOffset = 0x578; // weak pointer to the trail records
-constexpr std::uint8_t kTerrainParkRow = 3;
+// What the game's legend rows are for: 0 is a difficulty, 1 the lifts.
+constexpr std::uint8_t kClosedRow = 2, kTerrainParkRow = 3, kBusyRow = 4, kVeryBusyRow = 5;
 std::unordered_map<std::int32_t, LegendSample> g_legendRows; // by position in the game's list
 
 using HighlightLegendFn = void(__fastcall*)(std::uintptr_t mapWidget);
@@ -3835,12 +3839,15 @@ bool g_hubTargetReadable = false;
 
 void update_legend_totals(std::uintptr_t mapWidget);
 bool highlight_way_down(std::uintptr_t mapWidget);
+void order_legend_rows(std::uintptr_t mapWidget, std::int32_t gameRows, const std::vector<LegendSample>& own);
+void forget_hidden_rows();
 
 void __fastcall hooked_build_legend(std::uintptr_t mapWidget) {
     reload_visual_settings_if_changed();
     g_legendSamples.clear();
     g_legendRows.clear();
     g_bowlColours.clear();
+    forget_hidden_rows();
     g_originalBuildLegend(mapWidget);
     update_legend_totals(mapWidget);
     std::vector<std::pair<LegendSample, const wchar_t*>> rows;
@@ -3852,6 +3859,7 @@ void __fastcall hooked_build_legend(std::uintptr_t mapWidget) {
     // The game leaves the list empty if there is no legend to fill.
     if (!read_at(mapWidget + kLegendRowCountOffset, before) || before <= 0 || before > 64) return;
     int added = 0;
+    std::vector<LegendSample> own;
     for (const auto& [kind, name] : rows) {
         std::array<std::byte, 72> stroke{}; // no points: the game adds no line
         ArrayHeader areas{};
@@ -3860,6 +3868,7 @@ void __fastcall hooked_build_legend(std::uintptr_t mapWidget) {
         const RC::Unreal::FText label(name);
         g_addLegendRow(mapWidget, sample, &label, kTerrainParkRow, 0);
         g_legendSamples[sample] = kind;
+        own.push_back(kind);
         std::int32_t now = 0;
         if (!read_at(mapWidget + kLegendRowCountOffset, now) || now != before + added + 1) break;
         if (g_originalHighlightLegend) {
@@ -3870,6 +3879,7 @@ void __fastcall hooked_build_legend(std::uintptr_t mapWidget) {
         // so take the row off the game's list, which is only used for that.
         safe_copy(reinterpret_cast<void*>(mapWidget + kLegendRowCountOffset), &before, sizeof(before));
     }
+    order_legend_rows(mapWidget, before, own);
     if (g_legendPasses.fetch_add(1) < 4)
         write_status("LEGEND: game_rows=" + std::to_string(before) +
                      " added=" + std::to_string(added) + "/" + std::to_string(rows.size()));
@@ -4757,8 +4767,8 @@ void remove_hub_sign(RC::Unreal::UObject* label) {
     ++g_signsRemoved;
 }
 
-void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& color, bool outline,
-                  int& changed, int depth = 0);
+void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& fill,
+                  const std::array<float, 4>* edge, int& changed, int depth = 0);
 
 // The sign in the dark colour with light texts, so that it goes with the lift names.
 void darken_hub_sign(RC::Unreal::UObject* label) {
@@ -4770,7 +4780,7 @@ void darken_hub_sign(RC::Unreal::UObject* label) {
     brush[g_layout.brushTintRule] = std::byte{0}; // ESlateColorStylingMode::UseColor_Specified
     label->ProcessEvent(g_borderSetBrushFn, brush.data());
     int changed = 0;
-    colour_texts(label, g_lightColor, false, changed);
+    colour_texts(label, g_lightColor, nullptr, changed);
 }
 
 void add_facility_symbols(RC::Unreal::UObject* label, const Guid& id, bool onSign);
@@ -5332,16 +5342,18 @@ bool find_way_down(std::size_t start, std::size_t choice) {
     if (g_wayDown.parts.empty()) return false;
     g_wayDown.start = static_cast<std::int32_t>(start);
     g_wayDown.goal = static_cast<std::int32_t>(goal);
-    g_wayDown.choices = std::max<std::size_t>(goals.size(), 1);
-    g_wayDown.choice = choice % g_wayDown.choices;
-    g_wayDown.goalName = network.hubs[goal].shownName;
-    g_wayDown.closed = cost[goal][0] > 0.0;
-    g_wayDown.length = 0.0;
-    g_wayDown.hardest = 0;
-    for (int level = 0; level < 4; ++level) {
-        const double length = cost[goal][static_cast<std::size_t>(4 - level)];
-        g_wayDown.length += length;
-        if (length > 0.0) g_wayDown.hardest = level;
+    if (goals.empty()) goals.push_back(goal);
+    g_wayDown.choice = choice % goals.size();
+    g_wayDown.ends.clear();
+    for (const std::size_t to : goals) {
+        WayEnd end{network.hubs[to].shownName};
+        end.closed = cost[to][0] > 0.0;
+        for (int level = 0; level < 4; ++level) {
+            const double length = cost[to][static_cast<std::size_t>(4 - level)];
+            end.length += length;
+            if (length > 0.0) end.hardest = level;
+        }
+        g_wayDown.ends.push_back(std::move(end));
     }
     static std::atomic<unsigned int> reports{0};
     if (reports.fetch_add(1) < 80) {
@@ -5352,7 +5364,7 @@ bool find_way_down(std::size_t start, std::size_t choice) {
         write_status("WAY DOWN: " + network.hubs[start].name + " -> " + network.hubs[goal].name +
                      " green=" + metres(c[4]) + " blue=" + metres(c[3]) + " red=" + metres(c[2]) +
                      " black=" + metres(c[1]) + " closed=" + metres(c[0]) + " way=" + std::to_string(g_wayDown.choice + 1) + "/" +
-                     std::to_string(g_wayDown.choices) + " trails(index:level)=" + way);
+                     std::to_string(g_wayDown.ends.size()) + " trails(index:level)=" + way);
     }
     return true;
 }
@@ -5431,15 +5443,16 @@ bool highlight_way_down(std::uintptr_t mapWidget) {
 }
 
 // --- Trail names in their trail's colour --------------------------------------
-void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& color, bool outline,
-                  int& changed, int depth) {
+// Without an edge colour, the texts keep the one they have.
+void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& fill,
+                  const std::array<float, 4>* edge, int& changed, int depth) {
     if (!widget || depth > 6) return;
     if (widget->IsA(g_textBlockClass)) {
         std::vector<std::byte> font;
         if (!copy_text_font(widget, font)) return;
-        if (outline)
-            std::memcpy(font.data() + g_layout.fontOutlineColor, color.data(), sizeof(float) * 4);
-        set_text_style(widget, font, outline ? g_lightColor : color);
+        if (edge)
+            std::memcpy(font.data() + g_layout.fontOutlineColor, edge->data(), sizeof(float) * 4);
+        set_text_style(widget, font, fill);
         ++changed;
         return;
     }
@@ -5449,7 +5462,7 @@ void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& color
     for (int i = 0; i < count && i < 16; ++i) {
         GetPanelChildParams child{i, 0, nullptr};
         widget->ProcessEvent(g_getChildAtFn, &child);
-        if (child.result) colour_texts(child.result, color, outline, changed, depth + 1);
+        if (child.result) colour_texts(child.result, fill, edge, changed, depth + 1);
     }
 }
 
@@ -5485,7 +5498,8 @@ void colour_trail_names(std::uintptr_t mapWidget) {
         // Inverted bowl names keep light letters and take a coloured outline.
         const bool outline = g_textStyle == TextStyle::Inverted && index_is_replaced_bowl(item.index);
         ++names;
-        colour_texts(child->second, colour->second, outline, changed);
+        const auto &fill = outline ? g_lightColor : colour->second, &edge = outline ? colour->second : g_lightColor;
+        colour_texts(child->second, fill, &edge, changed);
     }
     if (g_colourPasses.fetch_add(1) < 4)
         write_status("COLOUR: trail_names=" + std::to_string(names) +
@@ -5942,6 +5956,8 @@ void hide_covered_labels(std::uintptr_t mapWidget);
 void hide_covered_places(std::uintptr_t mapWidget);
 void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 void read_resort_ground(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
+bool update_clean_view(std::uintptr_t mapWidget);
+bool clean_view_hides_names();
 bool update_distance_slider(std::uintptr_t mapWidget);
 void update_way_panel(std::uintptr_t mapWidget);
 void put_back_labels(std::uintptr_t mapWidget);
@@ -5954,7 +5970,8 @@ void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSe
     project_way_down(mapWidget);
     update_map_look(mapWidget, deltaSeconds);
     update_map_tilt(mapWidget);
-    const bool slid = update_distance_slider(mapWidget);
+    const bool cleaned = update_clean_view(mapWidget); // before the slider, which notes that the map is open
+    const bool slid = update_distance_slider(mapWidget) || cleaned;
     update_way_panel(mapWidget);
     if (slid) {
         update_line_facing(mapWidget);
@@ -5971,7 +5988,7 @@ void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSe
         std::uint8_t visibility = kCollapsed;
         g_nameGapsShown = read_at(mapWidget + kMapLabelCanvasOffset, canvas) && canvas &&
             read_at(canvas + g_along.visibilityOffset, visibility) &&
-            visibility != kCollapsed && visibility != kHidden;
+            visibility != kCollapsed && visibility != kHidden && !clean_view_hides_names();
         if (moved) update_along_labels(mapWidget, false, false);
     }
     if (moved) hide_covered_places(mapWidget);
@@ -7256,6 +7273,8 @@ struct DistanceSlider {
     GroundObject panel;
     RC::Unreal::UObject *slider = nullptr, *text = nullptr; // inside the panel
     RC::Unreal::UObject *sun = nullptr, *sunText = nullptr; // the button, if there is one
+    RC::Unreal::UObject *hide = nullptr, *hideText = nullptr; // the "Hide UI" button, likewise
+    bool hideClicked = false; // changes with every click
     bool sunShown = true;
     bool afternoon = false;   // the sun of the Painted look; kept until the game is closed
     float value = 1.f;        // 1 = everything
@@ -7346,51 +7365,132 @@ std::wstring slider_caption() {
 
 const wchar_t* sun_caption() { return g_slider.afternoon ? L"Sun: Afternoon" : L"Sun: Morning"; }
 
-// A button that changes the sun of the Painted look between morning and afternoon. It
-// is a tick box that looks like a button, as that remembers being clicked. The map
-// works without it, so nothing is lost if it cannot be made.
-RC::Unreal::UObject* add_sun_button(RC::Unreal::UObject* column, RC::Unreal::UObject* like,
-                                    const std::vector<std::byte>& font) {
+// A button in a box of the slider's panel. It is a tick box that looks like a button, as
+// that remembers being clicked. The map works without it, so nothing is lost if it cannot
+// be made. Returns the button and its slot.
+std::pair<RC::Unreal::UObject*, RC::Unreal::UObject*> add_map_button(
+    RC::Unreal::UObject* box, RC::Unreal::UObject* like, const std::vector<std::byte>& font,
+    const wchar_t* caption, bool checked) {
     using RC::Unreal::UObjectGlobals::StaticFindObject;
     auto* styleType = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, STR("/Script/SlateCore.CheckBoxStyle"));
     auto* kind = styleType ? styleType->GetPropertyByNameInChain(STR("CheckBoxType")) : nullptr;
     auto* inside = styleType ? styleType->GetPropertyByNameInChain(STR("Padding")) : nullptr;
     auto* setChecked = slider_function(L"/Script/UMG.CheckBox:SetIsChecked", 1);
-    auto* setPadding = slider_function(L"/Script/UMG.VerticalBoxSlot:SetPadding", sizeof(MarginParam));
     if (!kind || kind->GetSize() != 1 || !inside || inside->GetSize() != sizeof(MarginParam) || !setChecked ||
-        !setPadding || !slider_function(L"/Script/UMG.CheckBox:IsChecked", 1)) return nullptr;
+        !slider_function(L"/Script/UMG.CheckBox:IsChecked", 1)) return {};
     auto* button = create_plate_widget(
-        StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, STR("/Script/UMG.CheckBox")), column);
+        StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, STR("/Script/UMG.CheckBox")), box);
     auto* style = button ? button->GetValuePtrByPropertyNameInChain<std::byte>(STR("WidgetStyle")) : nullptr;
     auto* across = button ? button->GetValuePtrByPropertyNameInChain<std::uint8_t>(STR("HorizontalAlignment")) : nullptr;
-    if (!style || !across) return nullptr;
+    if (!style || !across) return {};
     const std::pair<const wchar_t*, float> looks[] = {
         {STR("UncheckedImage"), 1.f}, {STR("UncheckedHoveredImage"), 0.85f}, {STR("UncheckedPressedImage"), 0.7f},
         {STR("CheckedImage"), 1.f}, {STR("CheckedHoveredImage"), 0.85f}, {STR("CheckedPressedImage"), 0.7f}};
     for (const auto& [name, strength] : looks)
-        if (!shape_style(style, styleType, name, 8.f, strength)) return nullptr;
+        if (!shape_style(style, styleType, name, 8.f, strength)) return {};
     const MarginParam room{8.f, 2.f, 8.f, 2.f};
     std::memcpy(style + inside->GetOffset_Internal(), &room, sizeof(room));
     style[kind->GetOffset_Internal()] = std::byte{1}; // ESlateCheckBoxType::ToggleButton
     *across = kAlignCentre;
     // Clicking it must not take the keyboard away from the map.
     if (auto* focus = ground_flag(button, STR("IsFocusable"))) focus->SetPropertyValueInContainer(button, false);
-    bool checked = g_slider.afternoon;
     button->ProcessEvent(setChecked, &checked);
 
-    if (!add_text(button, like, font, font_height(font), 1.f, sun_caption())) return nullptr;
+    if (!add_text(button, like, font, font_height(font), 1.f, caption)) return {};
     auto* text = child_at(button, 0);
     const auto* colour = text ? text->GetValuePtrByPropertyNameInChain<void>(STR("ColorAndOpacity")) : nullptr;
     SlateColorParam tint{};
-    if (!colour || !safe_copy(&tint, colour, sizeof(tint))) return nullptr;
+    if (!colour || !safe_copy(&tint, colour, sizeof(tint))) return {};
     tint.r = g_lightColor[0]; tint.g = g_lightColor[1]; tint.b = g_lightColor[2]; tint.a = 1.f;
     text->ProcessEvent(g_setColorFn, &tint);
     CanvasAddChildParams child{button, nullptr};
-    column->ProcessEvent(g_info.addChild, &child);
-    if (!child.result) return nullptr;
+    box->ProcessEvent(g_info.addChild, &child);
+    if (!child.result) return {};
+    return {button, child.result};
+}
+
+void space_above(RC::Unreal::UObject* slot) {
+    static auto* setPadding = slider_function(L"/Script/UMG.VerticalBoxSlot:SetPadding", sizeof(MarginParam));
     MarginParam above{0.f, 6.f, 0.f, 0.f};
-    child.result->ProcessEvent(setPadding, &above);
+    if (setPadding) slot->ProcessEvent(setPadding, &above);
+}
+
+// Changes the sun of the Painted look between morning and afternoon.
+RC::Unreal::UObject* add_sun_button(RC::Unreal::UObject* column, RC::Unreal::UObject* like,
+                                    const std::vector<std::byte>& font) {
+    const auto [button, slot] = add_map_button(column, like, font, sun_caption(), g_slider.afternoon);
+    if (slot) space_above(slot);
     return button;
+}
+
+// The first border with a text in it, such as the game's picture of a key.
+RC::Unreal::UObject* find_plaque(RC::Unreal::UObject* widget, int depth = 0) {
+    if (!widget || depth > 6 || !widget->IsA(g_panelWidgetClass)) return nullptr;
+    if (widget->IsA(g_borderClass) && find_text(widget, false)) return widget;
+    for (std::int32_t i = 0; i < std::min(child_count(widget), 16); ++i)
+        if (auto* found = find_plaque(child_at(widget, i), depth + 1)) return found;
+    return nullptr;
+}
+
+std::wstring hide_caption(int stage);
+
+// "Hide UI" and a picture of its key, H, like the game's Q / E in the legend.
+RC::Unreal::UObject* add_hide_button(RC::Unreal::UObject* column, RC::Unreal::UObject* like,
+                                     const std::vector<std::byte>& font, RC::Unreal::UObject* keyHint) {
+    struct SlotSize { float value; std::uint8_t rule; std::uint8_t pad[3]; };
+    auto* row = create_plate_widget(g_info.rowClass, column);
+    if (!row) return nullptr;
+    const auto [button, slot] = add_map_button(row, like, font, hide_caption(0).c_str(), false);
+    if (!button) return nullptr;
+    SlotSize fill{1.f, 1, {}};
+    std::uint8_t centre = kAlignCentre;
+    slot->ProcessEvent(g_info.sizeInRow, &fill);
+    slot->ProcessEvent(g_info.centreInRow, &centre);
+
+    auto* original = find_plaque(keyHint);
+    auto* originalText = find_text(original, false);
+    std::vector<std::byte> look(g_layout.brushSize), keyFont;
+    const auto* brush = original ? original->GetValuePtrByPropertyNameInChain<void>(STR("Background")) : nullptr;
+    RC::Unreal::UObject* keySlot = nullptr;
+    if (brush && originalText && safe_copy(look.data(), brush, look.size()) && copy_text_font(originalText, keyFont)) {
+        auto* key = create_plate_widget(g_borderClass, row);
+        if (!key) return nullptr;
+        key->ProcessEvent(g_borderSetBrushFn, look.data());
+        const auto* from = original->GetValuePtrByPropertyNameInChain<LinearColorParam>(STR("BrushColor"));
+        auto* to = key->GetValuePtrByPropertyNameInChain<LinearColorParam>(STR("BrushColor"));
+        if (from && to) *to = *from; // not drawn yet
+        MarginParam padding{8.f, 2.f, 8.f, 2.f};
+        if (const auto* own = original->GetValuePtrByPropertyNameInChain<MarginParam>(STR("Padding"))) padding = *own;
+        key->ProcessEvent(g_borderSetPaddingFn, &padding);
+        const float height = font_height(keyFont);
+        if (!add_text(key, originalText, keyFont, height, 1.f, L"H")) return nullptr;
+        CanvasAddChildParams child{key, nullptr};
+        row->ProcessEvent(g_info.addChild, &child);
+        keySlot = child.result;
+    } else {
+        write_status("WARNING: The game's picture of a key was not found; H is shown as text.");
+        keySlot = add_text(row, like, font, font_height(font), 1.f, L"H");
+    }
+    if (!keySlot) return nullptr;
+    MarginParam left{8.f, 0.f, 0.f, 0.f};
+    keySlot->ProcessEvent(g_info.centreInRow, &centre);
+    keySlot->ProcessEvent(g_info.padInRow, &left);
+    CanvasAddChildParams add{row, nullptr};
+    column->ProcessEvent(g_info.addChild, &add);
+    if (!add.result) return nullptr;
+    space_above(add.result);
+    return button;
+}
+
+constexpr double kSliderPanelWidth = 220.0; // for "Show UI (4 of 4)" and its key
+
+// The stages count like the legend's "West face (4 of 4)": 1 is with everything there.
+std::wstring hide_caption(int stage) {
+    return (stage == 3 ? L"Show UI (" : L"Hide UI (") + std::to_wstring(stage + 1) + L" of 4)";
+}
+
+double slider_panel_height() {
+    return 54.0 + (g_slider.sun && g_slider.sunShown ? 34.0 : 0.0) + (g_slider.hide ? 34.0 : 0.0);
 }
 
 // The button is only for the Painted look, which has a sun of its own.
@@ -7402,10 +7502,10 @@ void update_sun_button() {
         RC::Unreal::UObject* slot = nullptr;
         if (!read_at(reinterpret_cast<std::uintptr_t>(g_slider.panel.object) + g_layout.widgetSlot, slot) ||
             !slot || !slot->IsA(g_canvasSlotClass)) return;
-        Vector2D area{200.0, show ? 88.0 : 54.0};
+        g_slider.sunShown = show;
+        Vector2D area{kSliderPanelWidth, slider_panel_height()};
         slot->ProcessEvent(size, &area);
         set_widget_visibility(g_slider.sun, show ? std::uint8_t{0} : kCollapsed);
-        g_slider.sunShown = show;
     }
     if (!g_slider.sunShown) return;
     bool checked = g_slider.afternoon;
@@ -7462,13 +7562,20 @@ bool create_distance_slider(std::uintptr_t mapWidget) {
     if (!child.result) return false;
     auto* sun = add_sun_button(column, like, font);
     if (!sun) write_status("WARNING: The sun button could not be added to the map.");
+    auto* hide = add_hide_button(column, like, font, part(STR("KbmFaceHint")));
+    if (!hide) write_status("WARNING: The Hide UI button could not be added to the map.");
+    g_slider.sun = sun;
+    g_slider.sunShown = true;
+    g_slider.hide = hide;
+    g_slider.hideText = hide ? child_at(hide, 0) : nullptr;
+    g_slider.hideClicked = false;
     if (!set_content_checked(panel, g_borderSetContentFn, column)) return false;
 
     CanvasAddChildParams add{panel, nullptr};
     canvas->ProcessEvent(g_info.addChild, &add);
     if (!add.result || !add.result->IsA(g_canvasSlotClass)) return false;
     std::array<double, 4> corner{1.0, 0.0, 1.0, 0.0}; // the top right
-    Vector2D by{1.0, 0.0}, position{-24.0, 24.0}, area{200.0, sun ? 88.0 : 54.0};
+    Vector2D by{1.0, 0.0}, position{-24.0, 24.0}, area{kSliderPanelWidth, slider_panel_height()};
     std::int32_t above = 5;
     add.result->ProcessEvent(anchors, corner.data());
     add.result->ProcessEvent(alignment, &by);
@@ -7479,9 +7586,7 @@ bool create_distance_slider(std::uintptr_t mapWidget) {
     g_slider.panel = ground_object(panel);
     g_slider.slider = slider;
     g_slider.text = child_at(column, 0);
-    g_slider.sun = sun;
     g_slider.sunText = sun ? child_at(sun, 0) : nullptr;
-    g_slider.sunShown = true;
     g_slider.collapsed = false;
     write_status("SLIDER: added to the map");
     return true;
@@ -7528,6 +7633,205 @@ bool update_distance_slider(std::uintptr_t mapWidget) {
     return true;
 }
 
+// H, the game's own key for hiding its interface, does nothing on the map. Here it, or a
+// button below the slider, hides more of the map's panels each time for a clean picture.
+struct CleanView {
+    std::uintptr_t map = 0;
+    int stage = 0; // 1: only the title and a plainer legend, 2: no panels, 3: no names either
+    bool keyDown = false, namesFaded = false, atCorner = false;
+    std::unordered_map<RC::Unreal::UObject*, std::uint8_t> hidden; // with their own visibility
+    std::wstring face, shortFace; // the legend's "West face (4 of 4)", and without the number
+} g_cleanView;
+
+// Legend rows the mouse must not find. The game looks for it where a row was last drawn,
+// even if the row is hidden since, but passes over a row whose weak pointer is empty.
+struct HiddenRow { std::uint64_t pointer; RC::Unreal::UObject* widget; };
+std::unordered_map<std::int32_t, HiddenRow> g_hiddenRows; // by position in the game's list
+void forget_hidden_rows() { g_hiddenRows.clear(); }       // the game has made new ones
+
+// Put this mod's rows beside the game's that they go with: how trails are drawn, then
+// areas, then waiting times. Only the widgets move; the game's list keeps its order.
+void order_legend_rows(std::uintptr_t mapWidget, std::int32_t gameRows, const std::vector<LegendSample>& own) {
+    static auto* setPadding = slider_function(L"/Script/UMG.VerticalBoxSlot:SetPadding", sizeof(MarginParam));
+    static auto* setAcross = slider_function(L"/Script/UMG.VerticalBoxSlot:SetHorizontalAlignment", 1);
+    static auto* setDown = slider_function(L"/Script/UMG.VerticalBoxSlot:SetVerticalAlignment", 1);
+    ArrayHeader records{};
+    RC::Unreal::UObject* list = nullptr;
+    if (map_left_alone() || own.empty() || !setPadding || !setAcross || !setDown || !g_info.addChild ||
+        !g_info.legendRows || !read_at(mapWidget + g_info.legendRows, list) || !list ||
+        !read_at(mapWidget + kLegendRowCountOffset - 8, records) || !records.data || records.num < gameRows ||
+        child_count(list) != gameRows + static_cast<std::int32_t>(own.size())) return;
+    std::vector<std::pair<int, RC::Unreal::UObject*>> rows; // place, row
+    for (std::int32_t i = 0; i < gameRows; ++i) {
+        std::uint8_t kind = 0xFF;
+        auto* row = child_at(list, i);
+        if (!row || !read_at(records.data + static_cast<std::uintptr_t>(i) * 12 + 8, kind)) return;
+        if (kind > kClosedRow) rows.emplace_back(kind == kTerrainParkRow ? 1 : 3, row);
+    }
+    for (std::size_t i = 0; i < own.size(); ++i) {
+        auto* row = child_at(list, gameRows + static_cast<std::int32_t>(i));
+        if (!row) return;
+        rows.emplace_back(own[i] == LegendSample::Bowl ? 2 : 0, row);
+    }
+    std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [place, row] : rows) {
+        RC::Unreal::UObject* slot = nullptr;
+        MarginParam padding{};
+        std::uint8_t across = 0, down = 0;
+        bool known = false;
+        if (read_at(reinterpret_cast<std::uintptr_t>(row) + g_layout.widgetSlot, slot) && slot) {
+            const auto* oldPadding = slot->GetValuePtrByPropertyNameInChain<MarginParam>(STR("Padding"));
+            const auto* oldAcross = slot->GetValuePtrByPropertyNameInChain<std::uint8_t>(STR("HorizontalAlignment"));
+            const auto* oldDown = slot->GetValuePtrByPropertyNameInChain<std::uint8_t>(STR("VerticalAlignment"));
+            if (oldPadding && oldAcross && oldDown) {
+                padding = *oldPadding; across = *oldAcross; down = *oldDown;
+                known = true;
+            }
+        }
+        CanvasAddChildParams add{row, nullptr}; // takes it from where it was to the end
+        list->ProcessEvent(g_info.addChild, &add);
+        if (!add.result || !known) continue;
+        add.result->ProcessEvent(setPadding, &padding);
+        add.result->ProcessEvent(setAcross, &across);
+        add.result->ProcessEvent(setDown, &down);
+    }
+}
+
+bool clean_view_hides_names() { return g_cleanView.namesFaded; }
+bool game_has_focus();
+
+// Whether the mouse is on the slider's panel, or where it would be.
+bool mouse_at_corner(std::uintptr_t mapWidget) {
+    constexpr double kEdge = 24.0, kAround = 60.0;
+    POINT mouse{};
+    RECT area{};
+    const HWND window = GetForegroundWindow();
+    const auto screen = map_viewport(mapWidget);
+    if (!screen || !window || !game_has_focus() || !GetCursorPos(&mouse) || !ScreenToClient(window, &mouse) ||
+        !GetClientRect(window, &area) || area.right < 1 || area.bottom < 1) return false;
+    const double x = screen->right * mouse.x / area.right, y = screen->bottom * mouse.y / area.bottom;
+    return x >= screen->right - kEdge - kSliderPanelWidth - kAround && x <= screen->right && y >= 0.0 &&
+           y <= kEdge + slider_panel_height() + kAround;
+}
+
+// The legend's line with the side the resort is seen from. The keys are beside it.
+RC::Unreal::UObject* find_face_text(RC::Unreal::UObject* keyHint, std::wstring& line) {
+    auto* widget = keyHint;
+    for (int i = 0; widget && i < 3; ++i) {
+        RC::Unreal::UObject* parent = nullptr;
+        widget->ProcessEvent(g_getParentFn, &parent);
+        widget = parent;
+        auto* text = find_text(widget, false);
+        const auto* value = text ? text->GetValuePtrByPropertyNameInChain<RC::Unreal::FText>(STR("Text")) : nullptr;
+        if (!value) continue;
+        line = value->ToString();
+        if (text != find_text(keyHint, false)) return text;
+    }
+    return nullptr;
+}
+
+// Every frame while the map is open. True if there is more or less room for names.
+bool update_clean_view(std::uintptr_t mapWidget) {
+    static auto* isChecked = slider_function(L"/Script/UMG.CheckBox:IsChecked", 1);
+    auto& view = g_cleanView;
+    const bool opened = g_slider.idleTicks >= 11;
+    if (mapWidget != view.map) view = {mapWidget};
+    auto* corner = distance_slider_panel(mapWidget);
+    const bool down = (GetAsyncKeyState('H') & 0x8000) && game_has_focus();
+    bool pressed = down && !view.keyDown;
+    view.keyDown = down;
+    if (corner && g_slider.hide && isChecked) {
+        bool clicked = g_slider.hideClicked;
+        g_slider.hide->ProcessEvent(isChecked, &clicked);
+        pressed = pressed || clicked != g_slider.hideClicked;
+        g_slider.hideClicked = clicked;
+    }
+    const int before = view.stage;
+    if (opened || map_left_alone()) view.stage = 0; // everything is there when the map opens
+    else if (pressed) view.stage = (view.stage + 1) % 4;
+
+    auto* widget = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
+    const auto part = [&](const wchar_t* name) -> RC::Unreal::UObject* {
+        auto* held = widget->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(name);
+        return held ? *held : nullptr;
+    };
+    // The game may show a panel again at any time, for example in another view.
+    const auto hide = [&](RC::Unreal::UObject* panel, bool away, std::uint8_t how) {
+        std::uint8_t visibility = kCollapsed;
+        if (!panel || !read_at(reinterpret_cast<std::uintptr_t>(panel) + g_along.visibilityOffset, visibility)) return;
+        const auto own = view.hidden.find(panel);
+        if (away && visibility != kCollapsed && visibility != kHidden) {
+            view.hidden[panel] = visibility;
+            set_widget_visibility(panel, how);
+        } else if (!away && own != view.hidden.end()) {
+            if (visibility == how) set_widget_visibility(panel, own->second);
+            view.hidden.erase(own);
+        }
+    };
+    // The game's button for hiding the names: its key, X, still does that.
+    hide(part(STR("LabelsToggle")), !map_left_alone() && g_slider.hide && corner, kCollapsed);
+    if (!view.stage && !before) return false;
+
+    // The slider and buttons come back while the mouse is there, also during a drag.
+    view.atCorner = view.stage && (mouse_at_corner(mapWidget) ||
+        (view.atCorner && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)));
+    hide(corner, view.stage >= 1 && !view.atCorner, kCollapsed);
+    hide(part(STR("CardPanel")), view.stage >= 2, kCollapsed);
+    hide(part(STR("LegendPanel")), view.stage >= 2, kCollapsed);
+    ArrayHeader rows{};
+    if (g_resolveWeakObject && read_at(mapWidget + kLegendRowCountOffset - 8, rows) && rows.data &&
+        rows.num > 0 && rows.num <= 64 && rows.max >= rows.num) {
+        constexpr std::uint64_t kNothing = 0x00000000FFFFFFFFull; // index -1, serial 0
+        for (std::int32_t i = 0; i < rows.num; ++i) {
+            const auto record = rows.data + static_cast<std::uintptr_t>(i) * 12;
+            std::uint8_t kind = 0xFF;
+            std::uint64_t pointer = kNothing;
+            if (!read_at(record + 8, kind) || !read_at(record, pointer)) break;
+            const bool busy = kind == kBusyRow || kind == kVeryBusyRow;
+            const bool away = view.stage >= 2 || (view.stage == 1 && busy);
+            const auto known = g_hiddenRows.find(i);
+            if (away && known == g_hiddenRows.end()) {
+                auto* row = reinterpret_cast<RC::Unreal::UObject*>(g_resolveWeakObject(record));
+                if (!row) continue;
+                g_hiddenRows[i] = {pointer, row};
+                if (busy) hide(row, true, kCollapsed);
+                safe_copy(reinterpret_cast<void*>(record), &kNothing, sizeof(kNothing));
+            } else if (!away && known != g_hiddenRows.end()) {
+                safe_copy(reinterpret_cast<void*>(record), &known->second.pointer, sizeof(pointer));
+                if (busy) hide(known->second.widget, false, kCollapsed);
+                g_hiddenRows.erase(known);
+            }
+        }
+    }
+    auto *keys = part(STR("KbmFaceHint")), *pad = part(STR("PadFaceHint"));
+    hide(keys, view.stage >= 1, kCollapsed);
+    hide(pad, view.stage >= 1, kCollapsed);
+    std::wstring line;
+    if (auto* text = find_face_text(keys, line)) {
+        const auto bracket = line.find_last_of(L"(\uFF08");
+        if (view.stage && line != view.shortFace && bracket != std::wstring::npos && bracket > 0) {
+            view.face = line;
+            view.shortFace = line.substr(0, bracket);
+            while (!view.shortFace.empty() && view.shortFace.back() == L' ') view.shortFace.pop_back();
+            set_text(text, view.shortFace);
+        } else if (!view.stage && !view.face.empty() && line == view.shortFace) {
+            set_text(text, view.face);
+        }
+    }
+    if (!view.stage) view.face = view.shortFace = {};
+    // The game's own way to hide the names uses the canvas's visibility, so leave that to it.
+    const bool fade = view.stage == 3;
+    if (auto* names = part(STR("LabelCanvas")); names && g_info.setOpacity && fade != view.namesFaded) {
+        float opacity = fade ? 0.f : 1.f;
+        names->ProcessEvent(g_info.setOpacity, &opacity);
+        view.namesFaded = fade;
+    }
+    if (view.stage == before) return false;
+    if (corner && g_slider.hideText) set_text(g_slider.hideText, hide_caption(view.stage));
+    write_status("CLEAN VIEW: " + std::to_string(view.stage));
+    return true;
+}
+
 // While an easiest way down is lit, a panel below the slider says where it goes, how
 // long it is and what its hardest trail is. It is not in the legend, which would jump
 // each time as it grows from the bottom of the screen.
@@ -7538,6 +7842,9 @@ struct WayPanel {
     std::int32_t start = -1, goal = -1;          // the way it tells of, if it shows
     int tries = 0;
 } g_wayPanel;
+
+// As wide as the slider's panel, or wider for a long name.
+constexpr float kWayPanelText = static_cast<float>(kSliderPanelWidth) - 20.f;
 
 bool create_way_panel(std::uintptr_t mapWidget) {
     auto* widget = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
@@ -7573,7 +7880,7 @@ bool create_way_panel(std::uintptr_t mapWidget) {
         std::uint8_t right = 2; // ETextJustify::Right
         if (justify) texts[static_cast<std::size_t>(i)]->ProcessEvent(justify, &right);
     }
-    float width = 180.f; // as wide as the slider's panel, or wider for a long name
+    float width = kWayPanelText;
     if (leastWidth) texts[0]->ProcessEvent(leastWidth, &width);
     if (!set_content_checked(panel, g_borderSetContentFn, column)) return false;
     set_widget_visibility(panel, kCollapsed);
@@ -7619,14 +7926,15 @@ std::wstring difficulty_name(std::uintptr_t mapWidget, int level) {
 // Every frame while the map is open.
 void update_way_panel(std::uintptr_t mapWidget) {
     constexpr auto kTurn = std::chrono::seconds(4); // to read the panel and follow the line
-    if (g_wayDown.active && g_wayDown.mapWidget == mapWidget && g_wayDown.choices > 1 &&
+    if (g_wayDown.active && g_wayDown.mapWidget == mapWidget && g_wayDown.ends.size() > 1 &&
         g_wayTurn.start == g_wayDown.start && std::chrono::steady_clock::now() - g_wayTurn.since >= kTurn) {
-        g_wayTurn.choice = (g_wayDown.choice + 1) % g_wayDown.choices;
+        g_wayTurn.choice = (g_wayDown.choice + 1) % g_wayDown.ends.size();
         g_wayTurn.since = std::chrono::steady_clock::now();
         hooked_highlight_legend(mapWidget); // as if the mouse had just come to the hub
     }
     const bool exists = mapWidget == g_wayPanel.map && ground_object_alive(g_wayPanel.panel);
-    if (!g_wayDown.active || g_wayDown.mapWidget != mapWidget || g_wayDown.goalName.empty() ||
+    if (g_cleanView.stage || !g_wayDown.active || g_wayDown.mapWidget != mapWidget ||
+        g_wayDown.choice >= g_wayDown.ends.size() || g_wayDown.ends[g_wayDown.choice].name.empty() ||
         !g_distanceText || map_left_alone()) {
         if (exists && g_wayPanel.start >= 0) set_widget_visibility(g_wayPanel.panel.object, kCollapsed);
         g_wayPanel.start = g_wayPanel.goal = -1;
@@ -7644,19 +7952,40 @@ void update_way_panel(std::uintptr_t mapWidget) {
         }
     }
     if (g_wayPanel.start == g_wayDown.start && g_wayPanel.goal == g_wayDown.goal) return;
-    RC::Unreal::FText distance;
-    g_distanceText(&distance, g_wayDown.length);
-    set_text(g_wayPanel.texts[0], g_wayDown.choices < 2 ? std::wstring(L"Easiest way down")
-        : L"Easiest way down \u00B7 " + std::to_wstring(g_wayDown.choice + 1) + L" of " +
-          std::to_wstring(g_wayDown.choices));
-    set_text(g_wayPanel.texts[1], L"To " + g_wayDown.goalName);
-    set_text(g_wayPanel.texts[2], distance.ToString() + L" \u00B7 Hardest: " +
-                                  difficulty_name(mapWidget, g_wayDown.hardest) +
-                                  (g_wayDown.closed ? L" \u00B7 Part closed" : L""));
+    const auto write = [&](std::size_t choice) {
+        const auto& end = g_wayDown.ends[choice];
+        const auto ways = g_wayDown.ends.size();
+        RC::Unreal::FText distance;
+        g_distanceText(&distance, end.length);
+        set_text(g_wayPanel.texts[0], ways < 2 ? std::wstring(L"Easiest way down")
+            : L"Easiest way down \u00B7 " + std::to_wstring(choice + 1) + L" of " + std::to_wstring(ways));
+        set_text(g_wayPanel.texts[1], L"To " + end.name);
+        set_text(g_wayPanel.texts[2], distance.ToString() + L" \u00B7 Hardest: " +
+                                      difficulty_name(mapWidget, end.hardest) +
+                                      (end.closed ? L" \u00B7 Part closed" : L""));
+    };
+    // As wide as the widest of the ways from this hub, so that it keeps still while they
+    // take turns.
+    static auto* leastWidth = slider_function(L"/Script/UMG.TextBlock:SetMinDesiredWidth", 4);
+    if (leastWidth && g_along.prepass && g_along.getDesiredSize) {
+        float width = kWayPanelText;
+        g_wayPanel.texts[0]->ProcessEvent(leastWidth, &width);
+        for (std::size_t i = 0; i < g_wayDown.ends.size(); ++i) {
+            write(i);
+            for (auto* text : g_wayPanel.texts) {
+                Vector2D size{};
+                text->ProcessEvent(g_along.prepass, nullptr);
+                text->ProcessEvent(g_along.getDesiredSize, &size);
+                if (size.x < 1000.0) width = std::max(width, static_cast<float>(std::ceil(size.x)));
+            }
+        }
+        g_wayPanel.texts[0]->ProcessEvent(leastWidth, &width);
+    }
+    write(g_wayDown.choice);
     RC::Unreal::UObject* slot = nullptr;
     if (read_at(reinterpret_cast<std::uintptr_t>(g_wayPanel.panel.object) + g_layout.widgetSlot, slot) && slot) {
         const bool slider = distance_slider_panel(mapWidget) && !g_slider.collapsed;
-        Vector2D position{-24.0, 24.0 + (!slider ? 0.0 : g_slider.sun && g_slider.sunShown ? 96.0 : 62.0)};
+        Vector2D position{-24.0, 24.0 + (slider ? slider_panel_height() + 8.0 : 0.0)};
         slot->ProcessEvent(g_along.setPosition, &position);
     }
     set_widget_visibility(g_wayPanel.panel.object, kHitTestInvisible);
