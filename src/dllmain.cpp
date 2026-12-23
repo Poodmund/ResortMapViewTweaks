@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: 0BSD
-// Ski-E-O ResortMapViewTweaks v1.8.0
+// Ski-E-O ResortMapViewTweaks v1.9.0
 // Customises bowl centreline strokes and name labels in the Resort Map view.
 
 #include <Windows.h>
@@ -103,9 +103,9 @@ enum class TextStyle { Default, Inverted, WhitePlate };
 std::atomic<TextStyle> g_textStyle{TextStyle::Default};
 // These FLinearColor values correspond to gamma-corrected sRGB values.
 // The user-facing INI uses ordinary #RRGGBB hex RGB, NOT linear floats.
-std::array<float, 4> g_lightColor{0.863157f, 0.799103f, 0.658375f, 1.f}; // #EFE7D4
+std::array<float, 4> g_lightColor{1.f, 1.f, 1.f, 1.f}; // #FFFFFF, as the game's lift names
 std::array<float, 4> g_darkColor{0.019382f, 0.019382f, 0.024158f, 1.f}; // #26262B
-std::string g_lightHex = "#EFE7D4";
+std::string g_lightHex = "#FFFFFF";
 std::string g_darkHex = "#26262B";
 std::filesystem::path g_modDirectory;
 std::atomic<bool> g_debugEnabled{false}; // Never write logs unless INI debug=true.
@@ -751,17 +751,6 @@ last_lift_times = shown
 ; default, shown.
 hub_facilities = shown
 
-; The signs behind hub names: default (brown, for every hub), ticket offices (dark
-; like lift names, only for hubs with a ticket office; the others are plain text).
-hub_signs = ticket offices
-
-; The game's small altitude markers on peaks: default, hidden.
-altitude_markers = hidden
-
-; Which hub and lift names show: default (the game's choice for each side of the
-; resort), always shown (from all sides).
-hub_lift_names = default
-
 ; The easiest way down from the hub under the mouse: default, shown.
 ; shown: lights up the gentlest way from there to a hub with a ticket office.
 easiest_way_down = shown
@@ -773,16 +762,12 @@ covered_lines = hidden
 
 ; How the landscape looks while the map is open: default (as in the game), bright
 ; (whiter snow, paler shadows), painted (like a printed piste map, and always
-; under a clear late-morning sky, with a painted sky and distant haze; the real
+; under a clear daytime sky, with a painted sky and distant haze; the real
 ; time and weather do not change).
 map_look = painted
 
-; Tilt the map camera by dragging with the right mouse button: default (the game's
-; angle only), mouse.
-map_tilt = mouse
-
 ; Label colours as sRGB hexadecimal values (#RRGGBB).
-light_color = #EFE7D4
+light_color = #FFFFFF
 dark_color = #26262B
 )INI";
 
@@ -895,13 +880,9 @@ std::atomic<int> g_ungroomedStyle{0};   // 1 = dotted
 std::atomic<int> g_nightStyle{1};       // 1 = glow
 std::atomic<int> g_liftTimes{1};        // 1 = shown
 std::atomic<int> g_areaFacilities{1};   // 1 = shown
-std::atomic<int> g_hubSigns{1};         // 1 = dark, only for hubs with a ticket office
-std::atomic<int> g_altitudeMarkers{1};  // 1 = hidden
-std::atomic<int> g_placeNames{0};       // hub and lift names: 1 = always shown
 std::atomic<int> g_mapLook{2};          // 1 = bright, 2 = painted
 std::atomic<int> g_easiestWay{1};       // 1 = shown for the hub under the mouse
 std::atomic<int> g_coveredLines{1};     // 1 = hidden
-std::atomic<int> g_mapTilt{1};          // 1 = tilted with the mouse
 std::atomic<int> g_areaColour{0};       // index into kAreaColours, or one past it: match difficulty
 struct ChoiceSetting {
     const char* key;
@@ -918,13 +899,9 @@ const ChoiceSetting kChoiceSettings[] = {
     {"night_skiing", {"default", "glow"}, 1, &g_nightStyle},
     {"last_lift_times", {"default", "shown"}, 1, &g_liftTimes},
     {"hub_facilities", {"default", "shown"}, 1, &g_areaFacilities},
-    {"hub_signs", {"default", "ticket offices"}, 1, &g_hubSigns},
-    {"altitude_markers", {"default", "hidden"}, 1, &g_altitudeMarkers},
-    {"hub_lift_names", {"default", "always shown"}, 0, &g_placeNames},
     {"easiest_way_down", {"default", "shown"}, 1, &g_easiestWay},
     {"covered_lines", {"default", "hidden"}, 1, &g_coveredLines},
     {"map_look", {"default", "bright", "painted"}, 2, &g_mapLook},
-    {"map_tilt", {"default", "mouse"}, 1, &g_mapTilt},
     {"bowl_area_colour", {"lemon", "sand", "violet", "pink", "teal", "white",
                           "match difficulty"}, 0, &g_areaColour},
 };
@@ -1041,9 +1018,9 @@ constexpr double kDashMin = 3.0, kDashMax = 30.0, kGapMin = 4.0, kGapMax = 60.0;
 void load_mod_settings() {
     VisualSettings visual;
     use_visual_settings(visual);
-    g_lightColor = {0.863157f, 0.799103f, 0.658375f, 1.f};
+    g_lightColor = {1.f, 1.f, 1.f, 1.f};
     g_darkColor = {0.019382f, 0.019382f, 0.024158f, 1.f};
-    g_lightHex = "#EFE7D4";
+    g_lightHex = "#FFFFFF";
     g_darkHex = "#26262B";
     g_debugEnabled.store(false, std::memory_order_relaxed);
     g_idLabelStyleEnabled = true;
@@ -1076,7 +1053,7 @@ void load_mod_settings() {
         if (!logPath.empty()) {
             std::lock_guard<std::mutex> guard(g_logMutex);
             std::ofstream reset(logPath, std::ios::trunc);
-            if (reset) reset << "ResortMapViewTweaks 1.8.0\n";
+            if (reset) reset << "ResortMapViewTweaks 1.9.0\n";
         }
         if (iniStatus == DefaultIniStatus::Created)
             write_status("Created default INI: " + path.string());
@@ -2101,7 +2078,7 @@ void empty_peak_marker(RC::Unreal::UObject* marker);
 
 std::uintptr_t __fastcall hooked_add_map_label(std::uintptr_t panel,
                                                 std::uintptr_t child) {
-    if (child && g_altitudeMarkers == 1 && g_peakMarkerReturn &&
+    if (child && !map_left_alone() && g_peakMarkerReturn &&
         reinterpret_cast<std::uintptr_t>(_ReturnAddress()) == g_peakMarkerReturn)
         empty_peak_marker(reinterpret_cast<RC::Unreal::UObject*>(child));
     if (panel && child && g_captureMapAttachments.load(std::memory_order_relaxed) &&
@@ -2703,6 +2680,34 @@ std::optional<LabelBox> legend_area(std::uintptr_t mapWidget, RC::Unreal::UObjec
 
 RC::Unreal::UObject* distance_slider_panel(std::uintptr_t mapWidget); // null without one
 
+std::int32_t child_count(RC::Unreal::UObject* panel);
+RC::Unreal::UObject* child_at(RC::Unreal::UObject* panel, std::int32_t index);
+// The game draws its labels over the legend, which shows once they are moved.
+void keep_legend_on_top(std::uintptr_t mapWidget) {
+    RC::Unreal::UObject* legend = nullptr;
+    auto* held = reinterpret_cast<RC::Unreal::UObject*>(mapWidget)
+        ->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(STR("RootCanvas"));
+    auto* root = held ? *held : nullptr;
+    if (map_left_alone() || !root || !root->IsA(g_panelWidgetClass) || !g_canvasSlotSetZOrderFn ||
+        !read_at(mapWidget + g_along.legendOffset, legend) || !legend) return;
+    RC::Unreal::UObject* legendSlot = nullptr;
+    std::int32_t own = 0, highest = std::numeric_limits<std::int32_t>::min();
+    for (std::int32_t i = 0; i < child_count(root); ++i) {
+        auto* child = child_at(root, i);
+        RC::Unreal::UObject* slot = nullptr;
+        std::int32_t order = 0;
+        if (!child || !read_at(reinterpret_cast<std::uintptr_t>(child) + g_layout.widgetSlot, slot) || !slot ||
+            !slot->IsA(g_canvasSlotClass) ||
+            !read_at(reinterpret_cast<std::uintptr_t>(slot) + g_layout.slotZOrder, order)) continue;
+        if (child == legend) { legendSlot = slot; own = order; }
+        else highest = std::max(highest, order);
+    }
+    if (!legendSlot || own > highest || highest > 100000) return;
+    std::int32_t above = highest + 1;
+    legendSlot->ProcessEvent(g_canvasSlotSetZOrderFn, &above);
+    write_status("LEGEND: moved from layer " + std::to_string(own) + " to " + std::to_string(above));
+}
+
 constexpr double kNameEndMargin = 5.0; // line-free space at each end of a name
 
 // Where a name goes. A curved name follows evenly spaced points, from left to
@@ -3161,12 +3166,26 @@ struct WayDownPart {
             return at >= range.first - 100.0 && at <= range.second + 100.0; }); // within 1 m
     }
 };
+struct WayEnd {
+    std::wstring name;   // the hub it goes to
+    double length = 0.0; // centimetres
+    int hardest = 0;     // 0 green, 1 blue, 2 red, 3 black
+    bool closed = false; // some of it is
+};
 struct WayDown {
     bool active = false;
     std::uintptr_t mapWidget = 0, layer = 0;
     std::int32_t start = -1, goal = -1; // hubs
+    std::vector<WayEnd> ends;           // there may be a way to several hubs
+    std::size_t choice = 0;             // the one that is lit
     std::unordered_map<std::int32_t, WayDownPart> parts; // by source-record index
 } g_wayDown;
+// Which of the ways from a hub is shown. They take turns while the mouse is on it.
+struct WayTurn {
+    std::int32_t start = -1;
+    std::size_t choice = 0;
+    std::chrono::steady_clock::time_point since{};
+} g_wayTurn;
 
 // The player camera as a simple perspective projection into map units.
 struct MapCamera {
@@ -3804,7 +3823,8 @@ using MakeLegendSampleFn = std::uintptr_t(__fastcall*)(std::uintptr_t mapWidget,
 MakeLegendSampleFn g_makeLegendSample = nullptr;
 constexpr std::size_t kLegendRowCountOffset = 0x508, kHoveredLegendRowOffset = 0x510;
 constexpr std::size_t kLegendSourceOffset = 0x578; // weak pointer to the trail records
-constexpr std::uint8_t kTerrainParkRow = 3;
+// What the game's legend rows are for: 0 is a difficulty, 1 the lifts.
+constexpr std::uint8_t kClosedRow = 2, kTerrainParkRow = 3, kBusyRow = 4, kVeryBusyRow = 5;
 std::unordered_map<std::int32_t, LegendSample> g_legendRows; // by position in the game's list
 
 using HighlightLegendFn = void(__fastcall*)(std::uintptr_t mapWidget);
@@ -3819,12 +3839,15 @@ bool g_hubTargetReadable = false;
 
 void update_legend_totals(std::uintptr_t mapWidget);
 bool highlight_way_down(std::uintptr_t mapWidget);
+void order_legend_rows(std::uintptr_t mapWidget, std::int32_t gameRows, const std::vector<LegendSample>& own);
+void forget_hidden_rows();
 
 void __fastcall hooked_build_legend(std::uintptr_t mapWidget) {
     reload_visual_settings_if_changed();
     g_legendSamples.clear();
     g_legendRows.clear();
     g_bowlColours.clear();
+    forget_hidden_rows();
     g_originalBuildLegend(mapWidget);
     update_legend_totals(mapWidget);
     std::vector<std::pair<LegendSample, const wchar_t*>> rows;
@@ -3836,6 +3859,7 @@ void __fastcall hooked_build_legend(std::uintptr_t mapWidget) {
     // The game leaves the list empty if there is no legend to fill.
     if (!read_at(mapWidget + kLegendRowCountOffset, before) || before <= 0 || before > 64) return;
     int added = 0;
+    std::vector<LegendSample> own;
     for (const auto& [kind, name] : rows) {
         std::array<std::byte, 72> stroke{}; // no points: the game adds no line
         ArrayHeader areas{};
@@ -3844,6 +3868,7 @@ void __fastcall hooked_build_legend(std::uintptr_t mapWidget) {
         const RC::Unreal::FText label(name);
         g_addLegendRow(mapWidget, sample, &label, kTerrainParkRow, 0);
         g_legendSamples[sample] = kind;
+        own.push_back(kind);
         std::int32_t now = 0;
         if (!read_at(mapWidget + kLegendRowCountOffset, now) || now != before + added + 1) break;
         if (g_originalHighlightLegend) {
@@ -3854,6 +3879,7 @@ void __fastcall hooked_build_legend(std::uintptr_t mapWidget) {
         // so take the row off the game's list, which is only used for that.
         safe_copy(reinterpret_cast<void*>(mapWidget + kLegendRowCountOffset), &before, sizeof(before));
     }
+    order_legend_rows(mapWidget, before, own);
     if (g_legendPasses.fetch_add(1) < 4)
         write_status("LEGEND: game_rows=" + std::to_string(before) +
                      " added=" + std::to_string(added) + "/" + std::to_string(rows.size()));
@@ -3900,8 +3926,11 @@ void __fastcall hooked_highlight_legend(std::uintptr_t mapWidget) {
         ? g_legendRows.find(hovered) : g_legendRows.end();
     if (row != g_legendRows.end())
         highlight_records(mapWidget, [&](std::int32_t i) { return legend_row_covers(row->second, i); });
-    else if (!highlight_way_down(mapWidget))
+    else if (highlight_way_down(mapWidget))
+        return;
+    else
         g_originalHighlightLegend(mapWidget);
+    g_wayTurn = {};
 }
 
 // A small piece of shaded bowl: one soft patch, or a few stripes. With several
@@ -4542,7 +4571,7 @@ void refresh_resort_facts(std::uintptr_t mapWidget, std::uintptr_t sourceContext
     struct Area { Guid id; Vector3D low, high; };
     std::vector<Area> known;
     if (g_info.buildingsReady &&
-        (g_areaFacilities == 1 || g_easiestWay == 1 || g_hubSigns == 1) &&
+        (g_areaFacilities == 1 || g_easiestWay == 1 || !map_left_alone()) &&
         read_at(sourceContext + kAreaRecordsOffset, areas) && areas.data &&
         areas.num > 0 && areas.num <= 1024 && areas.max >= areas.num) {
         for (std::int32_t i = 0; i < areas.num; ++i) {
@@ -4738,8 +4767,8 @@ void remove_hub_sign(RC::Unreal::UObject* label) {
     ++g_signsRemoved;
 }
 
-void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& color, bool outline,
-                  int& changed, int depth = 0);
+void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& fill,
+                  const std::array<float, 4>* edge, int& changed, int depth = 0);
 
 // The sign in the dark colour with light texts, so that it goes with the lift names.
 void darken_hub_sign(RC::Unreal::UObject* label) {
@@ -4751,7 +4780,7 @@ void darken_hub_sign(RC::Unreal::UObject* label) {
     brush[g_layout.brushTintRule] = std::byte{0}; // ESlateColorStylingMode::UseColor_Specified
     label->ProcessEvent(g_borderSetBrushFn, brush.data());
     int changed = 0;
-    colour_texts(label, g_lightColor, false, changed);
+    colour_texts(label, g_lightColor, nullptr, changed);
 }
 
 void add_facility_symbols(RC::Unreal::UObject* label, const Guid& id, bool onSign);
@@ -4764,11 +4793,11 @@ std::uintptr_t __fastcall hooked_make_area_label(std::uintptr_t mapWidget, std::
     Guid id{};
     if (!label || !area || !read_at(area, id)) return result;
     const auto found = g_areaCapabilities.find(id);
-    const bool onSign = g_hubSigns != 1 || !g_facilitiesKnown ||
+    const bool onSign = map_left_alone() || !g_facilitiesKnown ||
         (found != g_areaCapabilities.end() && (found->second & kTicketOffice));
     if (g_areaFacilities == 1 && !g_symbolFont.empty()) add_facility_symbols(label, id, onSign);
     if (!onSign) remove_hub_sign(label);
-    else if (g_hubSigns == 1) darken_hub_sign(label);
+    else if (!map_left_alone()) darken_hub_sign(label);
     return result;
 }
 
@@ -5027,7 +5056,7 @@ struct TrailNetwork {
         std::vector<double> along;
         std::vector<Link> links; // sorted from top to bottom
     };
-    struct Hub { Guid id{}; Vector3D low{}, high{}; std::string name; };
+    struct Hub { Guid id{}; Vector3D low{}, high{}; std::string name; std::wstring shownName; };
     bool built = false;
     std::vector<Trail> trails;
     std::vector<Hub> hubs;       // the first places; the junctions follow
@@ -5093,6 +5122,7 @@ void build_trail_network(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
         if (!read_at(record, hub.id) || !read_at(record + kAreaBoxOffset, hub.low) ||
             !read_at(record + kAreaBoxOffset + sizeof(Vector3D), hub.high)) return;
         hub.name = narrow(ftext_to_label_name(reinterpret_cast<const RC::Unreal::FText*>(record + 0x78)));
+        hub.shownName = ftext_to_string(reinterpret_cast<const RC::Unreal::FText*>(record + 0x78));
         network.hubs.push_back(std::move(hub));
     }
     const auto inside = [&](const TrailNetwork::Hub& hub, const Vector3D& p) {
@@ -5216,8 +5246,9 @@ void build_trail_network(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
 // of a higher one, and a closed trail is worst of all.
 using WayCost = std::array<double, 5>; // closed, black, red, blue, green: centimetres
 
-// Find the way from a hub and put it in g_wayDown. Returns false if there is none.
-bool find_way_down(std::size_t start) {
+// Find the ways from a hub and put one of them in g_wayDown: the gentlest to each hub
+// with a ticket office, the gentlest of all first. Returns false if there is none.
+bool find_way_down(std::size_t start, std::size_t choice) {
     const auto& network = g_network;
     if (start >= network.hubs.size()) return false;
     const auto is_base = [&](std::size_t hub) {
@@ -5249,13 +5280,17 @@ bool find_way_down(std::size_t start) {
         queue.push({c, vertex});
     };
     reach(start, WayCost{}, count);
-    std::size_t goal = count;
+    std::vector<std::size_t> goals;
     while (!queue.empty()) {
         const auto [c, vertex] = queue.top();
         queue.pop();
         if (done[vertex]) continue;
         done[vertex] = true;
-        if (vertex < network.hubs.size() && is_base(vertex)) { goal = vertex; break; }
+        if (vertex < network.hubs.size() && is_base(vertex)) {
+            // Closed trails only count if there is no other way down at all.
+            if (goals.empty() || !(c[0] > 0.0)) goals.push_back(vertex);
+            continue;
+        }
         if (trailOf[vertex] < 0) {
             for (const auto& link : network.places[vertex])
                 reach(offset[static_cast<std::size_t>(link.trail)] + link.link, c, vertex);
@@ -5264,7 +5299,9 @@ bool find_way_down(std::size_t start) {
         const auto t = static_cast<std::size_t>(trailOf[vertex]);
         const auto& trail = network.trails[t];
         const std::size_t i = vertex - offset[t];
-        reach(static_cast<std::size_t>(trail.links[i].place), c, vertex);
+        const auto place = static_cast<std::size_t>(trail.links[i].place);
+        reach(place, c, vertex);
+        if (place < network.hubs.size() && is_base(place)) continue; // the way ends here
         if (i + 1 < trail.links.size()) {
             WayCost next = c;
             const double length = trail.links[i + 1].at - trail.links[i].at;
@@ -5273,6 +5310,7 @@ bool find_way_down(std::size_t start) {
             reach(vertex + 1, next, vertex);
         }
     }
+    std::size_t goal = goals.empty() ? count : goals[choice % goals.size()];
     if (goal == count) {
         // No base below: go to the lowest hub that can be reached.
         double lowest = network.hubs[start].low.z;
@@ -5304,6 +5342,19 @@ bool find_way_down(std::size_t start) {
     if (g_wayDown.parts.empty()) return false;
     g_wayDown.start = static_cast<std::int32_t>(start);
     g_wayDown.goal = static_cast<std::int32_t>(goal);
+    if (goals.empty()) goals.push_back(goal);
+    g_wayDown.choice = choice % goals.size();
+    g_wayDown.ends.clear();
+    for (const std::size_t to : goals) {
+        WayEnd end{network.hubs[to].shownName};
+        end.closed = cost[to][0] > 0.0;
+        for (int level = 0; level < 4; ++level) {
+            const double length = cost[to][static_cast<std::size_t>(4 - level)];
+            end.length += length;
+            if (length > 0.0) end.hardest = level;
+        }
+        g_wayDown.ends.push_back(std::move(end));
+    }
     static std::atomic<unsigned int> reports{0};
     if (reports.fetch_add(1) < 80) {
         std::string way;
@@ -5312,7 +5363,8 @@ bool find_way_down(std::size_t start) {
         const auto metres = [](double v) { return std::to_string(static_cast<int>(v / 100.0)); };
         write_status("WAY DOWN: " + network.hubs[start].name + " -> " + network.hubs[goal].name +
                      " green=" + metres(c[4]) + " blue=" + metres(c[3]) + " red=" + metres(c[2]) +
-                     " black=" + metres(c[1]) + " closed=" + metres(c[0]) + " trails(index:level)=" + way);
+                     " black=" + metres(c[1]) + " closed=" + metres(c[0]) + " way=" + std::to_string(g_wayDown.choice + 1) + "/" +
+                     std::to_string(g_wayDown.ends.size()) + " trails(index:level)=" + way);
     }
     return true;
 }
@@ -5344,7 +5396,8 @@ bool highlight_way_down(std::uintptr_t mapWidget) {
     const auto source = g_resolveWeakObject(mapWidget + kLegendSourceOffset);
     if (!source) return false;
     if (!g_network.built) build_trail_network(mapWidget, source);
-    if (!g_network.built || !find_way_down(static_cast<std::size_t>(hub))) {
+    if (hub != g_wayTurn.start) g_wayTurn = {hub, 0, std::chrono::steady_clock::now()};
+    if (!g_network.built || !find_way_down(static_cast<std::size_t>(hub), g_wayTurn.choice)) {
         g_wayDown = {};
         return false;
     }
@@ -5390,15 +5443,16 @@ bool highlight_way_down(std::uintptr_t mapWidget) {
 }
 
 // --- Trail names in their trail's colour --------------------------------------
-void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& color, bool outline,
-                  int& changed, int depth) {
+// Without an edge colour, the texts keep the one they have.
+void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& fill,
+                  const std::array<float, 4>* edge, int& changed, int depth) {
     if (!widget || depth > 6) return;
     if (widget->IsA(g_textBlockClass)) {
         std::vector<std::byte> font;
         if (!copy_text_font(widget, font)) return;
-        if (outline)
-            std::memcpy(font.data() + g_layout.fontOutlineColor, color.data(), sizeof(float) * 4);
-        set_text_style(widget, font, outline ? g_lightColor : color);
+        if (edge)
+            std::memcpy(font.data() + g_layout.fontOutlineColor, edge->data(), sizeof(float) * 4);
+        set_text_style(widget, font, fill);
         ++changed;
         return;
     }
@@ -5408,7 +5462,7 @@ void colour_texts(RC::Unreal::UObject* widget, const std::array<float, 4>& color
     for (int i = 0; i < count && i < 16; ++i) {
         GetPanelChildParams child{i, 0, nullptr};
         widget->ProcessEvent(g_getChildAtFn, &child);
-        if (child.result) colour_texts(child.result, color, outline, changed, depth + 1);
+        if (child.result) colour_texts(child.result, fill, edge, changed, depth + 1);
     }
 }
 
@@ -5444,7 +5498,8 @@ void colour_trail_names(std::uintptr_t mapWidget) {
         // Inverted bowl names keep light letters and take a coloured outline.
         const bool outline = g_textStyle == TextStyle::Inverted && index_is_replaced_bowl(item.index);
         ++names;
-        colour_texts(child->second, colour->second, outline, changed);
+        const auto &fill = outline ? g_lightColor : colour->second, &edge = outline ? colour->second : g_lightColor;
+        colour_texts(child->second, fill, &edge, changed);
     }
     if (g_colourPasses.fetch_add(1) < 4)
         write_status("COLOUR: trail_names=" + std::to_string(names) +
@@ -5901,7 +5956,10 @@ void hide_covered_labels(std::uintptr_t mapWidget);
 void hide_covered_places(std::uintptr_t mapWidget);
 void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
 void read_resort_ground(std::uintptr_t mapWidget, std::uintptr_t sourceContext);
+bool update_clean_view(std::uintptr_t mapWidget);
+bool clean_view_hides_names();
 bool update_distance_slider(std::uintptr_t mapWidget);
+void update_way_panel(std::uintptr_t mapWidget);
 void put_back_labels(std::uintptr_t mapWidget);
 
 void update_area_sight(std::uintptr_t mapWidget);
@@ -5912,7 +5970,9 @@ void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSe
     project_way_down(mapWidget);
     update_map_look(mapWidget, deltaSeconds);
     update_map_tilt(mapWidget);
-    const bool slid = update_distance_slider(mapWidget);
+    const bool cleaned = update_clean_view(mapWidget); // before the slider, which notes that the map is open
+    const bool slid = update_distance_slider(mapWidget) || cleaned;
+    update_way_panel(mapWidget);
     if (slid) {
         update_line_facing(mapWidget);
         // The game only does this when the camera moves.
@@ -5928,7 +5988,7 @@ void __fastcall hooked_update_map_camera(std::uintptr_t mapWidget, float deltaSe
         std::uint8_t visibility = kCollapsed;
         g_nameGapsShown = read_at(mapWidget + kMapLabelCanvasOffset, canvas) && canvas &&
             read_at(canvas + g_along.visibilityOffset, visibility) &&
-            visibility != kCollapsed && visibility != kHidden;
+            visibility != kCollapsed && visibility != kHidden && !clean_view_hides_names();
         if (moved) update_along_labels(mapWidget, false, false);
     }
     if (moved) hide_covered_places(mapWidget);
@@ -5947,6 +6007,7 @@ double __fastcall hooked_full_map_rebuild(std::uintptr_t mapWidget,
     }
     g_captureMapAttachments.store(g_idLabelStyleEnabled, std::memory_order_release);
     g_wayDown = {};
+    g_wayTurn = {};
     g_network = {};
     refresh_trail_facts(mapWidget, a2);
     refresh_resort_facts(mapWidget, a2);
@@ -5957,6 +6018,7 @@ double __fastcall hooked_full_map_rebuild(std::uintptr_t mapWidget,
     }();
     report_map_information();
     update_legend_totals(mapWidget);
+    keep_legend_on_top(mapWidget);
     update_legend_length(mapWidget, a2);
     raise_summit_labels(mapWidget, a2);
     find_checked_labels(mapWidget, a2);
@@ -6859,20 +6921,20 @@ std::optional<std::vector<std::int32_t>> read_face_list(const ArrayHeader& list,
     return result;
 }
 
-// Log what was covered and what the game would have left out, when that changes.
+// Log what was covered, when that changes.
 struct SightReport {
     const char* title;
-    std::string last, covered, added;
+    std::string last, covered;
     int lines = 0;
-    void begin() { covered.clear(); added.clear(); }
-    void note(std::string& list, std::uintptr_t nameText) {
-        if (!list.empty()) list += ", ";
+    void begin() { covered.clear(); }
+    void note(std::uintptr_t nameText) {
+        if (!covered.empty()) covered += ", ";
         for (const wchar_t c : ftext_to_label_name(reinterpret_cast<const RC::Unreal::FText*>(nameText)))
-            list += c < 128 ? static_cast<char>(c) : '?';
+            covered += c < 128 ? static_cast<char>(c) : '?';
     }
     void end(std::int32_t face) {
         const std::string line = std::string(title) + ": face=" + std::to_string(face) +
-            " behind_terrain=[" + covered + "] other_faces=[" + added + "]";
+            " behind_terrain=[" + covered + "]";
         if (line != last && lines++ < 40) write_status(line);
         last = line;
     }
@@ -6892,10 +6954,9 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
     static SightReport areaReport{"HUBS"}, liftReport{"LIFTS"};
     g_terrainHeights.clear(); // the terrain may have been reshaped
     g_edgeHeights.clear();
-    const bool everyFace = g_placeNames == 1, hideCovered = hides_covered();
     ArrayHeader faces{};
     std::int32_t face = -1;
-    if (!(everyFace || hideCovered) || !g_faceListsKnown || !g_ground.terrain ||
+    if (!hides_covered() || !g_faceListsKnown || !g_ground.terrain ||
         !g_ground.height || !mapWidget || !sourceContext ||
         !read_at(sourceContext + kFacesOffset, faces) ||
         !read_at(sourceContext + kCurrentFaceOffset, face) || !faces.data || faces.num < 1 ||
@@ -6922,7 +6983,7 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
         bool readable = true;
         areaReport.begin();
         for (std::int32_t i = 0; i < areas.num && readable; ++i) {
-            if (!everyFace && !before.count(i)) continue;
+            if (!before.count(i)) continue;
             const auto record = areas.data + static_cast<std::uintptr_t>(i) * kAreaRecordBytes;
             Vector3D low{}, high{};
             readable = read_at(record + kAreaBoxOffset, low) &&
@@ -6931,16 +6992,15 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
             Vector3D place{(low.x + high.x) / 2, (low.y + high.y) / 2, 0.0};
             place.z = ground_height(context, place.x, place.y);
             const bool ticketOffice = has_ticket_office(record);
-            const bool hidden = hideCovered &&
+            const bool hidden =
                 hub_covered(context, camera->origin, place, low, high, ticketOffice, false);
-            if (static std::atomic<unsigned int> reports{0}; ticketOffice && hideCovered && reports.fetch_add(1) < 400)
+            if (static std::atomic<unsigned int> reports{0}; ticketOffice && reports.fetch_add(1) < 400)
                 write_status("HUB " + std::to_string(i) + " in sight: " + std::to_string(static_cast<int>(
                     100.0 * hub_in_sight(context, camera->origin, low, high))) + "% of " +
                     std::to_string(static_cast<int>((high.x - low.x) / 100.0)) + "x" +
                     std::to_string(static_cast<int>((high.y - low.y) / 100.0)) + "m" + (hidden ? ", hidden" : ""));
-            if (!hidden) m_areas.indices.push_back(i);
-            if (hidden) areaReport.note(areaReport.covered, record + kAreaNameOffset);
-            else if (!before.count(i)) areaReport.note(areaReport.added, record + kAreaNameOffset);
+            if (hidden) areaReport.note(record + kAreaNameOffset);
+            else m_areas.indices.push_back(i);
         }
         if (readable) {
             areaReport.end(face);
@@ -6948,7 +7008,7 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
         }
     }
 
-    // Trails and lifts share a list. Trails stay on their own face.
+    // Trails and lifts share a list.
     ArrayHeader items{}, listedItems{};
     before.clear();
     if (!read_lists(0x70, kFaceItemsOffset, kMaxSourceRecords, items, listedItems, before))
@@ -6956,7 +7016,7 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
     liftReport.begin();
     for (std::int32_t i = 0; i < items.num; ++i) {
         const auto record = items.data + static_cast<std::uintptr_t>(i) * kSourceRecordBytes;
-        const bool listed = before.count(i) != 0;
+        if (!before.count(i)) continue;
         std::uint8_t shape = 0xFF; // 0 = trail or bowl, 1 = lift
         ArrayHeader points{};
         std::vector<Vector3D> path;
@@ -6967,15 +7027,9 @@ LabelsInSight::LabelsInSight(std::uintptr_t mapWidget, std::uintptr_t sourceCont
                            path.size() * sizeof(Vector3D))) path.clear();
         }
         const bool lift = shape == 1;
-        if (path.empty() || (!listed && !(lift && everyFace))) {
-            if (listed) m_items.indices.push_back(i);
-            continue;
-        }
-        const bool seen = !hideCovered ||
-            line_in_sight(context, camera->origin, path, lift ? 2 : 1);
+        const bool seen = path.empty() || line_in_sight(context, camera->origin, path, lift ? 2 : 1);
         if (seen) m_items.indices.push_back(i);
-        if (lift && !seen) liftReport.note(liftReport.covered, record + kSourceRecordNameOffset);
-        else if (lift && !listed) liftReport.note(liftReport.added, record + kSourceRecordNameOffset);
+        if (lift && !seen) liftReport.note(record + kSourceRecordNameOffset);
     }
     liftReport.end(face);
     replace(m_items, faceAddress + kFaceItemsOffset, listedItems);
@@ -7218,6 +7272,11 @@ struct DistanceSlider {
     std::uintptr_t map = 0;
     GroundObject panel;
     RC::Unreal::UObject *slider = nullptr, *text = nullptr; // inside the panel
+    RC::Unreal::UObject *sun = nullptr, *sunText = nullptr; // the button, if there is one
+    RC::Unreal::UObject *hide = nullptr, *hideText = nullptr; // the "Hide UI" button, likewise
+    bool hideClicked = false; // changes with every click
+    bool sunShown = true;
+    bool afternoon = false;   // the sun of the Painted look; kept until the game is closed
     float value = 1.f;        // 1 = everything
     int idleTicks = 1000, tries = 0;
     bool collapsed = false;
@@ -7252,43 +7311,49 @@ std::uintptr_t __fastcall hooked_map_mouse_press(std::uintptr_t mapWidget, std::
     return result;
 }
 
-// Plain round shapes in the map's colours for the bar and the handle. Only values of
-// a new slider that has not been drawn yet are changed.
+// A plain round shape in the map's dark colour for one part of a widget's style.
+// False if the engine's types are not as expected.
+bool shape_style(std::byte* style, RC::Unreal::UStruct* styleType, const wchar_t* name, float side, float strength) {
+    auto* brushType = RC::Unreal::UObjectGlobals::StaticFindObject<RC::Unreal::UStruct*>(
+        nullptr, nullptr, STR("/Script/SlateCore.SlateBrush"));
+    if (!style || !styleType || !brushType) return false;
+    auto* size = brushType->GetPropertyByNameInChain(STR("ImageSize"));
+    auto* resource = brushType->GetPropertyByNameInChain(STR("ResourceName"));
+    auto* property = styleType->GetPropertyByNameInChain(name);
+    if (!size || size->GetSize() != 8 || !resource || resource->GetSize() != 8 ||
+        !property || static_cast<std::size_t>(property->GetSize()) != g_layout.brushSize) return false;
+    auto* brush = style + property->GetOffset_Internal();
+    const std::array<float, 2> image{side, side};
+    const LinearColorParam tint{g_darkColor[0], g_darkColor[1], g_darkColor[2], strength};
+    const float none = 0.f;
+    brush[g_layout.brushDrawAs] = std::byte{4}; // ESlateBrushDrawType::RoundedBox
+    std::memcpy(brush + size->GetOffset_Internal(), &image, sizeof(image));
+    std::memset(brush + resource->GetOffset_Internal(), 0, 8); // no picture
+    std::memcpy(brush + g_layout.brushTintColor, &tint, sizeof(tint));
+    brush[g_layout.brushTintRule] = std::byte{0};
+    std::memcpy(brush + g_layout.brushOutlineWidth, &none, sizeof(none));
+    for (std::size_t i = 0; i < 4; ++i) {
+        const double wide = side / 2;
+        const float narrow = side / 2;
+        if (g_layout.brushCornerRadiiSize == 32)
+            std::memcpy(brush + g_layout.brushCornerRadii + i * 8, &wide, 8);
+        else if (g_layout.brushCornerRadiiSize == 16)
+            std::memcpy(brush + g_layout.brushCornerRadii + i * 4, &narrow, 4);
+    }
+    return true;
+}
+
+// Only values of a new widget that has not been drawn yet are changed, here and below.
 void style_slider(RC::Unreal::UObject* slider) {
     using RC::Unreal::UObjectGlobals::StaticFindObject;
     auto* style = slider->GetValuePtrByPropertyNameInChain<std::byte>(STR("WidgetStyle"));
     auto* styleType = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, STR("/Script/SlateCore.SliderStyle"));
-    auto* brushType = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, STR("/Script/SlateCore.SlateBrush"));
-    if (!style || !styleType || !brushType) return;
-    auto* size = brushType->GetPropertyByNameInChain(STR("ImageSize"));
-    auto* resource = brushType->GetPropertyByNameInChain(STR("ResourceName"));
-    auto* thickness = styleType->GetPropertyByNameInChain(STR("BarThickness"));
-    if (!size || size->GetSize() != 8 || !resource || resource->GetSize() != 8 ||
-        !thickness || thickness->GetSize() != 4) return;
-    const auto shape = [&](const wchar_t* name, float side, float strength) {
-        auto* property = styleType->GetPropertyByNameInChain(name);
-        if (!property || static_cast<std::size_t>(property->GetSize()) != g_layout.brushSize) return;
-        auto* brush = style + property->GetOffset_Internal();
-        const std::array<float, 2> image{side, side};
-        const LinearColorParam tint{g_darkColor[0], g_darkColor[1], g_darkColor[2], strength};
-        const float none = 0.f;
-        brush[g_layout.brushDrawAs] = std::byte{4}; // ESlateBrushDrawType::RoundedBox
-        std::memcpy(brush + size->GetOffset_Internal(), &image, sizeof(image));
-        std::memset(brush + resource->GetOffset_Internal(), 0, 8); // no picture
-        std::memcpy(brush + g_layout.brushTintColor, &tint, sizeof(tint));
-        brush[g_layout.brushTintRule] = std::byte{0};
-        std::memcpy(brush + g_layout.brushOutlineWidth, &none, sizeof(none));
-        for (std::size_t i = 0; i < 4; ++i) {
-            const double wide = side / 2;
-            const float narrow = side / 2;
-            if (g_layout.brushCornerRadiiSize == 32)
-                std::memcpy(brush + g_layout.brushCornerRadii + i * 8, &wide, 8);
-            else if (g_layout.brushCornerRadiiSize == 16)
-                std::memcpy(brush + g_layout.brushCornerRadii + i * 4, &narrow, 4);
-        }
-    };
-    for (const wchar_t* name : {STR("NormalBarImage"), STR("HoveredBarImage")}) shape(name, 4.f, 0.35f);
-    for (const wchar_t* name : {STR("NormalThumbImage"), STR("HoveredThumbImage")}) shape(name, 16.f, 1.f);
+    auto* thickness = styleType ? styleType->GetPropertyByNameInChain(STR("BarThickness")) : nullptr;
+    if (!style || !thickness || thickness->GetSize() != 4) return;
+    for (const wchar_t* name : {STR("NormalBarImage"), STR("HoveredBarImage")})
+        shape_style(style, styleType, name, 4.f, 0.35f);
+    for (const wchar_t* name : {STR("NormalThumbImage"), STR("HoveredThumbImage")})
+        shape_style(style, styleType, name, 16.f, 1.f);
     const float bar = 4.f;
     std::memcpy(style + thickness->GetOffset_Internal(), &bar, sizeof(bar));
 }
@@ -7296,6 +7361,158 @@ void style_slider(RC::Unreal::UObject* slider) {
 std::wstring slider_caption() {
     return g_slider.value >= 1.f ? std::wstring(L"Distance shown: All")
         : L"Distance shown: " + std::to_wstring(static_cast<int>(std::lround(g_slider.value * 100.f))) + L"%";
+}
+
+const wchar_t* sun_caption() { return g_slider.afternoon ? L"Sun: Afternoon" : L"Sun: Morning"; }
+
+// A button in a box of the slider's panel. It is a tick box that looks like a button, as
+// that remembers being clicked. The map works without it, so nothing is lost if it cannot
+// be made. Returns the button and its slot.
+std::pair<RC::Unreal::UObject*, RC::Unreal::UObject*> add_map_button(
+    RC::Unreal::UObject* box, RC::Unreal::UObject* like, const std::vector<std::byte>& font,
+    const wchar_t* caption, bool checked) {
+    using RC::Unreal::UObjectGlobals::StaticFindObject;
+    auto* styleType = StaticFindObject<RC::Unreal::UStruct*>(nullptr, nullptr, STR("/Script/SlateCore.CheckBoxStyle"));
+    auto* kind = styleType ? styleType->GetPropertyByNameInChain(STR("CheckBoxType")) : nullptr;
+    auto* inside = styleType ? styleType->GetPropertyByNameInChain(STR("Padding")) : nullptr;
+    auto* setChecked = slider_function(L"/Script/UMG.CheckBox:SetIsChecked", 1);
+    if (!kind || kind->GetSize() != 1 || !inside || inside->GetSize() != sizeof(MarginParam) || !setChecked ||
+        !slider_function(L"/Script/UMG.CheckBox:IsChecked", 1)) return {};
+    auto* button = create_plate_widget(
+        StaticFindObject<RC::Unreal::UClass*>(nullptr, nullptr, STR("/Script/UMG.CheckBox")), box);
+    auto* style = button ? button->GetValuePtrByPropertyNameInChain<std::byte>(STR("WidgetStyle")) : nullptr;
+    auto* across = button ? button->GetValuePtrByPropertyNameInChain<std::uint8_t>(STR("HorizontalAlignment")) : nullptr;
+    if (!style || !across) return {};
+    const std::pair<const wchar_t*, float> looks[] = {
+        {STR("UncheckedImage"), 1.f}, {STR("UncheckedHoveredImage"), 0.85f}, {STR("UncheckedPressedImage"), 0.7f},
+        {STR("CheckedImage"), 1.f}, {STR("CheckedHoveredImage"), 0.85f}, {STR("CheckedPressedImage"), 0.7f}};
+    for (const auto& [name, strength] : looks)
+        if (!shape_style(style, styleType, name, 8.f, strength)) return {};
+    const MarginParam room{8.f, 2.f, 8.f, 2.f};
+    std::memcpy(style + inside->GetOffset_Internal(), &room, sizeof(room));
+    style[kind->GetOffset_Internal()] = std::byte{1}; // ESlateCheckBoxType::ToggleButton
+    *across = kAlignCentre;
+    // Clicking it must not take the keyboard away from the map.
+    if (auto* focus = ground_flag(button, STR("IsFocusable"))) focus->SetPropertyValueInContainer(button, false);
+    button->ProcessEvent(setChecked, &checked);
+
+    if (!add_text(button, like, font, font_height(font), 1.f, caption)) return {};
+    auto* text = child_at(button, 0);
+    const auto* colour = text ? text->GetValuePtrByPropertyNameInChain<void>(STR("ColorAndOpacity")) : nullptr;
+    SlateColorParam tint{};
+    if (!colour || !safe_copy(&tint, colour, sizeof(tint))) return {};
+    tint.r = g_lightColor[0]; tint.g = g_lightColor[1]; tint.b = g_lightColor[2]; tint.a = 1.f;
+    text->ProcessEvent(g_setColorFn, &tint);
+    CanvasAddChildParams child{button, nullptr};
+    box->ProcessEvent(g_info.addChild, &child);
+    if (!child.result) return {};
+    return {button, child.result};
+}
+
+void space_above(RC::Unreal::UObject* slot) {
+    static auto* setPadding = slider_function(L"/Script/UMG.VerticalBoxSlot:SetPadding", sizeof(MarginParam));
+    MarginParam above{0.f, 6.f, 0.f, 0.f};
+    if (setPadding) slot->ProcessEvent(setPadding, &above);
+}
+
+// Changes the sun of the Painted look between morning and afternoon.
+RC::Unreal::UObject* add_sun_button(RC::Unreal::UObject* column, RC::Unreal::UObject* like,
+                                    const std::vector<std::byte>& font) {
+    const auto [button, slot] = add_map_button(column, like, font, sun_caption(), g_slider.afternoon);
+    if (slot) space_above(slot);
+    return button;
+}
+
+// The first border with a text in it, such as the game's picture of a key.
+RC::Unreal::UObject* find_plaque(RC::Unreal::UObject* widget, int depth = 0) {
+    if (!widget || depth > 6 || !widget->IsA(g_panelWidgetClass)) return nullptr;
+    if (widget->IsA(g_borderClass) && find_text(widget, false)) return widget;
+    for (std::int32_t i = 0; i < std::min(child_count(widget), 16); ++i)
+        if (auto* found = find_plaque(child_at(widget, i), depth + 1)) return found;
+    return nullptr;
+}
+
+std::wstring hide_caption(int stage);
+
+// "Hide UI" and a picture of its key, H, like the game's Q / E in the legend.
+RC::Unreal::UObject* add_hide_button(RC::Unreal::UObject* column, RC::Unreal::UObject* like,
+                                     const std::vector<std::byte>& font, RC::Unreal::UObject* keyHint) {
+    struct SlotSize { float value; std::uint8_t rule; std::uint8_t pad[3]; };
+    auto* row = create_plate_widget(g_info.rowClass, column);
+    if (!row) return nullptr;
+    const auto [button, slot] = add_map_button(row, like, font, hide_caption(0).c_str(), false);
+    if (!button) return nullptr;
+    SlotSize fill{1.f, 1, {}};
+    std::uint8_t centre = kAlignCentre;
+    slot->ProcessEvent(g_info.sizeInRow, &fill);
+    slot->ProcessEvent(g_info.centreInRow, &centre);
+
+    auto* original = find_plaque(keyHint);
+    auto* originalText = find_text(original, false);
+    std::vector<std::byte> look(g_layout.brushSize), keyFont;
+    const auto* brush = original ? original->GetValuePtrByPropertyNameInChain<void>(STR("Background")) : nullptr;
+    RC::Unreal::UObject* keySlot = nullptr;
+    if (brush && originalText && safe_copy(look.data(), brush, look.size()) && copy_text_font(originalText, keyFont)) {
+        auto* key = create_plate_widget(g_borderClass, row);
+        if (!key) return nullptr;
+        key->ProcessEvent(g_borderSetBrushFn, look.data());
+        const auto* from = original->GetValuePtrByPropertyNameInChain<LinearColorParam>(STR("BrushColor"));
+        auto* to = key->GetValuePtrByPropertyNameInChain<LinearColorParam>(STR("BrushColor"));
+        if (from && to) *to = *from; // not drawn yet
+        MarginParam padding{8.f, 2.f, 8.f, 2.f};
+        if (const auto* own = original->GetValuePtrByPropertyNameInChain<MarginParam>(STR("Padding"))) padding = *own;
+        key->ProcessEvent(g_borderSetPaddingFn, &padding);
+        const float height = font_height(keyFont);
+        if (!add_text(key, originalText, keyFont, height, 1.f, L"H")) return nullptr;
+        CanvasAddChildParams child{key, nullptr};
+        row->ProcessEvent(g_info.addChild, &child);
+        keySlot = child.result;
+    } else {
+        write_status("WARNING: The game's picture of a key was not found; H is shown as text.");
+        keySlot = add_text(row, like, font, font_height(font), 1.f, L"H");
+    }
+    if (!keySlot) return nullptr;
+    MarginParam left{8.f, 0.f, 0.f, 0.f};
+    keySlot->ProcessEvent(g_info.centreInRow, &centre);
+    keySlot->ProcessEvent(g_info.padInRow, &left);
+    CanvasAddChildParams add{row, nullptr};
+    column->ProcessEvent(g_info.addChild, &add);
+    if (!add.result) return nullptr;
+    space_above(add.result);
+    return button;
+}
+
+constexpr double kSliderPanelWidth = 220.0; // for "Show UI (4 of 4)" and its key
+
+// The stages count like the legend's "West face (4 of 4)": 1 is with everything there.
+std::wstring hide_caption(int stage) {
+    return (stage == 3 ? L"Show UI (" : L"Hide UI (") + std::to_wstring(stage + 1) + L" of 4)";
+}
+
+double slider_panel_height() {
+    return 54.0 + (g_slider.sun && g_slider.sunShown ? 34.0 : 0.0) + (g_slider.hide ? 34.0 : 0.0);
+}
+
+// The button is only for the Painted look, which has a sun of its own.
+void update_sun_button() {
+    static auto* isChecked = slider_function(L"/Script/UMG.CheckBox:IsChecked", 1);
+    static auto* size = slider_function(L"/Script/UMG.CanvasPanelSlot:SetSize", 16);
+    if (!g_slider.sun || !isChecked || !size) return;
+    if (const bool show = g_mapLook == 2; show != g_slider.sunShown) {
+        RC::Unreal::UObject* slot = nullptr;
+        if (!read_at(reinterpret_cast<std::uintptr_t>(g_slider.panel.object) + g_layout.widgetSlot, slot) ||
+            !slot || !slot->IsA(g_canvasSlotClass)) return;
+        g_slider.sunShown = show;
+        Vector2D area{kSliderPanelWidth, slider_panel_height()};
+        slot->ProcessEvent(size, &area);
+        set_widget_visibility(g_slider.sun, show ? std::uint8_t{0} : kCollapsed);
+    }
+    if (!g_slider.sunShown) return;
+    bool checked = g_slider.afternoon;
+    g_slider.sun->ProcessEvent(isChecked, &checked);
+    if (checked == g_slider.afternoon) return;
+    g_slider.afternoon = checked;
+    if (g_slider.sunText) set_text(g_slider.sunText, sun_caption());
 }
 
 bool create_distance_slider(std::uintptr_t mapWidget) {
@@ -7332,7 +7549,7 @@ bool create_distance_slider(std::uintptr_t mapWidget) {
     panel->ProcessEvent(g_borderSetPaddingFn, &padding);
     g_slider.value = 1.f;
     const float height = font_height(font);
-    if (!add_text(column, like, std::move(font), height, 1.f, slider_caption())) return false;
+    if (!add_text(column, like, font, height, 1.f, slider_caption())) return false;
     style_slider(slider);
     // Clicking it must not take the keyboard away from the map.
     if (auto* focus = ground_flag(slider, STR("IsFocusable")))
@@ -7342,13 +7559,23 @@ bool create_distance_slider(std::uintptr_t mapWidget) {
     slider->ProcessEvent(setValue, &all);
     CanvasAddChildParams child{slider, nullptr};
     column->ProcessEvent(g_info.addChild, &child);
-    if (!child.result || !set_content_checked(panel, g_borderSetContentFn, column)) return false;
+    if (!child.result) return false;
+    auto* sun = add_sun_button(column, like, font);
+    if (!sun) write_status("WARNING: The sun button could not be added to the map.");
+    auto* hide = add_hide_button(column, like, font, part(STR("KbmFaceHint")));
+    if (!hide) write_status("WARNING: The Hide UI button could not be added to the map.");
+    g_slider.sun = sun;
+    g_slider.sunShown = true;
+    g_slider.hide = hide;
+    g_slider.hideText = hide ? child_at(hide, 0) : nullptr;
+    g_slider.hideClicked = false;
+    if (!set_content_checked(panel, g_borderSetContentFn, column)) return false;
 
     CanvasAddChildParams add{panel, nullptr};
     canvas->ProcessEvent(g_info.addChild, &add);
     if (!add.result || !add.result->IsA(g_canvasSlotClass)) return false;
     std::array<double, 4> corner{1.0, 0.0, 1.0, 0.0}; // the top right
-    Vector2D by{1.0, 0.0}, position{-24.0, 24.0}, area{200.0, 54.0};
+    Vector2D by{1.0, 0.0}, position{-24.0, 24.0}, area{kSliderPanelWidth, slider_panel_height()};
     std::int32_t above = 5;
     add.result->ProcessEvent(anchors, corner.data());
     add.result->ProcessEvent(alignment, &by);
@@ -7359,6 +7586,7 @@ bool create_distance_slider(std::uintptr_t mapWidget) {
     g_slider.panel = ground_object(panel);
     g_slider.slider = slider;
     g_slider.text = child_at(column, 0);
+    g_slider.sunText = sun ? child_at(sun, 0) : nullptr;
     g_slider.collapsed = false;
     write_status("SLIDER: added to the map");
     return true;
@@ -7393,6 +7621,7 @@ bool update_distance_slider(std::uintptr_t mapWidget) {
         set_widget_visibility(g_slider.panel.object, 0); // visible, and takes the mouse
         g_slider.collapsed = false;
     }
+    update_sun_button();
     float value = 1.f;
     if (opened || g_slider.value > 1.f) g_slider.slider->ProcessEvent(setValue, &value); // start with everything
     g_slider.slider->ProcessEvent(getValue, &value);
@@ -7402,6 +7631,366 @@ bool update_distance_slider(std::uintptr_t mapWidget) {
     g_slider.value = value;
     if (g_slider.text) set_text(g_slider.text, slider_caption());
     return true;
+}
+
+// H, the game's own key for hiding its interface, does nothing on the map. Here it, or a
+// button below the slider, hides more of the map's panels each time for a clean picture.
+struct CleanView {
+    std::uintptr_t map = 0;
+    int stage = 0; // 1: only the title and a plainer legend, 2: no panels, 3: no names either
+    bool keyDown = false, namesFaded = false, atCorner = false;
+    std::unordered_map<RC::Unreal::UObject*, std::uint8_t> hidden; // with their own visibility
+    std::wstring face, shortFace; // the legend's "West face (4 of 4)", and without the number
+} g_cleanView;
+
+// Legend rows the mouse must not find. The game looks for it where a row was last drawn,
+// even if the row is hidden since, but passes over a row whose weak pointer is empty.
+struct HiddenRow { std::uint64_t pointer; RC::Unreal::UObject* widget; };
+std::unordered_map<std::int32_t, HiddenRow> g_hiddenRows; // by position in the game's list
+void forget_hidden_rows() { g_hiddenRows.clear(); }       // the game has made new ones
+
+// Put this mod's rows beside the game's that they go with: how trails are drawn, then
+// areas, then waiting times. Only the widgets move; the game's list keeps its order.
+void order_legend_rows(std::uintptr_t mapWidget, std::int32_t gameRows, const std::vector<LegendSample>& own) {
+    static auto* setPadding = slider_function(L"/Script/UMG.VerticalBoxSlot:SetPadding", sizeof(MarginParam));
+    static auto* setAcross = slider_function(L"/Script/UMG.VerticalBoxSlot:SetHorizontalAlignment", 1);
+    static auto* setDown = slider_function(L"/Script/UMG.VerticalBoxSlot:SetVerticalAlignment", 1);
+    ArrayHeader records{};
+    RC::Unreal::UObject* list = nullptr;
+    if (map_left_alone() || own.empty() || !setPadding || !setAcross || !setDown || !g_info.addChild ||
+        !g_info.legendRows || !read_at(mapWidget + g_info.legendRows, list) || !list ||
+        !read_at(mapWidget + kLegendRowCountOffset - 8, records) || !records.data || records.num < gameRows ||
+        child_count(list) != gameRows + static_cast<std::int32_t>(own.size())) return;
+    std::vector<std::pair<int, RC::Unreal::UObject*>> rows; // place, row
+    for (std::int32_t i = 0; i < gameRows; ++i) {
+        std::uint8_t kind = 0xFF;
+        auto* row = child_at(list, i);
+        if (!row || !read_at(records.data + static_cast<std::uintptr_t>(i) * 12 + 8, kind)) return;
+        if (kind > kClosedRow) rows.emplace_back(kind == kTerrainParkRow ? 1 : 3, row);
+    }
+    for (std::size_t i = 0; i < own.size(); ++i) {
+        auto* row = child_at(list, gameRows + static_cast<std::int32_t>(i));
+        if (!row) return;
+        rows.emplace_back(own[i] == LegendSample::Bowl ? 2 : 0, row);
+    }
+    std::stable_sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (const auto& [place, row] : rows) {
+        RC::Unreal::UObject* slot = nullptr;
+        MarginParam padding{};
+        std::uint8_t across = 0, down = 0;
+        bool known = false;
+        if (read_at(reinterpret_cast<std::uintptr_t>(row) + g_layout.widgetSlot, slot) && slot) {
+            const auto* oldPadding = slot->GetValuePtrByPropertyNameInChain<MarginParam>(STR("Padding"));
+            const auto* oldAcross = slot->GetValuePtrByPropertyNameInChain<std::uint8_t>(STR("HorizontalAlignment"));
+            const auto* oldDown = slot->GetValuePtrByPropertyNameInChain<std::uint8_t>(STR("VerticalAlignment"));
+            if (oldPadding && oldAcross && oldDown) {
+                padding = *oldPadding; across = *oldAcross; down = *oldDown;
+                known = true;
+            }
+        }
+        CanvasAddChildParams add{row, nullptr}; // takes it from where it was to the end
+        list->ProcessEvent(g_info.addChild, &add);
+        if (!add.result || !known) continue;
+        add.result->ProcessEvent(setPadding, &padding);
+        add.result->ProcessEvent(setAcross, &across);
+        add.result->ProcessEvent(setDown, &down);
+    }
+}
+
+bool clean_view_hides_names() { return g_cleanView.namesFaded; }
+bool game_has_focus();
+
+// Whether the mouse is on the slider's panel, or where it would be.
+bool mouse_at_corner(std::uintptr_t mapWidget) {
+    constexpr double kEdge = 24.0, kAround = 60.0;
+    POINT mouse{};
+    RECT area{};
+    const HWND window = GetForegroundWindow();
+    const auto screen = map_viewport(mapWidget);
+    if (!screen || !window || !game_has_focus() || !GetCursorPos(&mouse) || !ScreenToClient(window, &mouse) ||
+        !GetClientRect(window, &area) || area.right < 1 || area.bottom < 1) return false;
+    const double x = screen->right * mouse.x / area.right, y = screen->bottom * mouse.y / area.bottom;
+    return x >= screen->right - kEdge - kSliderPanelWidth - kAround && x <= screen->right && y >= 0.0 &&
+           y <= kEdge + slider_panel_height() + kAround;
+}
+
+// The legend's line with the side the resort is seen from. The keys are beside it.
+RC::Unreal::UObject* find_face_text(RC::Unreal::UObject* keyHint, std::wstring& line) {
+    auto* widget = keyHint;
+    for (int i = 0; widget && i < 3; ++i) {
+        RC::Unreal::UObject* parent = nullptr;
+        widget->ProcessEvent(g_getParentFn, &parent);
+        widget = parent;
+        auto* text = find_text(widget, false);
+        const auto* value = text ? text->GetValuePtrByPropertyNameInChain<RC::Unreal::FText>(STR("Text")) : nullptr;
+        if (!value) continue;
+        line = value->ToString();
+        if (text != find_text(keyHint, false)) return text;
+    }
+    return nullptr;
+}
+
+// Every frame while the map is open. True if there is more or less room for names.
+bool update_clean_view(std::uintptr_t mapWidget) {
+    static auto* isChecked = slider_function(L"/Script/UMG.CheckBox:IsChecked", 1);
+    auto& view = g_cleanView;
+    const bool opened = g_slider.idleTicks >= 11;
+    if (mapWidget != view.map) view = {mapWidget};
+    auto* corner = distance_slider_panel(mapWidget);
+    const bool down = (GetAsyncKeyState('H') & 0x8000) && game_has_focus();
+    bool pressed = down && !view.keyDown;
+    view.keyDown = down;
+    if (corner && g_slider.hide && isChecked) {
+        bool clicked = g_slider.hideClicked;
+        g_slider.hide->ProcessEvent(isChecked, &clicked);
+        pressed = pressed || clicked != g_slider.hideClicked;
+        g_slider.hideClicked = clicked;
+    }
+    const int before = view.stage;
+    if (opened || map_left_alone()) view.stage = 0; // everything is there when the map opens
+    else if (pressed) view.stage = (view.stage + 1) % 4;
+
+    auto* widget = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
+    const auto part = [&](const wchar_t* name) -> RC::Unreal::UObject* {
+        auto* held = widget->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(name);
+        return held ? *held : nullptr;
+    };
+    // The game may show a panel again at any time, for example in another view.
+    const auto hide = [&](RC::Unreal::UObject* panel, bool away, std::uint8_t how) {
+        std::uint8_t visibility = kCollapsed;
+        if (!panel || !read_at(reinterpret_cast<std::uintptr_t>(panel) + g_along.visibilityOffset, visibility)) return;
+        const auto own = view.hidden.find(panel);
+        if (away && visibility != kCollapsed && visibility != kHidden) {
+            view.hidden[panel] = visibility;
+            set_widget_visibility(panel, how);
+        } else if (!away && own != view.hidden.end()) {
+            if (visibility == how) set_widget_visibility(panel, own->second);
+            view.hidden.erase(own);
+        }
+    };
+    // The game's button for hiding the names: its key, X, still does that.
+    hide(part(STR("LabelsToggle")), !map_left_alone() && g_slider.hide && corner, kCollapsed);
+    if (!view.stage && !before) return false;
+
+    // The slider and buttons come back while the mouse is there, also during a drag.
+    view.atCorner = view.stage && (mouse_at_corner(mapWidget) ||
+        (view.atCorner && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)));
+    hide(corner, view.stage >= 1 && !view.atCorner, kCollapsed);
+    hide(part(STR("CardPanel")), view.stage >= 2, kCollapsed);
+    hide(part(STR("LegendPanel")), view.stage >= 2, kCollapsed);
+    ArrayHeader rows{};
+    if (g_resolveWeakObject && read_at(mapWidget + kLegendRowCountOffset - 8, rows) && rows.data &&
+        rows.num > 0 && rows.num <= 64 && rows.max >= rows.num) {
+        constexpr std::uint64_t kNothing = 0x00000000FFFFFFFFull; // index -1, serial 0
+        for (std::int32_t i = 0; i < rows.num; ++i) {
+            const auto record = rows.data + static_cast<std::uintptr_t>(i) * 12;
+            std::uint8_t kind = 0xFF;
+            std::uint64_t pointer = kNothing;
+            if (!read_at(record + 8, kind) || !read_at(record, pointer)) break;
+            const bool busy = kind == kBusyRow || kind == kVeryBusyRow;
+            const bool away = view.stage >= 2 || (view.stage == 1 && busy);
+            const auto known = g_hiddenRows.find(i);
+            if (away && known == g_hiddenRows.end()) {
+                auto* row = reinterpret_cast<RC::Unreal::UObject*>(g_resolveWeakObject(record));
+                if (!row) continue;
+                g_hiddenRows[i] = {pointer, row};
+                if (busy) hide(row, true, kCollapsed);
+                safe_copy(reinterpret_cast<void*>(record), &kNothing, sizeof(kNothing));
+            } else if (!away && known != g_hiddenRows.end()) {
+                safe_copy(reinterpret_cast<void*>(record), &known->second.pointer, sizeof(pointer));
+                if (busy) hide(known->second.widget, false, kCollapsed);
+                g_hiddenRows.erase(known);
+            }
+        }
+    }
+    auto *keys = part(STR("KbmFaceHint")), *pad = part(STR("PadFaceHint"));
+    hide(keys, view.stage >= 1, kCollapsed);
+    hide(pad, view.stage >= 1, kCollapsed);
+    std::wstring line;
+    if (auto* text = find_face_text(keys, line)) {
+        const auto bracket = line.find_last_of(L"(\uFF08");
+        if (view.stage && line != view.shortFace && bracket != std::wstring::npos && bracket > 0) {
+            view.face = line;
+            view.shortFace = line.substr(0, bracket);
+            while (!view.shortFace.empty() && view.shortFace.back() == L' ') view.shortFace.pop_back();
+            set_text(text, view.shortFace);
+        } else if (!view.stage && !view.face.empty() && line == view.shortFace) {
+            set_text(text, view.face);
+        }
+    }
+    if (!view.stage) view.face = view.shortFace = {};
+    // The game's own way to hide the names uses the canvas's visibility, so leave that to it.
+    const bool fade = view.stage == 3;
+    if (auto* names = part(STR("LabelCanvas")); names && g_info.setOpacity && fade != view.namesFaded) {
+        float opacity = fade ? 0.f : 1.f;
+        names->ProcessEvent(g_info.setOpacity, &opacity);
+        view.namesFaded = fade;
+    }
+    if (view.stage == before) return false;
+    if (corner && g_slider.hideText) set_text(g_slider.hideText, hide_caption(view.stage));
+    write_status("CLEAN VIEW: " + std::to_string(view.stage));
+    return true;
+}
+
+// While an easiest way down is lit, a panel below the slider says where it goes, how
+// long it is and what its hardest trail is. It is not in the legend, which would jump
+// each time as it grows from the bottom of the screen.
+struct WayPanel {
+    std::uintptr_t map = 0;
+    GroundObject panel;
+    std::array<RC::Unreal::UObject*, 3> texts{}; // inside the panel
+    std::int32_t start = -1, goal = -1;          // the way it tells of, if it shows
+    int tries = 0;
+} g_wayPanel;
+
+// As wide as the slider's panel, or wider for a long name.
+constexpr float kWayPanelText = static_cast<float>(kSliderPanelWidth) - 20.f;
+
+bool create_way_panel(std::uintptr_t mapWidget) {
+    auto* widget = reinterpret_cast<RC::Unreal::UObject*>(mapWidget);
+    const auto part = [&](const wchar_t* name) -> RC::Unreal::UObject* {
+        auto* held = widget->GetValuePtrByPropertyNameInChain<RC::Unreal::UObject*>(name);
+        return held ? *held : nullptr;
+    };
+    auto *canvas = part(STR("RootCanvas")), *legend = part(STR("LegendPanel")), *stats = part(STR("LegendStats"));
+    if (!canvas || !canvas->IsA(g_panelWidgetClass) || !legend || !legend->IsA(g_borderClass) || !stats) return false;
+    auto* like = find_text(stats, false);
+    std::vector<std::byte> font, look(g_layout.brushSize);
+    const auto* brush = legend->GetValuePtrByPropertyNameInChain<void>(STR("Background"));
+    auto* anchors = slider_function(L"/Script/UMG.CanvasPanelSlot:SetAnchors", 32);
+    auto* alignment = slider_function(L"/Script/UMG.CanvasPanelSlot:SetAlignment", 16);
+    auto* order = slider_function(L"/Script/UMG.CanvasPanelSlot:SetZOrder", 4);
+    auto* leastWidth = slider_function(L"/Script/UMG.TextBlock:SetMinDesiredWidth", 4);
+    auto* justify = slider_function(L"/Script/UMG.TextLayoutWidget:SetJustification", 1);
+    if (!like || !copy_text_font(like, font) || !brush || !safe_copy(look.data(), brush, look.size()) || !anchors ||
+        !alignment || !order || !g_canvasSlotSetAutoSizeFn || !g_info.textReady || !g_borderSetContentFn ||
+        !g_borderSetBrushFn || !g_borderSetPaddingFn) return false;
+    auto* panel = create_plate_widget(g_borderClass, widget);
+    auto* column = panel ? create_plate_widget(g_info.columnClass, panel) : nullptr;
+    if (!column) return false;
+    panel->ProcessEvent(g_borderSetBrushFn, look.data());
+    MarginParam padding{10.f, 6.f, 10.f, 6.f};
+    panel->ProcessEvent(g_borderSetPaddingFn, &padding);
+    std::array<RC::Unreal::UObject*, 3> texts{};
+    for (std::int32_t i = 0; i < 3; ++i) {
+        const bool title = i == 0;
+        if (!add_text(column, like, font, font_height(font), title ? 0.75f : 1.f, title ? L"Easiest way down" : L"") ||
+            !(texts[static_cast<std::size_t>(i)] = child_at(column, i))) return false;
+        // The panel grows to the left: on the right the texts stay where they are.
+        std::uint8_t right = 2; // ETextJustify::Right
+        if (justify) texts[static_cast<std::size_t>(i)]->ProcessEvent(justify, &right);
+    }
+    float width = kWayPanelText;
+    if (leastWidth) texts[0]->ProcessEvent(leastWidth, &width);
+    if (!set_content_checked(panel, g_borderSetContentFn, column)) return false;
+    set_widget_visibility(panel, kCollapsed);
+    CanvasAddChildParams add{panel, nullptr};
+    canvas->ProcessEvent(g_info.addChild, &add);
+    if (!add.result || !add.result->IsA(g_canvasSlotClass)) return false;
+    std::array<double, 4> corner{1.0, 0.0, 1.0, 0.0}; // the top right
+    Vector2D by{1.0, 0.0};
+    std::int32_t above = 5;
+    std::uint8_t fits = 1;
+    add.result->ProcessEvent(anchors, corner.data());
+    add.result->ProcessEvent(alignment, &by);
+    add.result->ProcessEvent(g_canvasSlotSetAutoSizeFn, &fits);
+    add.result->ProcessEvent(order, &above);
+    g_wayPanel = {mapWidget, ground_object(panel), texts};
+    write_status("WAY DOWN panel: added to the map");
+    return true;
+}
+
+// A difficulty by the game's own name for it, which its legend has.
+std::wstring difficulty_name(std::uintptr_t mapWidget, int level) {
+    ArrayHeader rows{};
+    RC::Unreal::UObject* list = nullptr;
+    if (g_info.legendRows && read_at(mapWidget + kLegendRowCountOffset - 8, rows) && rows.data && rows.num > 0 &&
+        rows.num <= 64 && rows.max >= rows.num && read_at(mapWidget + g_info.legendRows, list) && list &&
+        child_count(list) >= rows.num)
+        for (std::int32_t i = 0; i < rows.num; ++i) {
+            // 12-byte records: weak pointer to the row, kind (0 = difficulty), difficulty.
+            const auto record = rows.data + static_cast<std::uintptr_t>(i) * 12;
+            std::uint8_t kind = 0xFF, difficulty = 0xFF;
+            if (!read_at(record + 8, kind) || !read_at(record + 9, difficulty) || kind != 0 ||
+                difficulty != level) continue;
+            auto* row = child_at(list, i);
+            auto* text = child_count(row) >= 2 ? find_text(child_at(row, 1), false) : nullptr;
+            const auto* value = text
+                ? text->GetValuePtrByPropertyNameInChain<RC::Unreal::FText>(STR("Text")) : nullptr;
+            if (const auto name = value ? value->ToString() : std::wstring{}; !name.empty()) return name;
+        }
+    constexpr const wchar_t* kNames[] = {L"Green", L"Blue", L"Red", L"Black"};
+    return kNames[std::clamp(level, 0, 3)];
+}
+
+// Every frame while the map is open.
+void update_way_panel(std::uintptr_t mapWidget) {
+    constexpr auto kTurn = std::chrono::seconds(4); // to read the panel and follow the line
+    if (g_wayDown.active && g_wayDown.mapWidget == mapWidget && g_wayDown.ends.size() > 1 &&
+        g_wayTurn.start == g_wayDown.start && std::chrono::steady_clock::now() - g_wayTurn.since >= kTurn) {
+        g_wayTurn.choice = (g_wayDown.choice + 1) % g_wayDown.ends.size();
+        g_wayTurn.since = std::chrono::steady_clock::now();
+        hooked_highlight_legend(mapWidget); // as if the mouse had just come to the hub
+    }
+    const bool exists = mapWidget == g_wayPanel.map && ground_object_alive(g_wayPanel.panel);
+    if (g_cleanView.stage || !g_wayDown.active || g_wayDown.mapWidget != mapWidget ||
+        g_wayDown.choice >= g_wayDown.ends.size() || g_wayDown.ends[g_wayDown.choice].name.empty() ||
+        !g_distanceText || map_left_alone()) {
+        if (exists && g_wayPanel.start >= 0) set_widget_visibility(g_wayPanel.panel.object, kCollapsed);
+        g_wayPanel.start = g_wayPanel.goal = -1;
+        return;
+    }
+    if (!exists) {
+        if (mapWidget != g_wayPanel.map) g_wayPanel = {mapWidget};
+        if (g_wayPanel.tries >= 20) return;
+        const int tries = g_wayPanel.tries + 1;
+        if (!create_way_panel(mapWidget)) {
+            g_wayPanel = {mapWidget};
+            g_wayPanel.tries = tries;
+            if (tries == 20) write_status("WARNING: The panel for the easiest way down could not be added to the map.");
+            return;
+        }
+    }
+    if (g_wayPanel.start == g_wayDown.start && g_wayPanel.goal == g_wayDown.goal) return;
+    const auto write = [&](std::size_t choice) {
+        const auto& end = g_wayDown.ends[choice];
+        const auto ways = g_wayDown.ends.size();
+        RC::Unreal::FText distance;
+        g_distanceText(&distance, end.length);
+        set_text(g_wayPanel.texts[0], ways < 2 ? std::wstring(L"Easiest way down")
+            : L"Easiest way down \u00B7 " + std::to_wstring(choice + 1) + L" of " + std::to_wstring(ways));
+        set_text(g_wayPanel.texts[1], L"To " + end.name);
+        set_text(g_wayPanel.texts[2], distance.ToString() + L" \u00B7 Hardest: " +
+                                      difficulty_name(mapWidget, end.hardest) +
+                                      (end.closed ? L" \u00B7 Part closed" : L""));
+    };
+    // As wide as the widest of the ways from this hub, so that it keeps still while they
+    // take turns.
+    static auto* leastWidth = slider_function(L"/Script/UMG.TextBlock:SetMinDesiredWidth", 4);
+    if (leastWidth && g_along.prepass && g_along.getDesiredSize) {
+        float width = kWayPanelText;
+        g_wayPanel.texts[0]->ProcessEvent(leastWidth, &width);
+        for (std::size_t i = 0; i < g_wayDown.ends.size(); ++i) {
+            write(i);
+            for (auto* text : g_wayPanel.texts) {
+                Vector2D size{};
+                text->ProcessEvent(g_along.prepass, nullptr);
+                text->ProcessEvent(g_along.getDesiredSize, &size);
+                if (size.x < 1000.0) width = std::max(width, static_cast<float>(std::ceil(size.x)));
+            }
+        }
+        g_wayPanel.texts[0]->ProcessEvent(leastWidth, &width);
+    }
+    write(g_wayDown.choice);
+    RC::Unreal::UObject* slot = nullptr;
+    if (read_at(reinterpret_cast<std::uintptr_t>(g_wayPanel.panel.object) + g_layout.widgetSlot, slot) && slot) {
+        const bool slider = distance_slider_panel(mapWidget) && !g_slider.collapsed;
+        Vector2D position{-24.0, 24.0 + (slider ? slider_panel_height() + 8.0 : 0.0)};
+        slot->ProcessEvent(g_along.setPosition, &position);
+    }
+    set_widget_visibility(g_wayPanel.panel.object, kHitTestInvisible);
+    g_wayPanel.start = g_wayDown.start;
+    g_wayPanel.goal = g_wayDown.goal;
 }
 
 // Work the limit out for the slider and the side the resort is seen from.
@@ -7719,7 +8308,7 @@ void raise_summit_labels(std::uintptr_t mapWidget, std::uintptr_t sourceContext)
     ArrayHeader areas{}, records{}, items{};
     std::vector<PlacedLabel> placed;
     RC::Unreal::UObject* canvas = nullptr;
-    if (g_hubSigns != 1 || !g_facilitiesKnown || !g_along.ready || !g_ground.terrain ||
+    if (map_left_alone() || !g_facilitiesKnown || !g_along.ready || !g_ground.terrain ||
         !g_ground.height || !mapWidget || !sourceContext ||
         !read_at(sourceContext + kAreaRecordsOffset, areas) || !areas.data || areas.num < 1 ||
         areas.num > 1024 || areas.max < areas.num ||
@@ -8357,25 +8946,26 @@ void resolve_ground_functions() {
 // weight and materials are left alone: tilt-shift and the colour-vision filter
 // use those.
 enum LookField { kLookSaturation, kLookContrast, kLookGain, kLookHighlightGain, kLookShadowGain,
-                 kLookHighlights, kLookShadows, kLookDetail, kLookShadowRange, kLookFields };
+                 kLookShadowSaturation, kLookHighlights, kLookShadows, kLookDetail, kLookShadowRange, kLookFields };
 struct LookValue { std::array<double, 4> v{1.0, 1.0, 1.0, 1.0}; }; // red, green, blue, all
 struct LookStyle { std::array<LookValue, kLookFields> fields; };
 constexpr const wchar_t* kLookNames[kLookFields] = {
     L"ColorSaturation", L"ColorContrast", L"ColorGain", L"ColorGainHighlights",
-    L"ColorGainShadows",
+    L"ColorGainShadows", L"ColorSaturationShadows",
     L"LocalExposureHighlightContrastScale", L"LocalExposureShadowContrastScale",
     L"LocalExposureDetailStrength", L"ColorCorrectionShadowsMax"};
-constexpr bool look_is_colour(int field) { return field <= kLookShadowGain; }
+constexpr bool look_is_colour(int field) { return field <= kLookShadowSaturation; }
 // The engine's values where the game sets none.
 constexpr double look_default(int field) { return field == kLookShadowRange ? 0.09 : 1.0; }
 
 // Brighter snow with less blue in it, and paler shadows. Painted also keeps the
-// darkest tones, which are the forests, dark and turns them from purple to green.
+// darkest tones, which are the forests and rock, dark. It takes most of the colour out
+// of those, as rock in the shade is a deep blue, and tints them green.
 const LookStyle kLookStyles[] = {
     {{{{{1, 1, 1, 0.90}}, {{1, 1, 1, 1.0}}, {{1.10, 1.00, 0.84, 1.9}}, {{1, 1, 1, 0.80}},
-       {{1, 1, 1, 1}}, {{0.80}}, {{0.60}}, {{1.0}}, {{0.09}}}}},  // bright
+       {{1, 1, 1, 1}}, {{1, 1, 1, 1}}, {{0.80}}, {{0.60}}, {{1.0}}, {{0.09}}}}},  // bright
     {{{{{1, 1, 1, 1.15}}, {{1, 1, 1, 1.15}}, {{1.14, 1.03, 0.82, 3.0}}, {{1, 1, 1, 0.75}},
-       {{0.43, 0.58, 0.43, 1}}, {{0.70}}, {{0.45}}, {{0.80}}, {{0.24}}}}}, // painted
+       {{0.41, 0.585, 0.50, 1.35}}, {{1, 1, 1, 0.25}}, {{0.70}}, {{0.45}}, {{0.80}}, {{0.24}}}}}, // painted
 };
 
 struct MapLook {
@@ -8403,8 +8993,9 @@ float look_strength() { return g_look.held.object ? g_look.level : 0.f; }
 
 // --- Clear sky -----------------------------------------------------------------
 // A printed piste map is always drawn on a sunny day, so the Painted look lights
-// the map as at 11 am under a clear sky. Only the picture changes: the game's own
-// lighting and weather-effect updates are given a clear late morning to work from,
+// the map as at 10 am under a clear sky, or 2 pm with the button on the map. Only the
+// picture changes: the game's own lighting and weather-effect updates are given a clear
+// day to work from,
 // and the real time and weather are put back before they return.
 using SkyTickFn = void(__fastcall*)(std::uintptr_t controller, float deltaSeconds);
 using WeatherPictureFn = void(__fastcall*)(std::uintptr_t weather);
@@ -8429,6 +9020,7 @@ struct ClearSky {
     RC::Unreal::UFunction *setVisible = nullptr, *setHidden = nullptr;
     RC::Unreal::FBoolProperty *visible = nullptr, *hidden = nullptr;
     float realPhase = -1.f, clearPhase = 0.f;  // how far through the month
+    float clearHour = 0.f;                     // the time of day that is
     float hurry = 0.f;                         // seconds of quick exposure still to go
     std::vector<std::pair<GroundObject, bool>> putAway; // and whether it is an actor
 } g_sky;
@@ -8825,13 +9417,14 @@ RC::Unreal::UObject* look_subsystem(std::uintptr_t mapWidget, RC::Unreal::UClass
     return params.result;
 }
 
-// Where 11 am today is in the month. False if the sums do not agree with the game's clock.
+// Where the hour to show today is in the month. False if the sums do not agree with the game's clock.
 bool find_clear_phase(std::uintptr_t mapWidget) {
     auto* time = look_subsystem(mapWidget, g_look.timeClass);
     float phase = 0.f, hour = -1.f;
     std::int32_t days = 0;
     if (!time || !read_at(reinterpret_cast<std::uintptr_t>(time) + g_sky.monthPhase, phase)) return false;
-    if (phase == g_sky.realPhase) return true;
+    const float show = g_slider.afternoon ? 14.f : 10.f; // as far from midday
+    if (phase == g_sky.realPhase && show == g_sky.clearHour) return true;
     time->ProcessEvent(g_sky.getDays, &days);
     time->ProcessEvent(g_sky.getHour, &hour);
     if (days < 1 || days > 366 || !std::isfinite(phase) || phase < 0.f || phase > 1.f) return false;
@@ -8839,8 +9432,13 @@ bool find_clear_phase(std::uintptr_t mapWidget) {
     const float apart = std::fabs((date - std::floor(date)) * 24.f - hour);
     if (std::min(apart, 24.f - apart) > 0.1f) return false;
     g_sky.realPhase = phase;
-    g_sky.clearPhase = (std::min(std::floor(date), static_cast<float>(days - 1)) + 11.f / 24.f) /
+    g_sky.clearPhase = (std::min(std::floor(date), static_cast<float>(days - 1)) + show / 24.f) /
                        static_cast<float>(days);
+    if (show != g_sky.clearHour && g_sky.on) {
+        g_sky.hurry = 1.f;
+        write_status("SKY: shown as at " + std::to_string(static_cast<int>(show)) + ":00");
+    }
+    g_sky.clearHour = show;
     return true;
 }
 
@@ -9121,7 +9719,7 @@ void update_map_tilt(std::uintptr_t mapWidget) {
     constexpr double kFlattest = -5.0, kSteepest = -85.0;
     constexpr double kTrial = 0.5;
     struct Rotation { double pitch, yaw, roll; };
-    if (!g_tilt.ready || g_mapTilt != 1 || map_left_alone() || !mapWidget) return;
+    if (!g_tilt.ready || map_left_alone() || !mapWidget) return;
     std::int32_t face = -1;
     read_at(mapWidget + 0x5E0, face);
     if (face != g_tilt.face) {
@@ -9224,10 +9822,76 @@ void update_map_tilt(std::uintptr_t mapWidget) {
     if (pitch != r.pitch && write_pitch(pitch)) g_tilt.written = pitch;
 }
 
+// --- Rock on the ground ----------------------------------------------------------
+// The terrain turns from snow to rock over a wide range of slopes, and the thin snow
+// between is a strong blue. Painted lets the rock begin just before the slope where
+// it is complete, which leaves plain snow up to a clear edge. The value is only used
+// for the picture; the game's own is put back with its other colours.
+struct RockEdge {
+    bool on = false, failed = false;
+    float original = 0.f;
+} g_rockEdge;
+
+void set_rock_edge(bool on) {
+    using namespace RC::Unreal;
+    if (on == g_rockEdge.on || g_rockEdge.failed || !g_look.held.object) return;
+    g_rockEdge.on = on; // also without its world: the value goes with that
+    if (!ground_object_alive(g_look.held)) return;
+    const auto function = [](const wchar_t* path) {
+        return UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, path); };
+    auto* library = UObjectGlobals::StaticFindObject<UObject*>(
+        nullptr, nullptr, STR("/Script/Engine.Default__KismetMaterialLibrary"));
+    auto* values = UObjectGlobals::StaticFindObject<UObject*>(
+        nullptr, nullptr, STR("/Game/Materials/MPC_TerrainSurface.MPC_TerrainSurface"));
+    auto* get = function(STR("/Script/Engine.KismetMaterialLibrary:GetScalarParameterValue"));
+    auto* set = function(STR("/Script/Engine.KismetMaterialLibrary:SetScalarParameterValue"));
+    struct Params { UObject *context, *collection; FName name; float value; };
+    static_assert(offsetof(Params, value) == 24);
+    if (!library || !values || !get || !set || parameter_bytes(get) != 28 || parameter_bytes(set) != 28) {
+        g_rockEdge = {false, true};
+        write_status("WARNING: The slopes of rock were not found; Painted keeps the game's rock edges.");
+        return;
+    }
+    const auto read = [&](const wchar_t* name) {
+        Params params{g_look.held.object, values, FName(name), 0.f};
+        library->ProcessEvent(get, &params);
+        return params.value;
+    };
+    float start = g_rockEdge.original;
+    if (on) {
+        g_rockEdge.original = read(STR("RockSlopeStartDeg"));
+        const float full = read(STR("RockSlopeFullDeg"));
+        if (!(g_rockEdge.original > 0.f) || !(full > g_rockEdge.original) || !(full < 90.f)) {
+            g_rockEdge = {false, true};
+            write_status("WARNING: The slopes of rock are not as expected; Painted keeps the game's rock edges.");
+            return;
+        }
+        start = full - (full - g_rockEdge.original) * 0.2f;
+    }
+    Params params{g_look.held.object, values, FName(STR("RockSlopeStartDeg")), start};
+    library->ProcessEvent(set, &params);
+
+    // The ground may be kept as a finished picture: have it drawn again.
+    auto* redraw = function(STR("/Script/Engine.RuntimeVirtualTextureComponent:Invalidate"));
+    std::vector<UObject*> pictures;
+    UObjectGlobals::FindAllOf(STR("RuntimeVirtualTextureComponent"), pictures);
+    if (redraw && parameter_bytes(redraw) <= 0x40)
+        for (auto* picture : pictures) {
+            struct { Vector3D origin, extent; double radius; std::uint8_t priority[8]; } everything{
+                {0.0, 0.0, 0.0}, {1.0e6, 1.0e6, 1.0e6}, 1.8e6, {}};
+            picture->ProcessEvent(redraw, &everything);
+        }
+    write_status("LOOK: rock starts at " + std::to_string(start) + " degrees, ground pictures=" +
+                 std::to_string(pictures.size()));
+}
+
 void update_map_look(std::uintptr_t mapWidget, float deltaSeconds) {
     if (!g_look.ready) return;
     const bool wanted = g_mapLook > 0;
-    if (g_look.held.object && !ground_object_alive(g_look.held)) g_look.held = {};
+    if (g_look.held.object && !ground_object_alive(g_look.held)) {
+        g_look.held = {};
+        g_rockEdge.on = false; // that went with its world
+    }
     if (!g_look.held.object) {
         g_look.level = 0.f;
         if (!wanted) return;
@@ -9253,6 +9917,7 @@ void update_map_look(std::uintptr_t mapWidget, float deltaSeconds) {
     if (level == g_look.level && style == g_look.style && g_look.night == before && level > 0.f) return;
     g_look.level = level;
     g_look.style = style;
+    set_rock_edge(g_mapLook == 2);
     if (!wanted && level <= 0.f) release_look();
     else write_look();
     for (const auto& bowl : g_ground.bowls)
@@ -9265,6 +9930,7 @@ void look_engine_tick(float deltaSeconds) {
     if (g_look.idleTicks < 4) return;
     end_clear_sky();
     if (!g_look.held.object) return;
+    set_rock_edge(false);
     g_look.level -= std::clamp(deltaSeconds, 0.001f, 0.1f) / 0.5f;
     if (g_look.level <= 0.f || !ground_object_alive(g_look.held)) release_look();
     else write_look();
@@ -9653,7 +10319,7 @@ class ResortMapViewTweaks final : public RC::CppUserModBase {
 public:
     ResortMapViewTweaks() : RC::CppUserModBase() {
         ModName = STR("ResortMapViewTweaks");
-        ModVersion = STR("1.8.0");
+        ModVersion = STR("1.9.0");
         ModDescription = STR("Configurable bowl centrelines, bowl labels and trail-name placement");
         ModAuthors = STR("Resort Map View Tweaks project");
         // Do not touch logs here: INI settings are loaded in on_unreal_init().
