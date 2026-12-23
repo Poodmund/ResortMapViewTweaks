@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: 0BSD
-// Ski-E-O ResortMapViewTweaks v1.8.0
+// Ski-E-O ResortMapViewTweaks v1.9.0
 // Customises bowl centreline strokes and name labels in the Resort Map view.
 
 #include <Windows.h>
@@ -1053,7 +1053,7 @@ void load_mod_settings() {
         if (!logPath.empty()) {
             std::lock_guard<std::mutex> guard(g_logMutex);
             std::ofstream reset(logPath, std::ios::trunc);
-            if (reset) reset << "ResortMapViewTweaks 1.8.0\n";
+            if (reset) reset << "ResortMapViewTweaks 1.9.0\n";
         }
         if (iniStatus == DefaultIniStatus::Created)
             write_status("Created default INI: " + path.string());
@@ -10319,7 +10319,7 @@ class ResortMapViewTweaks final : public RC::CppUserModBase {
 public:
     ResortMapViewTweaks() : RC::CppUserModBase() {
         ModName = STR("ResortMapViewTweaks");
-        ModVersion = STR("1.8.0");
+        ModVersion = STR("1.9.0");
         ModDescription = STR("Configurable bowl centrelines, bowl labels and trail-name placement");
         ModAuthors = STR("Resort Map View Tweaks project");
         // Do not touch logs here: INI settings are loaded in on_unreal_init().

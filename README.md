@@ -1,6 +1,6 @@
 # Resort Map View Tweaks
 
-**Version 1.8.0 - Ski-E-O Resort Map View Tweaks mod**
+**Version 1.9.0 - Ski-E-O Resort Map View Tweaks mod**
 
 Resort Map View Tweaks makes Ski-E-O's Resort Map look and read more like a printed piste map: a painted landscape, names that bend along their trails, shaded or striped bowls, and more information about lifts, hubs and runs. One preset chooses the whole look, or you can set every part yourself.
 
@@ -46,7 +46,7 @@ skieogame/mods/ResortMapBowlTweaks/
 
 Enable Resort Map View Tweaks (folder `ResortMapBowlTweaks`) in Z's Mod Manager or your UE4SS mod loader.
 
-The mod creates its settings file, `ResortMapViewTweaks.ini`, the first time it runs. Updating keeps your settings.
+The mod creates its settings file, `ResortMapViewTweaks.ini`, the first time it runs. Updating keeps your settings. That includes the beige label colour that was standard before version 1.9.0: for the white of a new installation, set `light_color = #FFFFFF` in that file.
 
 ### Upgrading from Resort Map Bowl Tweaks
 
@@ -91,7 +91,7 @@ The game's Reset button does not reset the mod's options. Choose the Painted Map
 
 Trail name position applies to every trail, not only bowls. Along trail rotates each name onto a straight part of its trail and leaves a gap in the line for it. Curved does the same, but also bends names with their trail, so more of them fit. Names on a Box plate and names in scripts whose letters join up stay straight. When the bowl style hides the line, bowl names still follow the hidden centreline and keep their coloured difficulty dot. Names that do not fit on their trail keep the game's normal label.
 
-While they are switched on, dotted ungroomed trails, the night-skiing glow and shaded or hatched bowls each have their own row at the bottom of the map's legend. Like the game's rows, pointing at one highlights the trails it stands for.
+While they are switched on, dotted ungroomed trails, the night-skiing glow and shaded or hatched bowls each have their own row in the map's legend. Like the game's rows, pointing at one highlights the trails it stands for.
 
 The options in more detail:
 

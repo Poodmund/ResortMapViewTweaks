@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: 0BSD
--- ResortMapViewTweaks v1.8.0: in-game Interface settings.
+-- ResortMapViewTweaks v1.9.0: in-game Interface settings.
 -- The visual options are committed only through the game's Apply action.
 -- The native component reloads the committed INI before rebuilding Resort Map.
 
@@ -1105,8 +1105,8 @@ local function start_monitor()
     report("MONITOR: backend="..backend.." interval_ms="..monitor_interval_ms)
 end
 -- UI is installed automatically. No development hotkeys are registered.
-print(PREFIX .. "v1.8.0 Settings UI loading\n")
-report("v1.8.0 loaded: Interface settings and Apply-only INI persistence")
+print(PREFIX .. "v1.9.0 Settings UI loading\n")
+report("v1.9.0 loaded: Interface settings and Apply-only INI persistence")
 install_hooks("startup")
 watch_panels()
 start_monitor()
